@@ -318,8 +318,16 @@ async fn handle_scrobble(
     let mut items_xml = String::new();
     let mut items_json = Vec::new();
     for draft in &drafts {
-        let (artist, artist_corr) = corrected(&conn, "artist", &draft.artist);
-        let (track, track_corr) = corrected(&conn, "track", &draft.track);
+        // User normalization rules run before validation (§6.4).
+        let (nartist, ntrack, nalbum) = crate::hygiene::apply_user_rules(
+            &conn,
+            &caller.user_id,
+            &draft.artist,
+            &draft.track,
+            draft.album.as_deref(),
+        );
+        let (artist, artist_corr) = corrected(&conn, "artist", &nartist);
+        let (track, track_corr) = corrected(&conn, "track", &ntrack);
         let outcome = sc::check_timestamp(draft, now);
         let t = draft.timestamp;
         let (code, accepted_one) = match outcome {
@@ -327,9 +335,9 @@ async fn handle_scrobble(
                 let ins = listens::ListenInsert {
                     user_id: caller.user_id.clone(),
                     listened_at: t,
-                    raw_artist: draft.artist.clone(),
-                    raw_track: draft.track.clone(),
-                    raw_album: draft.album.clone(),
+                    raw_artist: nartist.clone(),
+                    raw_track: ntrack.clone(),
+                    raw_album: nalbum.clone(),
                     raw_album_artist: draft.album_artist.clone(),
                     duration_ms: draft.duration_secs.map(|d| d as i64 * 1000),
                     source: "lastfm2".into(),
@@ -343,9 +351,9 @@ async fn handle_scrobble(
                         &conn,
                         &caller.user_id,
                         &id,
-                        &draft.artist,
-                        &draft.track,
-                        draft.album.as_deref(),
+                        &nartist,
+                        &ntrack,
+                        nalbum.as_deref(),
                         t,
                         "lastfm2",
                         false,
@@ -376,7 +384,7 @@ async fn handle_scrobble(
             xml_escape(&artist),
             track_corr as u8,
             xml_escape(&track),
-            xml_escape(draft.album.as_deref().unwrap_or("")),
+            xml_escape(nalbum.as_deref().unwrap_or("")),
             xml_escape(draft.album_artist.as_deref().unwrap_or("")),
             draft.timestamp,
             xml_escape(&msg),

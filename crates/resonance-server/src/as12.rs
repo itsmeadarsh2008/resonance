@@ -187,13 +187,20 @@ pub async fn submit(
         if artist.trim().is_empty() || track.trim().is_empty() || listened_at <= 0 {
             continue;
         }
-        let key = dedupe::dedupe_key(&user_id, listened_at, artist, track);
+        let (nartist, ntrack, nalbum) = crate::hygiene::apply_user_rules(
+            &db,
+            &uid,
+            artist,
+            track,
+            f.get(&k("b")).map(|s| s.as_str()),
+        );
+        let key = dedupe::dedupe_key(&user_id, listened_at, &nartist, &ntrack);
         let ins = listens::ListenInsert {
             user_id: uid.clone(),
             listened_at,
-            raw_artist: artist.clone(),
-            raw_track: track.clone(),
-            raw_album: f.get(&k("b")).cloned(),
+            raw_artist: nartist.clone(),
+            raw_track: ntrack.clone(),
+            raw_album: nalbum.clone(),
             raw_album_artist: None,
             duration_ms: f.get(&k("l")).and_then(|l| l.parse::<i64>().ok()).map(|l| l * 1000),
             source: source_of(f.get(&k("o"))),
@@ -207,9 +214,9 @@ pub async fn submit(
                 &db,
                 &uid,
                 &id,
-                artist,
-                track,
-                f.get(&k("b")).map(|s| s.as_str()),
+                &nartist,
+                &ntrack,
+                nalbum.as_deref(),
                 listened_at,
                 "as12",
                 false,

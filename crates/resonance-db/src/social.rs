@@ -109,6 +109,81 @@ pub fn notifications(
     Ok(out)
 }
 
+pub struct UserRuleRow {
+    pub id: String,
+    pub name: String,
+    pub field: String,
+    pub pattern: String,
+    pub action: String,
+    pub replacement: String,
+    pub position: i64,
+    pub enabled: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add_rule(
+    conn: &Connection,
+    user_id: &str,
+    name: &str,
+    field: &str,
+    pattern: &str,
+    action: &str,
+    replacement: &str,
+    position: i64,
+) -> Result<String, DbError> {
+    let id = Uuid::now_v7().to_string();
+    conn.execute(
+        "INSERT INTO user_rules (id, user_id, name, field, pattern, action, replacement, position, created_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![id, user_id, name, field, pattern, action, replacement, position, now()],
+    )?;
+    Ok(id)
+}
+
+pub fn list_rules(conn: &Connection, user_id: &str) -> Result<Vec<UserRuleRow>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, field, pattern, action, replacement, position, enabled
+         FROM user_rules WHERE user_id = ?1 ORDER BY position, created_at",
+    )?;
+    let mut out = Vec::new();
+    for row in stmt.query_map(params![user_id], |r| {
+        Ok(UserRuleRow {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            field: r.get(2)?,
+            pattern: r.get(3)?,
+            action: r.get(4)?,
+            replacement: r.get(5)?,
+            position: r.get(6)?,
+            enabled: r.get::<_, i64>(7)? != 0,
+        })
+    })? {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+pub fn delete_rule(conn: &Connection, user_id: &str, id: &str) -> Result<bool, DbError> {
+    Ok(conn.execute(
+        "DELETE FROM user_rules WHERE id = ?1 AND user_id = ?2",
+        params![id, user_id],
+    )? > 0)
+}
+
+pub fn upsert_alias(
+    conn: &Connection,
+    canonical: &str,
+    alias: &str,
+    kind: &str,
+) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT INTO entity_aliases (canonical, alias, kind) VALUES (?1,?2,?3)
+         ON CONFLICT(alias, kind) DO UPDATE SET canonical = excluded.canonical",
+        params![canonical, alias, kind],
+    )?;
+    Ok(())
+}
+
 pub fn mark_notifications_read(conn: &Connection, user_id: &str) -> Result<(), DbError> {
     conn.execute(
         "UPDATE notifications SET read_at = ?1 WHERE user_id = ?2 AND read_at IS NULL",

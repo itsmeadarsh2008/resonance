@@ -190,4 +190,66 @@ async fn full_loop_register_login_scrobble_read_export() {
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["total_plays"], 1);
     assert_eq!(v["top_artists"][0]["artist"], "Slowdive");
+
+    // User normalization rules apply at ingest (§6.4).
+    let (_, _) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/users/harness/rules",
+            Some(&pat),
+            &serde_json::json!({"name": "strip-remaster", "field": "track",
+                "pattern": "(?i)\\s+remastered.*$", "replacement": ""}),
+        ),
+    )
+    .await;
+    let ts2 = chrono::Utc::now().timestamp();
+    call(
+        &app,
+        form_req(
+            "/2.0/",
+            &signed(
+                "track.scrobble",
+                &[
+                    ("sk", sk.as_str()),
+                    ("artist[0]", "Oasis"),
+                    ("track[0]", "Wonderwall Remastered 2011"),
+                    ("timestamp[0]", &ts2.to_string()),
+                ],
+            ),
+        ),
+    )
+    .await;
+    let (_, body) = call(
+        &app,
+        {
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/users/harness/listens?limit=1")
+                .header("authorization", format!("Bearer {pat}"))
+                .body(Body::empty())
+                .unwrap()
+        },
+    )
+    .await;
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["items"][0]["track"], "Wonderwall");
+    // And the earlier scrobble is untouched (rules apply at ingest only).
+    let (_, body) = call(
+        &app,
+        {
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/users/harness/listens?limit=5")
+                .header("authorization", format!("Bearer {pat}"))
+                .body(Body::empty())
+                .unwrap()
+        },
+    )
+    .await;
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    let tracks: Vec<&str> = v["items"].as_array().unwrap().iter()
+        .map(|i| i["track"].as_str().unwrap()).collect();
+    assert!(tracks.contains(&"Wonderwall"), "{tracks:?}");
+    assert!(tracks.contains(&"Alison"), "{tracks:?}");
 }

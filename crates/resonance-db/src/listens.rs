@@ -114,7 +114,7 @@ pub fn recent_listens(
     let mut stmt = conn.prepare(
         "SELECT id, user_id, listened_at, recording_id, raw_artist, raw_track, raw_album, visibility
          FROM listens WHERE user_id = ?1 AND (?2 IS NULL OR listened_at < ?2)
-         ORDER BY listened_at DESC LIMIT ?3",
+         ORDER BY listened_at DESC, rowid DESC LIMIT ?3",
     )?;
     let mut out = Vec::new();
     for row in stmt.query_map(params![user_id, before, limit], row_listen)? {

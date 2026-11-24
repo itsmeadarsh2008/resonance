@@ -113,9 +113,16 @@ pub async fn submit_listens(
         if artist.trim().is_empty() || track.trim().is_empty() {
             continue; // skip malformed entries, accept the rest
         }
+        let album = meta.and_then(|m| m.release_name.clone());
+        let (artist, track, album) = crate::hygiene::apply_user_rules(
+            &db,
+            &uid,
+            &artist,
+            &track,
+            album.as_deref(),
+        );
         match listen_type {
             ListenType::PlayingNow => {
-                let album = meta.and_then(|m| m.release_name.clone());
                 let _ = listens::set_nowplaying(&db, &uid, &artist, &track, album.as_deref(), 600);
                 state.hub.publish(
                     format!("nowplaying:{uid}"),
@@ -135,7 +142,7 @@ pub async fn submit_listens(
                     listened_at: item.listened_at.unwrap_or(0),
                     raw_artist: artist.clone(),
                     raw_track: track.clone(),
-                    raw_album: meta.and_then(|m| m.release_name.clone()),
+                    raw_album: album.clone(),
                     raw_album_artist: None,
                     duration_ms,
                     source: "listenbrainz".into(),
@@ -153,7 +160,7 @@ pub async fn submit_listens(
                         &id,
                         &artist,
                         &track,
-                        meta.and_then(|m| m.release_name.clone()).as_deref(),
+                        album.as_deref(),
                         item.listened_at.unwrap_or(0),
                         "listenbrainz",
                         false,

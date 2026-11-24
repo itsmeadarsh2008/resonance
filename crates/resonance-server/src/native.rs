@@ -277,14 +277,19 @@ pub async fn create_listen(
             .into_problem_response();
     }
     let private = body.private.unwrap_or(false);
-    let (fan_artist, fan_track, fan_album) =
-        (body.artist.clone(), body.track.clone(), body.album.clone());
+    let (fan_artist, fan_track, fan_album) = crate::hygiene::apply_user_rules(
+        &db,
+        &user.id,
+        &body.artist,
+        &body.track,
+        body.album.as_deref(),
+    );
     let ins = listens::ListenInsert {
         user_id: user.id.clone(),
         listened_at,
-        raw_artist: body.artist,
-        raw_track: body.track,
-        raw_album: body.album,
+        raw_artist: fan_artist.clone(),
+        raw_track: fan_track.clone(),
+        raw_album: fan_album.clone(),
         raw_album_artist: None,
         duration_ms: body.duration_ms,
         source: "native".into(),

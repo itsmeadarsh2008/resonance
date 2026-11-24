@@ -6,6 +6,7 @@ pub mod errors;
 pub mod lastfm;
 pub mod lastfm_read;
 pub mod listenbrainz;
+pub mod hygiene;
 pub mod metadata;
 pub mod native;
 pub mod oauth;
@@ -94,6 +95,29 @@ pub fn router(state: AppState) -> Router {
         )
         // Stats widgets: Wrapped for any period (§11.3)
         .route("/api/v1/users/{name}/wrapped", get(native::wrapped))
+        // Scrobble hygiene + aliases + app passwords + backfill + DLQ (§6, §9, §12)
+        .route(
+            "/api/v1/users/{name}/rules",
+            get(hygiene::list_rules).post(hygiene::add_rule),
+        )
+        .route(
+            "/api/v1/users/{name}/rules/{id}",
+            delete(hygiene::delete_rule),
+        )
+        .route("/api/v1/aliases", post(hygiene::upsert_alias))
+        .route(
+            "/api/v1/users/{name}/app-passwords",
+            get(hygiene::list_app_passwords).post(hygiene::create_app_password),
+        )
+        .route(
+            "/api/v1/users/{name}/app-passwords/{id}",
+            delete(hygiene::revoke_app_password),
+        )
+        .route(
+            "/api/v1/users/{name}/destinations/{id}/backfill",
+            post(hygiene::backfill_destination),
+        )
+        .route("/api/v1/dlq", get(hygiene::list_dlq).post(hygiene::replay_dlq))
         // UI extension slots (§7.7)
         .route(
             "/api/v1/ui/slots",

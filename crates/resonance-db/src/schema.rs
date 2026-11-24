@@ -120,6 +120,20 @@ CREATE TABLE IF NOT EXISTS blocks (
     PRIMARY KEY (blocker_id, blocked_id)
 );
 
+CREATE TABLE IF NOT EXISTS user_rules (
+    id         TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name       TEXT NOT NULL,
+    field      TEXT NOT NULL,
+    pattern    TEXT NOT NULL,
+    action     TEXT NOT NULL DEFAULT 'replace',
+    replacement TEXT NOT NULL DEFAULT '',
+    position   INTEGER NOT NULL DEFAULT 0,
+    enabled    INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_user_rules ON user_rules (user_id, position);
+
 CREATE TABLE IF NOT EXISTS entity_aliases (
     canonical TEXT NOT NULL,
     alias     TEXT NOT NULL,
