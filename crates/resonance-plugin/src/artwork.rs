@@ -113,27 +113,62 @@ async fn track_cover(artist: &str, track: &str, album: Option<&str>) -> Option<A
             }
         }
     }
+    // iTunes search is fuzzy: try the full title first, then once more with
+    // a trailing "(...)" / "[...]" suffix stripped ("Silver (2001 Remaster)"
+    // otherwise matches everyone else's remasters and fails the artist check).
+    let mut attempts = vec![track.to_string()];
+    if let Some(stripped) = strip_trailing_suffix(track) {
+        attempts.push(stripped);
+    }
     let it = Itunes;
-    if let Ok(hits) = it
-        .search(&SearchQuery {
-            artist: artist.into(),
-            track: track.into(),
-            album: album.map(|s| s.into()),
-            limit: 5,
-        })
-        .await
-    {
-        if let Some(c) = hits.into_iter().next() {
-            if let Some(url) = c.cover_url {
-                return Some(Artwork {
-                    url: url.replace("100x100", "600x600"),
-                    source: "itunes".into(),
-                    attribution: None,
-                });
+    for attempt in attempts {
+        if let Ok(hits) = it
+            .search(&SearchQuery {
+                artist: artist.into(),
+                track: attempt,
+                album: album.map(|s| s.into()),
+                limit: 5,
+            })
+            .await
+        {
+            // Same artist-match rule as the Deezer branch: a cover from the
+            // wrong artist is worse than no cover (iTunes search is fuzzy and
+            // the first hit is often unrelated, e.g. "Ride Silver" -> Morcheeba).
+            let al = artist.to_lowercase();
+            let hit = hits.into_iter().find(|c| {
+                c.artist.to_lowercase().contains(&al) || al.contains(&c.artist.to_lowercase())
+            });
+            if let Some(c) = hit {
+                if let Some(url) = c.cover_url {
+                    return Some(Artwork {
+                        url: url.replace("100x100", "600x600"),
+                        source: "itunes".into(),
+                        attribution: None,
+                    });
+                }
             }
         }
     }
     None
+}
+
+/// Strip one trailing " (...)" or " [...]" suffix, if present.
+/// Returns None when there is nothing to strip.
+fn strip_trailing_suffix(track: &str) -> Option<String> {
+    let t = track.trim_end();
+    let open = if t.ends_with(')') {
+        '('
+    } else if t.ends_with(']') {
+        '['
+    } else {
+        return None;
+    };
+    let pos = t.rfind(open)?;
+    let stripped = t[..pos].trim_end();
+    if stripped.is_empty() {
+        return None;
+    }
+    Some(stripped.to_string())
 }
 
 fn urlencode(s: String) -> String {
@@ -173,4 +208,23 @@ pub async fn artwork_for(artist: &str, track: Option<&str>, album: Option<&str>)
     let result = ArtworkResult { cover_url, artist_image };
     cache_put(&key, &result);
     result
+}
+
+#[cfg(test)]
+mod artwork_tests {
+    use super::strip_trailing_suffix;
+
+    #[test]
+    fn strips_remaster_suffix() {
+        assert_eq!(
+            strip_trailing_suffix("Silver (2001 Remaster)").as_deref(),
+            Some("Silver")
+        );
+        assert_eq!(
+            strip_trailing_suffix("Today [Remastered]").as_deref(),
+            Some("Today")
+        );
+        assert_eq!(strip_trailing_suffix("Alison"), None);
+        assert_eq!(strip_trailing_suffix("(Intro)"), None);
+    }
 }
