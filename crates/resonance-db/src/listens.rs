@@ -67,6 +67,13 @@ pub fn insert_listen(
                 "UPDATE users SET scrobble_count = scrobble_count + 1 WHERE id = ?1",
                 params![ins.user_id],
             )?;
+            crate::stats::record_play(
+                conn,
+                &ins.user_id,
+                ins.listened_at,
+                &ins.raw_artist,
+                &ins.raw_track,
+            )?;
             Ok((id, true))
         }
         Err(rusqlite::Error::SqliteFailure(e, _))
@@ -125,10 +132,26 @@ pub fn listen_count(conn: &Connection, user_id: &str) -> Result<i64, DbError> {
 }
 
 pub fn delete_listen(conn: &Connection, user_id: &str, listen_id: &str) -> Result<bool, DbError> {
-    Ok(conn.execute(
+    let row: Option<(i64, String, String)> = conn
+        .query_row(
+            "SELECT listened_at, raw_artist, raw_track FROM listens WHERE id = ?1 AND user_id = ?2",
+            params![listen_id, user_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((listened_at, artist, track)) = row else {
+        return Ok(false);
+    };
+    conn.execute(
         "DELETE FROM listens WHERE id = ?1 AND user_id = ?2",
         params![listen_id, user_id],
-    )? > 0)
+    )?;
+    conn.execute(
+        "UPDATE users SET scrobble_count = scrobble_count - 1 WHERE id = ?1",
+        params![user_id],
+    )?;
+    crate::stats::unrecord_play(conn, user_id, listened_at, &artist, &track)?;
+    Ok(true)
 }
 
 pub fn set_love(

@@ -5,6 +5,7 @@
 
 pub mod listens;
 pub mod schema;
+pub mod stats;
 pub mod social;
 pub mod users;
 

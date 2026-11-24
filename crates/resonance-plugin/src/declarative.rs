@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::provider::{bounded, http_client, Candidate, MetadataProvider, ProviderError, SearchQuery};
 

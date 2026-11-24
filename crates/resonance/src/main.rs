@@ -37,6 +37,13 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum AdminJob {
+    /// Rebuild derived aggregates from the listen log (§13).
+    RebuildStats {
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long, default_value = "resonance.sqlite")]
+        db: String,
+    },
     /// Create a user. First user becomes admin.
     CreateUser {
         username: String,
@@ -82,6 +89,33 @@ async fn main() {
             axum::serve(listener, app).await.expect("serve");
         }
         Command::Admin { job } => match job {
+            AdminJob::RebuildStats { user, db } => {
+                let conn = resonance_db::open(&db).expect("open database");
+                match user {
+                    Some(name) => {
+                        let u = resonance_db::users::find_user_by_name(&conn, &name)
+                            .expect("user lookup");
+                        let n = resonance_db::stats::rebuild_user(&conn, &u.id)
+                            .expect("rebuild");
+                        println!("rebuilt {n} aggregate cells for {name}");
+                    }
+                    None => {
+                        let mut total = 0i64;
+                        let mut stmt = conn.prepare("SELECT id, username FROM users").unwrap();
+                        let rows: Vec<(String, String)> = stmt
+                            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                            .unwrap()
+                            .filter_map(|r| r.ok())
+                            .collect();
+                        for (id, name) in rows {
+                            let n = resonance_db::stats::rebuild_user(&conn, &id).expect("rebuild");
+                            println!("rebuilt {n} aggregate cells for {name}");
+                            total += n;
+                        }
+                        println!("total: {total} cells");
+                    }
+                }
+            }
             AdminJob::CreateUser { username, password, db } => {
                 let conn = resonance_db::open(&db).expect("open database");
                 let empty: i64 = conn
