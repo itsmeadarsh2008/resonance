@@ -1,0 +1,198 @@
+//! Solo-profile schema (SPEC §5.2, §16).
+//!
+//! SQLite is the supported single-user profile; the SQL avoids
+//! Postgres-only constructs so the same statements run on Postgres in the
+//! Community/Public profiles. Monthly partitioning and ClickHouse (§5.3)
+//! apply to those profiles, not here.
+
+pub const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS users (
+    id            TEXT PRIMARY KEY,
+    username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    display_name  TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    email         TEXT,
+    country       TEXT,
+    timezone      TEXT,
+    privacy_profile   INTEGER NOT NULL DEFAULT 0,
+    privacy_history   INTEGER NOT NULL DEFAULT 0,
+    privacy_nowplaying INTEGER NOT NULL DEFAULT 1,
+    scrobble_count INTEGER NOT NULL DEFAULT 0,
+    phase          TEXT NOT NULL DEFAULT 'cold',
+    role           TEXT NOT NULL DEFAULT 'user',
+    created_at     INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_passwords (
+    id          TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    label       TEXT NOT NULL,
+    token_hash  TEXT NOT NULL,
+    md5_verifier TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    revoked_at  INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS auth_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id    TEXT REFERENCES users(id) ON DELETE CASCADE,
+    api_key    TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    consumed_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    sk_hash    TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    api_key    TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    revoked_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS api_clients (
+    api_key       TEXT PRIMARY KEY,
+    secret        TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    disabled_at   INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS personal_access_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    label      TEXT NOT NULL,
+    scopes     TEXT NOT NULL DEFAULT 'scrobble',
+    created_at INTEGER NOT NULL,
+    revoked_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS listens (
+    id            TEXT PRIMARY KEY,
+    user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    listened_at   INTEGER NOT NULL,
+    recording_id  TEXT,
+    raw_artist    TEXT NOT NULL,
+    raw_track     TEXT NOT NULL,
+    raw_album     TEXT,
+    raw_album_artist TEXT,
+    duration_ms   INTEGER,
+    source        TEXT NOT NULL,
+    client        TEXT,
+    additional    TEXT NOT NULL DEFAULT '{}',
+    dedupe_key    TEXT NOT NULL,
+    visibility    INTEGER NOT NULL DEFAULT 0,
+    created_at    INTEGER NOT NULL,
+    UNIQUE (user_id, dedupe_key, listened_at)
+);
+CREATE INDEX IF NOT EXISTS idx_listens_user_time ON listens (user_id, listened_at DESC);
+CREATE INDEX IF NOT EXISTS idx_listens_recording ON listens (recording_id, listened_at DESC);
+
+CREATE TABLE IF NOT EXISTS loves (
+    user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    artist       TEXT NOT NULL,
+    track        TEXT NOT NULL,
+    recording_id TEXT,
+    created_at   INTEGER NOT NULL,
+    PRIMARY KEY (user_id, artist, track)
+);
+
+CREATE TABLE IF NOT EXISTS nowplaying (
+    user_id    TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    artist     TEXT NOT NULL,
+    track      TEXT NOT NULL,
+    album      TEXT,
+    started_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS follows (
+    follower_id  TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    followed_id  TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    approved_at  INTEGER,
+    created_at   INTEGER NOT NULL,
+    PRIMARY KEY (follower_id, followed_id)
+);
+
+CREATE TABLE IF NOT EXISTS blocks (
+    blocker_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    blocked_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (blocker_id, blocked_id)
+);
+
+CREATE TABLE IF NOT EXISTS entity_aliases (
+    canonical TEXT NOT NULL,
+    alias     TEXT NOT NULL,
+    kind      TEXT NOT NULL,
+    PRIMARY KEY (alias, kind)
+);
+
+CREATE TABLE IF NOT EXISTS destinations (
+    id        TEXT PRIMARY KEY,
+    user_id   TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind      TEXT NOT NULL,
+    config    TEXT NOT NULL DEFAULT '{}',
+    enabled   INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS delivery_queue (
+    id             TEXT PRIMARY KEY,
+    destination_id TEXT NOT NULL REFERENCES destinations(id) ON DELETE CASCADE,
+    listen_id      TEXT,
+    payload        TEXT NOT NULL,
+    attempts       INTEGER NOT NULL DEFAULT 0,
+    next_attempt   INTEGER NOT NULL,
+    created_at     INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS delivery_dlq (
+    id             TEXT PRIMARY KEY,
+    destination_id TEXT NOT NULL,
+    listen_id      TEXT,
+    payload        TEXT NOT NULL,
+    last_error     TEXT NOT NULL,
+    created_at     INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS imports (
+    id         TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    source     TEXT NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'pending',
+    checkpoint TEXT,
+    dry_run    INTEGER NOT NULL DEFAULT 0,
+    report     TEXT,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS aggregate_daily (
+    user_id   TEXT NOT NULL,
+    day       TEXT NOT NULL,
+    artist    TEXT NOT NULL,
+    track     TEXT NOT NULL,
+    plays     INTEGER NOT NULL,
+    PRIMARY KEY (user_id, day, artist, track)
+);
+
+CREATE TABLE IF NOT EXISTS plugin_installs (
+    plugin_id  TEXT PRIMARY KEY,
+    enabled    INTEGER NOT NULL DEFAULT 1,
+    config     TEXT NOT NULL DEFAULT '{}',
+    installed_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS web_sessions (
+    id         TEXT PRIMARY KEY,
+    data       TEXT NOT NULL,
+    expiry     INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id        TEXT PRIMARY KEY,
+    user_id   TEXT,
+    action    TEXT NOT NULL,
+    detail    TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL
+);
+"#;

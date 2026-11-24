@@ -7,13 +7,21 @@ description = "Resonance protocol adapters: Last.fm 2.0, AS 1.2, ListenBrainz, n
 
 [dependencies]
 resonance-core = { path = "../resonance-core" }
+resonance-db = { path = "../resonance-db" }
+resonance-recommender = { path = "../resonance-recommender" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 axum = { workspace = true }
+axum-login = { workspace = true }
+tower-sessions = { workspace = true }
 tokio = { workspace = true }
+tower = { workspace = true }
 thiserror = { workspace = true }
 chrono = { workspace = true }
-
-[dev-dependencies]
-axum = { workspace = true }
-tokio = { workspace = true }
+uuid = { workspace = true }
+rusqlite = { workspace = true }
+md5 = { workspace = true }
+tokio-stream = { workspace = true }
+async-trait = { workspace = true }
+time = { workspace = true }
+serde_urlencoded = { workspace = true }

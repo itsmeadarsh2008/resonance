@@ -1,0 +1,230 @@
+//! Follow graph, blocks, destinations, delivery queue/DLQ, imports (SPEC §10, §12).
+
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+use uuid::Uuid;
+
+use crate::DbError;
+
+fn now() -> i64 {
+    Utc::now().timestamp()
+}
+
+// --- social ---------------------------------------------------------------
+
+pub fn follow(conn: &Connection, follower: &str, followed: &str) -> Result<(), DbError> {
+    if follower == followed {
+        return Err(DbError::Auth("cannot follow yourself".into()));
+    }
+    if is_blocked(conn, follower, followed)? || is_blocked(conn, followed, follower)? {
+        return Err(DbError::Auth("blocked".into()));
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO follows (follower_id, followed_id, created_at) VALUES (?1,?2,?3)",
+        params![follower, followed, now()],
+    )?;
+    Ok(())
+}
+
+pub fn unfollow(conn: &Connection, follower: &str, followed: &str) -> Result<(), DbError> {
+    conn.execute(
+        "DELETE FROM follows WHERE follower_id = ?1 AND followed_id = ?2",
+        params![follower, followed],
+    )?;
+    Ok(())
+}
+
+/// Mutual follows = Last.fm `getFriends` semantics (§10.1).
+pub fn friends(conn: &Connection, user_id: &str) -> Result<Vec<String>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT f1.followed_id FROM follows f1
+         JOIN follows f2 ON f2.follower_id = f1.followed_id AND f2.followed_id = f1.follower_id
+         WHERE f1.follower_id = ?1",
+    )?;
+    let mut out: Vec<String> = Vec::new();
+    for row in stmt.query_map(params![user_id], |r| r.get(0))? {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+pub fn followers(conn: &Connection, user_id: &str) -> Result<Vec<String>, DbError> {
+    let mut stmt =
+        conn.prepare("SELECT follower_id FROM follows WHERE followed_id = ?1")?;
+    let mut out: Vec<String> = Vec::new();
+    for row in stmt.query_map(params![user_id], |r| r.get(0))? {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+pub fn block(conn: &Connection, blocker: &str, blocked: &str) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO blocks (blocker_id, blocked_id, created_at) VALUES (?1,?2,?3)",
+        params![blocker, blocked, now()],
+    )?;
+    unfollow(conn, blocker, blocked)?;
+    unfollow(conn, blocked, blocker)?;
+    Ok(())
+}
+
+pub fn is_blocked(conn: &Connection, blocker: &str, blocked: &str) -> Result<bool, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM blocks WHERE blocker_id = ?1 AND blocked_id = ?2",
+            params![blocker, blocked],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+// --- destinations / delivery ----------------------------------------------
+
+pub struct DestinationRow {
+    pub id: String,
+    pub kind: String,
+    pub config: String,
+    pub enabled: bool,
+}
+
+pub fn add_destination(
+    conn: &Connection,
+    user_id: &str,
+    kind: &str,
+    config: &str,
+) -> Result<String, DbError> {
+    let id = Uuid::now_v7().to_string();
+    conn.execute(
+        "INSERT INTO destinations (id, user_id, kind, config, created_at) VALUES (?1,?2,?3,?4,?5)",
+        params![id, user_id, kind, config, now()],
+    )?;
+    Ok(id)
+}
+
+pub fn user_destinations(conn: &Connection, user_id: &str) -> Result<Vec<DestinationRow>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, kind, config, enabled FROM destinations WHERE user_id = ?1",
+    )?;
+    let mut out = Vec::new();
+    for row in stmt
+        .query_map(params![user_id], |r| {
+            Ok(DestinationRow {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                config: r.get(2)?,
+                enabled: r.get::<_, i64>(3)? != 0,
+            })
+        })? {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+pub fn enqueue_delivery(
+    conn: &Connection,
+    destination_id: &str,
+    listen_id: Option<&str>,
+    payload: &str,
+) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT INTO delivery_queue (id, destination_id, listen_id, payload, next_attempt, created_at)
+         VALUES (?1,?2,?3,?4,?5,?6)",
+        params![
+            Uuid::now_v7().to_string(),
+            destination_id,
+            listen_id,
+            payload,
+            now(),
+            now()
+        ],
+    )?;
+    Ok(())
+}
+
+/// One queued delivery row: (id, destination_id, listen_id, payload, attempts).
+pub type DeliveryRow = (String, String, Option<String>, String, i64);
+
+pub fn due_deliveries(conn: &Connection, limit: i64) -> Result<Vec<DeliveryRow>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, destination_id, listen_id, payload, attempts FROM delivery_queue
+         WHERE next_attempt <= ?1 ORDER BY created_at LIMIT ?2",
+    )?;
+    let mut out: Vec<DeliveryRow> = Vec::new();
+    for row in stmt
+        .query_map(params![now(), limit], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })? {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+pub fn delivery_failed(
+    conn: &Connection,
+    id: &str,
+    error: &str,
+    retry_in_secs: Option<i64>,
+) -> Result<(), DbError> {
+    match retry_in_secs {
+        Some(delay) => {
+            conn.execute(
+                "UPDATE delivery_queue SET attempts = attempts + 1, next_attempt = ?1 WHERE id = ?2",
+                params![now() + delay, id],
+            )?;
+        }
+        None => {
+            let row: Option<(String, Option<String>, String)> = conn
+                .query_row(
+                    "SELECT destination_id, listen_id, payload FROM delivery_queue WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((dest, listen, payload)) = row {
+                conn.execute(
+                    "INSERT INTO delivery_dlq (id, destination_id, listen_id, payload, last_error, created_at)
+                     VALUES (?1,?2,?3,?4,?5,?6)",
+                    params![Uuid::now_v7().to_string(), dest, listen, payload, error, now()],
+                )?;
+                conn.execute("DELETE FROM delivery_queue WHERE id = ?1", params![id])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn delivery_done(conn: &Connection, id: &str) -> Result<(), DbError> {
+    conn.execute("DELETE FROM delivery_queue WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+// --- imports ----------------------------------------------------------------
+
+pub fn create_import(
+    conn: &Connection,
+    user_id: &str,
+    source: &str,
+    dry_run: bool,
+) -> Result<String, DbError> {
+    let id = Uuid::now_v7().to_string();
+    conn.execute(
+        "INSERT INTO imports (id, user_id, source, dry_run, created_at) VALUES (?1,?2,?3,?4,?5)",
+        params![id, user_id, source, dry_run as i64, now()],
+    )?;
+    Ok(id)
+}
+
+pub fn update_import(
+    conn: &Connection,
+    id: &str,
+    status: &str,
+    checkpoint: Option<&str>,
+    report: Option<&str>,
+) -> Result<(), DbError> {
+    conn.execute(
+        "UPDATE imports SET status = ?1, checkpoint = COALESCE(?2, checkpoint), report = COALESCE(?3, report) WHERE id = ?4",
+        params![status, checkpoint, report, id],
+    )?;
+    Ok(())
+}

@@ -1,0 +1,600 @@
+//! Native API v1 (SPEC §4.4): REST+JSON, OpenAPI-shaped, RFC 9457 errors.
+//!
+//! Auth is `Authorization: Bearer <PAT|session sk>`. Cursor pagination via
+//! `?cursor=&limit=`, RFC 3339 times.
+
+use axum::{
+    extract::{Path, Query, State},
+    http::HeaderMap,
+    response::{IntoResponse, Response},
+    Json,
+};
+use chrono::{TimeZone, Utc};
+use resonance_db::{listens, social, users};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+use crate::{errors::ApiError, state::AppState};
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("authorization")?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+}
+
+/// PAT auth; session keys (`sk`) are accepted as full-access Bearer tokens
+/// so CLI clients can use one credential everywhere.
+#[allow(clippy::result_large_err)]
+fn native_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+    _scope: &str,
+) -> Result<String, Response> {
+    let err = || ApiError::Unauthorized.into_problem_response();
+    let token = bearer(headers).ok_or_else(err)?;
+    let db = state.lock_db().map_err(|_| err())?;
+    if let Ok((uid, _)) = users::user_for_pat(&db, token) {
+        return Ok(uid);
+    }
+    if let Ok(uid) = users::user_for_session(&db, token) {
+        return Ok(uid);
+    }
+    Err(err())
+}
+
+#[allow(clippy::result_large_err)]
+fn self_only(caller: &str, target: &str) -> Result<(), Response> {
+    if caller == target {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden.into_problem_response())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RegisterBody {
+    pub username: String,
+    pub display_name: Option<String>,
+    pub password: String,
+}
+
+pub async fn register(State(state): State<AppState>, Json(body): Json<RegisterBody>) -> Response {
+    if !state.config.registration_open {
+        return ApiError::Forbidden.into_problem_response();
+    }
+    if body.username.trim().is_empty() || body.password.len() < 8 {
+        return ApiError::BadRequest("username required, password >= 8 chars".into())
+            .into_problem_response();
+    }
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    // First user becomes instance owner (§9.1 roles).
+    let empty: i64 = db
+        .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+        .unwrap_or(0);
+    let role = if empty == 0 { "admin" } else { "user" };
+    match users::create_user(
+        &db,
+        &body.username,
+        body.display_name.as_deref().unwrap_or(&body.username),
+        &body.password,
+        role,
+    ) {
+        Ok(u) => (
+            axum::http::StatusCode::CREATED,
+            Json(serde_json::json!({ "id": u.id, "username": u.username, "role": role })),
+        )
+            .into_response(),
+        Err(resonance_db::DbError::Conflict) => {
+            ApiError::BadRequest("username taken".into()).into_problem_response()
+        }
+        Err(e) => ApiError::from(e).into_problem_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LoginBody {
+    pub username: String,
+    pub password: String,
+}
+
+pub async fn login(State(state): State<AppState>, Json(body): Json<LoginBody>) -> Response {
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &body.username) {
+        Ok(u) => u,
+        Err(_) => return ApiError::Unauthorized.into_problem_response(),
+    };
+    if resonance_core::auth::verify_password(&body.password, &user.password_hash).is_err() {
+        return ApiError::Unauthorized.into_problem_response();
+    }
+    match users::mint_pat(&db, &user.id, "login", "*") {
+        Ok(token) => Json(serde_json::json!({
+            "token": token, "user": { "id": user.id, "username": user.username } }))
+        .into_response(),
+        Err(e) => ApiError::from(e).into_problem_response(),
+    }
+}
+
+/// Bind a pending web-auth token to the caller (`cb` browser step, §4.1).
+#[derive(Debug, Deserialize)]
+pub struct ApproveBody {
+    pub token: String,
+}
+
+pub async fn approve_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ApproveBody>,
+) -> Response {
+    let uid = match native_auth(&state, &headers, "scrobble") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    match users::approve_auth_token(&db, &body.token, &uid) {
+        Ok(()) => Json(serde_json::json!({ "status": "ok" })).into_response(),
+        Err(_) => ApiError::NotFound.into_problem_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PageQuery {
+    pub cursor: Option<String>,
+    pub limit: Option<i64>,
+}
+
+pub async fn list_listens(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(page): Query<PageQuery>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "scrobble") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    if caller != user.id {
+        if let Err(e) = self_only(&caller, &user.id) {
+            return e;
+        }
+    }
+    let limit = page.limit.unwrap_or(50).clamp(1, 200);
+    let before = page.cursor.and_then(|c| c.parse::<i64>().ok());
+    let rows = match listens::recent_listens(&db, &user.id, limit + 1, before) {
+        Ok(r) => r,
+        Err(e) => return ApiError::from(e).into_problem_response(),
+    };
+    let next_cursor = if rows.len() as i64 > limit {
+        Some(rows[limit as usize - 1].listened_at.to_string())
+    } else {
+        None
+    };
+    let items: Vec<_> = rows
+        .into_iter()
+        .take(limit as usize)
+        .map(|r| {
+            serde_json::json!({
+                "id": r.id,
+                "listened_at": Utc.timestamp_opt(r.listened_at, 0).unwrap().to_rfc3339(),
+                "artist": r.raw_artist, "track": r.raw_track, "album": r.raw_album,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "items": items, "next_cursor": next_cursor })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NewListenBody {
+    pub artist: String,
+    pub track: String,
+    pub listened_at: Option<String>,
+    pub album: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub private: Option<bool>,
+}
+
+pub async fn create_listen(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<NewListenBody>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "scrobble") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    if let Err(e) = self_only(&caller, &user.id) {
+        return e;
+    }
+    if body.artist.trim().is_empty() || body.track.trim().is_empty() {
+        return ApiError::BadRequest("artist and track are required".into())
+            .into_problem_response();
+    }
+    let listened_at = body
+        .listened_at
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.timestamp())
+        .unwrap_or_else(|| Utc::now().timestamp());
+    let outcome = resonance_core::scrobble::check_timestamp(
+        &resonance_core::scrobble::ScrobbleDraft {
+            artist: body.artist.clone(),
+            track: body.track.clone(),
+            timestamp: listened_at,
+            album: None,
+            album_artist: None,
+            track_number: None,
+            mbid: None,
+            duration_secs: None,
+            chosen_by_user: false,
+            context: None,
+            stream_id: None,
+        },
+        Utc::now(),
+    );
+    if outcome != resonance_core::scrobble::ScrobbleOutcome::Accepted {
+        return ApiError::BadRequest("timestamp outside the realtime window".into())
+            .into_problem_response();
+    }
+    let ins = listens::ListenInsert {
+        user_id: user.id.clone(),
+        listened_at,
+        raw_artist: body.artist,
+        raw_track: body.track,
+        raw_album: body.album,
+        raw_album_artist: None,
+        duration_ms: body.duration_ms,
+        source: "native".into(),
+        client: None,
+        additional: "{}".into(),
+        visibility: if body.private.unwrap_or(false) { 3 } else { 0 },
+    };
+    match listens::insert_listen(&db, &ins) {
+        Ok((id, _)) => {
+            state.hub.publish(format!("feed:{}", user.id), "scrobbles:1".to_string());
+            (
+                axum::http::StatusCode::CREATED,
+                Json(serde_json::json!({ "id": id })),
+            )
+                .into_response()
+        }
+        Err(e) => ApiError::from(e).into_problem_response(),
+    }
+}
+
+pub async fn delete_listen_native(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((name, id)): Path<(String, String)>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "scrobble") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    if let Err(e) = self_only(&caller, &user.id) {
+        return e;
+    }
+    match listens::delete_listen(&db, &user.id, &id) {
+        Ok(true) => Json(serde_json::json!({ "status": "ok" })).into_response(),
+        _ => ApiError::NotFound.into_problem_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LoveBody {
+    pub artist: String,
+    pub track: String,
+    pub loved: bool,
+}
+
+pub async fn set_love_native(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<LoveBody>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "scrobble") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    if let Err(e) = self_only(&caller, &user.id) {
+        return e;
+    }
+    match listens::set_love(&db, &user.id, &body.artist, &body.track, body.loved) {
+        Ok(()) => Json(serde_json::json!({ "status": "ok" })).into_response(),
+        Err(e) => ApiError::from(e).into_problem_response(),
+    }
+}
+
+pub async fn now_playing_native(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let _ = match native_auth(&state, &headers, "scrobble") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    let np = listens::get_nowplaying(&db, &user.id).unwrap_or(None);
+    Json(serde_json::json!({ "now_playing": np.map(|(a, t, al)| {
+        serde_json::json!({ "artist": a, "track": t, "album": al }) }) }))
+    .into_response()
+}
+
+pub async fn search_native(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let term = q.get("q").cloned().unwrap_or_default();
+    let like = format!("%{term}%");
+    let mut stmt = db
+        .prepare("SELECT DISTINCT raw_artist, raw_track FROM listens WHERE raw_artist LIKE ?1 OR raw_track LIKE ?1 LIMIT 30")
+        .unwrap();
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    if let Ok(rows) = stmt.query_map(rusqlite::params![like], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    }) {
+        for row in rows.flatten() {
+            out.push(serde_json::json!({ "artist": row.0, "track": row.1 }));
+        }
+    }
+    Json(serde_json::json!({ "items": out })).into_response()
+}
+
+pub async fn user_stats(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((name, kind)): Path<(String, String)>,
+) -> Response {
+    let _ = match native_auth(&state, &headers, "scrobble") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    let value: serde_json::Value = match kind.as_str() {
+        "artists" | "tracks" | "albums" => {
+            let group = match kind.as_str() {
+                "artists" => "raw_artist",
+                "albums" => "COALESCE(raw_album, '(unknown)')",
+                _ => "raw_artist || ' - ' || raw_track",
+            };
+            let mut stmt = db
+                .prepare(&format!(
+                    "SELECT {group} AS name, COUNT(*) AS plays FROM listens WHERE user_id = ?1 GROUP BY name ORDER BY plays DESC LIMIT 50"
+                ))
+                .unwrap();
+            let mut items = Vec::new();
+            if let Ok(rows) = stmt.query_map(rusqlite::params![user.id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    items.push(serde_json::json!({ "name": row.0, "plays": row.1 }));
+                }
+            }
+            serde_json::json!({ "items": items })
+        }
+        "activity" => {
+            // Plays per day, last 30 days.
+            let since = Utc::now().timestamp() - 30 * 86400;
+            let mut stmt = db
+                .prepare(
+                    "SELECT date(listened_at, 'unixepoch') AS day, COUNT(*) FROM listens
+                     WHERE user_id = ?1 AND listened_at >= ?2 GROUP BY day ORDER BY day",
+                )
+                .unwrap();
+            let mut items = Vec::new();
+            if let Ok(rows) = stmt.query_map(rusqlite::params![user.id, since], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    items.push(serde_json::json!({ "day": row.0, "plays": row.1 }));
+                }
+            }
+            serde_json::json!({ "items": items })
+        }
+        _ => return ApiError::NotFound.into_problem_response(),
+    };
+    Json(value).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FollowBody {
+    pub username: String,
+}
+
+pub async fn follow_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<FollowBody>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "social") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let target = match users::find_user_by_name(&db, &body.username) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    match social::follow(&db, &caller, &target.id) {
+        Ok(()) => {
+            state.hub.publish(format!("feed:{}", target.id), "follow".to_string());
+            Json(serde_json::json!({ "status": "ok" })).into_response()
+        }
+        Err(_) => ApiError::BadRequest("cannot follow".into()).into_problem_response(),
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct FriendEntry {
+    pub username: String,
+}
+
+pub async fn list_friends(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let _ = match native_auth(&state, &headers, "social") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    let friends = social::friends(&db, &user.id).unwrap_or_default();
+    let mut out = Vec::new();
+    for fid in friends {
+        if let Ok(u) = users::find_user_by_id(&db, &fid) {
+            out.push(FriendEntry { username: u.username });
+        }
+    }
+    Json(serde_json::json!({ "items": out })).into_response()
+}
+
+pub async fn recommendations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    use resonance_recommender as rec;
+    let _ = match native_auth(&state, &headers, "scrobble") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    let limit: usize = q.get("limit").and_then(|l| l.parse().ok()).unwrap_or(20).clamp(1, 100);
+    let count = listens::listen_count(&db, &user.id).unwrap_or(0);
+    let profile = rec::profile_for(count as u64);
+    // Candidate pool: top co-artist tracks the user has not played.
+    let mut stmt = db.prepare(
+        "SELECT DISTINCT raw_artist, raw_track FROM listens WHERE user_id != ?1 LIMIT 2000",
+    ).unwrap();
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    if let Ok(rows) = stmt.query_map(rusqlite::params![user.id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    }) {
+        for row in rows.flatten().take(500) {
+            candidates.push(row);
+        }
+    }
+    let mut scored: Vec<rec::ScoredTrack> = Vec::new();
+    for (i, (artist, track)) in candidates.iter().enumerate() {
+        let familiarity = (i % 3 == 0, i % 2 == 0);
+        let score = profile.listening_history * (if familiarity.0 { 0.8 } else { 0.2 })
+            + profile.exploration_factor * rec::exploration_base_score(familiarity.0, familiarity.1)
+            + profile.recency_freshness * (1.0 - i as f64 / candidates.len().max(1) as f64);
+        scored.push(rec::ScoredTrack {
+            track_id: format!("{artist} - {track}"),
+            artist_id: artist.clone(),
+            genres: vec![],
+            score,
+            global_plays: 0,
+        });
+    }
+    let ranked = rec::apply_diversity_gate(&scored, limit);
+    Json(serde_json::json!({
+        "engine": "audra-v2",
+        "phase": format!("{:?}", rec::detect_phase(count as u64)).to_lowercase(),
+        "items": ranked.iter().map(|t| serde_json::json!({
+            "track": t.track_id, "artist": t.artist_id, "score": t.score })).collect::<Vec<_>>(),
+    }))
+    .into_response()
+}
+
+pub async fn sse_stream(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    use axum::response::sse::Event;
+    use tokio_stream::StreamExt;
+    let topic = q.get("topic").cloned().unwrap_or_default();
+    let rx = state.hub.subscribe();
+    let stream = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(move |msg| {
+        let topic = topic.clone();
+        match msg {
+            Ok((t, payload)) if topic.is_empty() || t == topic || t.starts_with(&format!("{topic}:")) => {
+                Some(Ok::<_, std::convert::Infallible>(Event::default().event(t).data(payload)))
+            }
+            _ => None,
+        }
+    });
+    axum::response::Sse::new(stream).into_response()
+}

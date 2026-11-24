@@ -17,3 +17,5 @@ resonance-server = { path = "../resonance-server" }
 axum = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true }
+rusqlite = { workspace = true }
+resonance-db = { path = "../resonance-db" }

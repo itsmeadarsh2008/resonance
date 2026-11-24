@@ -25,6 +25,9 @@ pub struct ScrobbleDraft {
     pub track_number: Option<u32>,
     pub mbid: Option<String>,
     pub duration_secs: Option<u32>,
+    pub chosen_by_user: bool,
+    pub context: Option<String>,
+    pub stream_id: Option<String>,
 }
 
 /// Why a scrobble was ignored (`ignoredMessage.code`, §4.1.2).
@@ -116,6 +119,9 @@ mod tests {
             track_number: None,
             mbid: None,
             duration_secs: None,
+            chosen_by_user: false,
+            context: None,
+            stream_id: None,
         }
     }
 

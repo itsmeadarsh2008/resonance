@@ -6,6 +6,7 @@
 //! dedupe → persist).
 
 pub mod as12;
+pub mod auth;
 pub mod dedupe;
 pub mod domain;
 pub mod error;
