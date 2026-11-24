@@ -8,7 +8,8 @@ import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/use-api";
 import { IconRss, IconUser } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
@@ -27,6 +28,16 @@ interface FeedItem {
   text?: string;
 }
 
+interface CompareResult {
+  user: string;
+  other: string;
+  score: number;
+  shared_count: number;
+  artists_user: number;
+  artists_other: number;
+  shared_artists: { artist: string; plays_user: number; plays_other: number }[];
+}
+
 export default function FriendsPage() {
   const { session } = useAuth();
   const router = useRouter();
@@ -43,6 +54,22 @@ export default function FriendsPage() {
   const notes = useApi<{ items: { id: string; kind: string; text: string; read: boolean }[] }>(
     session ? `${base}/notifications` : null,
   );
+  const [compareWith, setCompareWith] = useState<string | null>(null);
+  const [compareData, setCompareData] = useState<CompareResult | null>(null);
+  const [compareLoading, setCompareLoading] = useState(false);
+
+  useEffect(() => {
+    if (!compareWith || !session || !base) return;
+    let live = true;
+    setCompareLoading(true);
+    api<CompareResult>(`${base}/compare?with=${encodeURIComponent(compareWith)}`, session.token)
+      .then((d) => live && setCompareData(d))
+      .catch(() => live && setCompareData(null))
+      .finally(() => live && setCompareLoading(false));
+    return () => {
+      live = false;
+    };
+  }, [compareWith, session, base]);
 
   if (!session) return null;
 
@@ -70,15 +97,59 @@ export default function FriendsPage() {
 
   return (
     <div className="flex flex-col gap-6">
+      <div>
+        <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">Social</p>
+        <h1 className="font-heading text-2xl font-bold">Friends</h1>
+      </div>
       <div className="flex gap-2">
         <Input
           placeholder="Follow by username…"
           value={name}
           onChange={(e) => setName(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && name.trim() && follow(name.trim())}
+          aria-label="Username to follow"
         />
         <Button onClick={() => name.trim() && follow(name.trim())}>Follow</Button>
       </div>
+
+      {(compareWith || compareData) && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">
+              You × {compareWith}
+              {compareData && (
+                <span className="ml-2 font-mono text-primary">{compareData.score}%</span>
+              )}
+            </CardTitle>
+            <CardDescription>
+              {compareLoading
+                ? "Comparing taste…"
+                : compareData
+                  ? `${compareData.shared_count} shared artists · you ${compareData.artists_user}, them ${compareData.artists_other}`
+                  : "Could not compare."}
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            {compareLoading ? (
+              <div className="flex flex-col gap-2">
+                <Skeleton className="h-6 w-full" />
+                <Skeleton className="h-6 w-full" />
+              </div>
+            ) : (
+              <ol className="flex flex-col gap-1 text-sm">
+                {compareData?.shared_artists.map((s) => (
+                  <li key={s.artist} className="flex justify-between gap-2">
+                    <span className="truncate">{s.artist}</span>
+                    <span className="shrink-0 font-mono tabular-nums text-muted-foreground">
+                      {s.plays_user} / {s.plays_other}
+                    </span>
+                  </li>
+                ))}
+              </ol>
+            )}
+          </CardContent>
+        </Card>
+      )}
 
       <Tabs defaultValue="feed">
         <TabsList>
@@ -136,9 +207,21 @@ export default function FriendsPage() {
                       </Avatar>
                       {f.username}
                     </span>
-                    <Button variant="ghost" size="sm" onClick={() => unfollow(f.username)}>
-                      Unfollow
-                    </Button>
+                    <span className="flex gap-1">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                          setCompareData(null);
+                          setCompareWith(f.username);
+                        }}
+                      >
+                        Compare
+                      </Button>
+                      <Button variant="ghost" size="sm" onClick={() => unfollow(f.username)}>
+                        Unfollow
+                      </Button>
+                    </span>
                   </div>
                 ))
               ) : (

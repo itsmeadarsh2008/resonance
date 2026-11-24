@@ -59,6 +59,10 @@ export default function AdminPage() {
 
   return (
     <div className="flex flex-col gap-6">
+      <div>
+        <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">Operate</p>
+        <h1 className="font-heading text-2xl font-bold">Admin</h1>
+      </div>
       <Card>
         <CardHeader>
           <CardTitle>Metadata providers</CardTitle>

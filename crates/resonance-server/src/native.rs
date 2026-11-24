@@ -410,23 +410,45 @@ pub async fn now_playing_native(
 
 pub async fn search_native(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
+    let _ = match native_auth(&state, &headers, "read") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
     let db = match state.lock_db() {
         Ok(db) => db,
         Err(e) => return e.into_problem_response(),
     };
     let term = q.get("q").cloned().unwrap_or_default();
-    let like = format!("%{term}%");
-    let mut stmt = db
-        .prepare("SELECT DISTINCT raw_artist, raw_track FROM listens WHERE raw_artist LIKE ?1 OR raw_track LIKE ?1 LIMIT 30")
-        .unwrap();
+    if term.trim().is_empty() {
+        return ApiError::BadRequest("q is required".into()).into_problem_response();
+    }
+    // Escape LIKE metacharacters so a literal % or _ can't widen the match.
+    let esc = term.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    let like = format!("%{esc}%");
     let mut out: Vec<serde_json::Value> = Vec::new();
-    if let Ok(rows) = stmt.query_map(rusqlite::params![like], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    }) {
-        for row in rows.flatten() {
-            out.push(serde_json::json!({ "artist": row.0, "track": row.1 }));
+    if let Ok(mut stmt) = db.prepare(
+        "SELECT raw_artist, raw_track, MAX(raw_album), COUNT(*), MAX(listened_at)
+         FROM listens WHERE raw_artist LIKE ?1 ESCAPE '\\' OR raw_track LIKE ?1 ESCAPE '\\'
+         GROUP BY raw_artist, raw_track ORDER BY COUNT(*) DESC LIMIT 30",
+    ) {
+        if let Ok(rows) = stmt.query_map(rusqlite::params![like], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        }) {
+            for row in rows.flatten() {
+                out.push(serde_json::json!({
+                    "artist": row.0, "track": row.1, "album": row.2,
+                    "plays": row.3, "last_played": row.4,
+                }));
+            }
         }
     }
     Json(serde_json::json!({ "items": out })).into_response()
@@ -846,30 +868,94 @@ pub async fn wrapped(
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    let days: i64 = match q.get("period").map(|p| p.as_str()) {
-        Some("month") => 30,
-        Some("week") => 7,
-        _ => 365,
+    let period = q.get("period").map(|p| p.as_str()).unwrap_or("month");
+    let (days, all_time): (i64, bool) = match period {
+        "day" => (1, false),
+        "week" => (7, false),
+        "month" => (30, false),
+        "year" => (365, false),
+        "all" => (0, true),
+        _ => (30, false),
     };
-    let since = chrono::Utc::now().timestamp() - days * 86400;
+    let now_ts = chrono::Utc::now().timestamp();
+    let since = if all_time { 0 } else { now_ts - days * 86400 };
     let rows = listens::recent_listens(&db, &user.id, i64::MAX, None).unwrap_or_default();
     let in_period: Vec<_> = rows.into_iter().filter(|r| r.listened_at >= since).collect();
     let total_plays = in_period.len() as i64;
     let mut minutes = 0i64;
     let mut by_artist: HashMap<String, i64> = HashMap::new();
     let mut by_track: HashMap<(String, String), i64> = HashMap::new();
+    let mut by_album: HashMap<(String, String), i64> = HashMap::new();
     let mut clock = vec![vec![0i64; 7]; 24];
     let mut artists_before: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut distinct_days: std::collections::HashSet<String> = std::collections::HashSet::new();
     for r in &in_period {
         *by_artist.entry(r.raw_artist.clone()).or_insert(0) += 1;
         *by_track.entry((r.raw_artist.clone(), r.raw_track.clone())).or_insert(0) += 1;
+        if let Some(album) = r.raw_album.clone().filter(|a| !a.trim().is_empty()) {
+            *by_album.entry((r.raw_artist.clone(), album)).or_insert(0) += 1;
+        }
         if let Some(d) = chrono::DateTime::from_timestamp(r.listened_at, 0) {
             use chrono::{Datelike, Timelike};
             let h = d.hour() as usize;
             let w = d.weekday().num_days_from_monday() as usize;
             clock[h][w] += 1;
+            distinct_days.insert(d.format("%Y-%m-%d").to_string());
         }
     }
+    let total_tracks = by_track.len() as i64;
+    let total_artists = by_artist.len() as i64;
+    let total_albums = by_album.len() as i64;
+    let days_active = distinct_days.len() as i64;
+    let avg_daily_plays = if days_active > 0 {
+        (total_plays as f64 / days_active as f64 * 10.0).round() / 10.0
+    } else {
+        0.0
+    };
+    // Streaks over the period's distinct days (current run + longest run).
+    let mut sorted_days: Vec<_> = distinct_days.into_iter().collect();
+    sorted_days.sort();
+    let mut longest_streak = 0i64;
+    let mut run = 0i64;
+    let mut prev: Option<chrono::NaiveDate> = None;
+    for day in &sorted_days {
+        let Ok(date) = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d") else {
+            continue;
+        };
+        match prev {
+            Some(p) if date == p + chrono::Duration::days(1) => run += 1,
+            _ => run = 1,
+        }
+        longest_streak = longest_streak.max(run);
+        prev = Some(date);
+    }
+    // Activity grid: 26 weeks ending today, Monday-first columns, leading
+    // nulls for the partial first week (koito-style heatmap payload).
+    let today = chrono::DateTime::from_timestamp(now_ts, 0)
+        .map(|d| d.date_naive())
+        .unwrap_or_else(|| chrono::Utc::now().date_naive());
+    let mut day_counts: HashMap<chrono::NaiveDate, i64> = HashMap::new();
+    for r in &in_period {
+        if let Some(d) = chrono::DateTime::from_timestamp(r.listened_at, 0) {
+            *day_counts.entry(d.date_naive()).or_insert(0) += 1;
+        }
+    }
+    let mut cells: Vec<Option<i64>> = Vec::with_capacity(182);
+    for k in (0..182).rev() {
+        let date = today - chrono::Duration::days(k);
+        cells.push(Some(day_counts.get(&date).copied().unwrap_or(0)));
+    }
+    {
+        // Pad the first column so weeks start on Monday.
+        use chrono::Datelike;
+        let first = today - chrono::Duration::days(181);
+        let pad = first.weekday().num_days_from_monday() as usize;
+        let mut padded: Vec<Option<i64>> = vec![None; pad];
+        padded.extend(cells);
+        cells = padded;
+    }
+    let activity_weeks: Vec<Vec<Option<i64>>> = cells.chunks(7).map(|w| w.to_vec()).collect();
+    let activity_start = today - chrono::Duration::days(181);
     // Duration + pre-period artists need full rows (recent_listens omits duration).
     if let Ok(mut stmt) = db.prepare(
         "SELECT COALESCE(SUM(duration_ms),0), COUNT(*) FROM listens WHERE user_id = ?1 AND listened_at >= ?2",
@@ -896,14 +982,111 @@ pub async fn wrapped(
     let mut top_tracks: Vec<_> = by_track.into_iter().collect();
     top_tracks.sort_by_key(|(_, plays)| std::cmp::Reverse(*plays));
     top_tracks.truncate(5);
+    let mut top_albums: Vec<_> = by_album.into_iter().collect();
+    top_albums.sort_by_key(|(_, plays)| std::cmp::Reverse(*plays));
+    top_albums.truncate(5);
     let streak = resonance_db::stats::streak_days(&db, &user.id).unwrap_or(0);
     Json(serde_json::json!({
-        "user": user.username, "period_days": days,
+        "user": user.username, "period": period, "period_days": days,
         "total_plays": total_plays, "minutes": minutes,
+        "total_tracks": total_tracks, "total_artists": total_artists,
+        "total_albums": total_albums, "days_active": days_active,
+        "avg_daily_plays": avg_daily_plays, "longest_streak": longest_streak,
         "streak_days": streak, "new_artists": new_artists,
         "top_artists": top_artists.iter().map(|(a, p)| serde_json::json!({"artist": a, "plays": p})).collect::<Vec<_>>(),
         "top_tracks": top_tracks.iter().map(|((a, t), p)| serde_json::json!({"artist": a, "track": t, "plays": p})).collect::<Vec<_>>(),
+        "top_albums": top_albums.iter().map(|((a, al), p)| serde_json::json!({"artist": a, "album": al, "plays": p})).collect::<Vec<_>>(),
         "listening_clock": clock,
+        "activity": {"start": activity_start.format("%Y-%m-%d").to_string(), "weeks": activity_weeks},
+    }))
+    .into_response()
+}
+
+/// Taste compatibility between two users (SPEC §10.2): Jaccard similarity
+/// over artist sets plus the shared artists ranked by combined plays.
+pub async fn compare_taste(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "read") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    if let Err(e) = self_only(&caller, &user.id) {
+        return e;
+    }
+    let Some(other_name) = q.get("with").cloned().filter(|s| !s.trim().is_empty()) else {
+        return ApiError::BadRequest("?with=<username> is required".into()).into_problem_response();
+    };
+    let other = match users::find_user_by_name(&db, &other_name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    // Per-artist play counts for both users, keyed by lowercase name.
+    let mut plays: HashMap<(String, String), (String, i64)> = HashMap::new();
+    if let Ok(mut stmt) = db.prepare(
+        "SELECT user_id, raw_artist, COUNT(*) FROM listens
+         WHERE user_id = ?1 OR user_id = ?2 GROUP BY user_id, raw_artist",
+    ) {
+        if let Ok(rows) =
+            stmt.query_map(rusqlite::params![user.id, other.id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+        {
+            for row in rows.flatten() {
+                let entry = plays
+                    .entry((row.0, row.1.to_lowercase()))
+                    .or_insert((row.1, 0));
+                entry.1 += row.2;
+            }
+        }
+    }
+    let mut mine: HashMap<String, (String, i64)> = HashMap::new();
+    let mut theirs: HashMap<String, (String, i64)> = HashMap::new();
+    for ((uid, norm), (raw, count)) in plays {
+        let target = if uid == user.id { &mut mine } else { &mut theirs };
+        target
+            .entry(norm)
+            .and_modify(|e| e.1 += count)
+            .or_insert((raw, count));
+    }
+    let mut shared: Vec<serde_json::Value> = mine
+        .iter()
+        .filter_map(|(norm, (raw, a))| {
+            theirs.get(norm).map(|(_, b)| {
+                serde_json::json!({"artist": raw, "plays_user": a, "plays_other": b})
+            })
+        })
+        .collect();
+    shared.sort_by_key(|s| {
+        std::cmp::Reverse(s["plays_user"].as_i64().unwrap_or(0) + s["plays_other"].as_i64().unwrap_or(0))
+    });
+    shared.truncate(20);
+    let union = mine.len() + theirs.len() - shared.len();
+    let score = if union == 0 {
+        0.0
+    } else {
+        (shared.len() as f64 / union as f64 * 100.0 * 10.0).round() / 10.0
+    };
+    Json(serde_json::json!({
+        "user": user.username, "other": other.username,
+        "score": score, "shared_count": shared.len(),
+        "artists_user": mine.len(), "artists_other": theirs.len(),
+        "shared_artists": shared,
     }))
     .into_response()
 }

@@ -73,6 +73,10 @@ export default function ImportPage() {
 
   return (
     <div className="flex flex-col gap-6">
+      <div>
+        <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">Portability</p>
+        <h1 className="font-heading text-2xl font-bold">Your data</h1>
+      </div>
       <Card>
         <CardHeader>
           <CardTitle>Import history</CardTitle>

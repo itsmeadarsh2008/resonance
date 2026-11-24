@@ -76,10 +76,15 @@ export default function HistoryPage() {
   if (!session) return null;
 
   return (
+    <div className="flex flex-col gap-6">
+      <div>
+        <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">Library</p>
+        <h1 className="font-heading text-2xl font-bold">Listening history</h1>
+      </div>
     <Card>
       <CardHeader>
-        <CardTitle>Listening history</CardTitle>
-        <CardDescription>Latest first. Deleting here is permanent.</CardDescription>
+        <CardTitle className="text-base">Latest first</CardTitle>
+        <CardDescription>Deleting here is permanent.</CardDescription>
       </CardHeader>
       <CardContent>
         {loading && items.length === 0 ? (
@@ -139,5 +144,6 @@ export default function HistoryPage() {
         )}
       </CardContent>
     </Card>
+    </div>
   );
 }

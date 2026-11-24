@@ -83,6 +83,10 @@ export default function SettingsPage() {
 
   return (
     <div className="flex flex-col gap-6">
+      <div>
+        <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">Customize</p>
+        <h1 className="font-heading text-2xl font-bold">Settings</h1>
+      </div>
       <Card>
         <CardHeader>
           <CardTitle>Normalization rules</CardTitle>

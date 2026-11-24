@@ -171,6 +171,75 @@ fn strip_trailing_suffix(track: &str) -> Option<String> {
     Some(stripped.to_string())
 }
 
+/// Album cover when no track is known (entity=album lookup, iTunes only;
+/// Deezer album search is unreliable from most networks).
+async fn album_cover(artist: &str, album: &str) -> Option<Artwork> {
+    #[derive(Deserialize)]
+    struct AlbumHit {
+        #[serde(rename = "artistName")]
+        artist: Option<String>,
+        #[serde(rename = "collectionName")]
+        title: Option<String>,
+        #[serde(rename = "artworkUrl100")]
+        art: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct AlbumSearch {
+        results: Vec<AlbumHit>,
+    }
+    async fn fetch(url: &str) -> Option<AlbumSearch> {
+        super::provider::http_client()
+            .get(url)
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()
+    }
+    // Prefer the artist's own album list (attribute=artistTerm) with a local
+    // title match: generic search ranks badly on short titles and the first
+    // hit is often another artist entirely.
+    let al = artist.to_lowercase();
+    let want = album.to_lowercase();
+    let title_hit = |r: &AlbumHit| {
+        r.title.as_deref().is_some_and(|t| {
+            let t = t.to_lowercase();
+            t.contains(&want) || want.contains(&t)
+        })
+    };
+    let artist_hit = |r: &AlbumHit| {
+        r.artist.as_deref().is_some_and(|a| {
+            a.to_lowercase().contains(&al) || al.contains(&a.to_lowercase())
+        })
+    };
+    let scoped = format!(
+        "https://itunes.apple.com/search?term={}&entity=album&attribute=artistTerm&limit=25",
+        urlencode(artist.to_string())
+    );
+    if let Some(body) = fetch(&scoped).await {
+        if let Some(hit) = body.results.iter().find(|r| artist_hit(r) && title_hit(r)) {
+            if let Some(url) = hit.art.clone() {
+                return Some(Artwork {
+                    url: url.replace("100x100", "600x600"),
+                    source: "itunes".into(),
+                    attribution: None,
+                });
+            }
+        }
+    }
+    // Fallback: generic search, artist match required.
+    let term = urlencode(format!("{artist} {album}"));
+    let url = format!("https://itunes.apple.com/search?term={term}&entity=album&limit=5");
+    let body = fetch(&url).await?;
+    let hit = body.results.iter().find(|r| artist_hit(r) && title_hit(r))?;
+    hit.art.clone().map(|url| Artwork {
+        url: url.replace("100x100", "600x600"),
+        source: "itunes".into(),
+        attribution: None,
+    })
+}
+
 fn urlencode(s: String) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -198,9 +267,10 @@ pub async fn artwork_for(artist: &str, track: Option<&str>, album: Option<&str>)
     }
     let (cover_url, artist_image) = tokio::join!(
         async {
-            match track {
-                Some(t) => track_cover(artist, t, album).await,
-                None => None,
+            match (track, album) {
+                (Some(t), _) => track_cover(artist, t, album).await,
+                (None, Some(al)) => album_cover(artist, al).await,
+                (None, None) => None,
             }
         },
         deezer_artist_picture(artist),

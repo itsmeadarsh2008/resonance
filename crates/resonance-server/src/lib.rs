@@ -146,6 +146,10 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/users/{name}/recommendations",
             get(native::recommendations),
         )
+        .route(
+            "/api/v1/users/{name}/compare",
+            get(native::compare_taste),
+        )
         .route("/api/v1/stream", get(native::sse_stream))
         // Portability (§12)
         .route(
