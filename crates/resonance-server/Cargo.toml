@@ -1,0 +1,19 @@
+[package]
+name = "resonance-server"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Resonance protocol adapters: Last.fm 2.0, AS 1.2, ListenBrainz, native API"
+
+[dependencies]
+resonance-core = { path = "../resonance-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+tokio = { workspace = true }

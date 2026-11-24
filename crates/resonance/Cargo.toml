@@ -1,0 +1,19 @@
+[package]
+name = "resonance"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Resonance single binary: all-in-one server or isolated service mode"
+
+[[bin]]
+name = "resonance"
+path = "src/main.rs"
+
+[dependencies]
+resonance-core = { path = "../resonance-core" }
+resonance-plugin = { path = "../resonance-plugin" }
+resonance-recommender = { path = "../resonance-recommender" }
+resonance-server = { path = "../resonance-server" }
+axum = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true }

@@ -1,0 +1,9 @@
+[package]
+name = "resonance-recommender"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Audra v2 recommendation engine: phase system, weight profiles, diversity gate"
+
+[dependencies]
+serde = { workspace = true }

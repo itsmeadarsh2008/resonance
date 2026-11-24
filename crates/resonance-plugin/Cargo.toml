@@ -1,0 +1,11 @@
+[package]
+name = "resonance-plugin"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Resonance plugin host: manifest parsing, capabilities, permissions"
+
+[dependencies]
+serde = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }

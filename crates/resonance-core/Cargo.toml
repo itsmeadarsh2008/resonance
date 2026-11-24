@@ -1,0 +1,17 @@
+[package]
+name = "resonance-core"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Resonance core: domain model, scrobble ingest pipeline, protocol auth (Last.fm 2.0, AS 1.2, ListenBrainz)"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+md5 = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+regex = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+thiserror = { workspace = true }
