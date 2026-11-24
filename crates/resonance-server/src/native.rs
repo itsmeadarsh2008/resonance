@@ -26,22 +26,36 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 
 /// PAT auth; session keys (`sk`) are accepted as full-access Bearer tokens
 /// so CLI clients can use one credential everywhere.
+/// Does a scope list grant `need`? `*` grants everything; `scrobble`
+/// implies `read` so ListenBrainz tokens work on native reads too.
+fn scope_allows(have: &str, need: &str) -> bool {
+    have.split(',').any(|s| {
+        let s = s.trim();
+        s == "*" || s == need || (need == "read" && s == "scrobble")
+    })
+}
+
 #[allow(clippy::result_large_err)]
 pub(crate) fn native_auth(
     state: &AppState,
     headers: &HeaderMap,
-    _scope: &str,
+    need: &str,
 ) -> Result<String, Response> {
-    let err = || ApiError::Unauthorized.into_problem_response();
-    let token = bearer(headers).ok_or_else(err)?;
-    let db = state.lock_db().map_err(|_| err())?;
-    if let Ok((uid, _)) = users::user_for_pat(&db, token) {
-        return Ok(uid);
+    let unauthorized = || ApiError::Unauthorized.into_problem_response();
+    let token = bearer(headers).ok_or_else(unauthorized)?;
+    let db = state.lock_db().map_err(|_| unauthorized())?;
+    let (uid, scopes) = if let Ok((uid, scopes)) = users::user_for_pat(&db, token) {
+        (uid, scopes)
+    } else if let Ok(uid) = users::user_for_session(&db, token) {
+        (uid, "*".to_string())
+    } else {
+        return Err(unauthorized());
+    };
+    if scope_allows(&scopes, need) {
+        Ok(uid)
+    } else {
+        Err(ApiError::Forbidden.into_problem_response())
     }
-    if let Ok(uid) = users::user_for_session(&db, token) {
-        return Ok(uid);
-    }
-    Err(err())
 }
 
 #[allow(clippy::result_large_err)]
@@ -159,7 +173,7 @@ pub async fn list_listens(
     Path(name): Path<String>,
     Query(page): Query<PageQuery>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "read") {
         Ok(u) => u,
         Err(e) => return e,
     };
@@ -369,7 +383,7 @@ pub async fn now_playing_native(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let _ = match native_auth(&state, &headers, "scrobble") {
+    let _ = match native_auth(&state, &headers, "read") {
         Ok(u) => u,
         Err(e) => return e,
     };
@@ -416,7 +430,7 @@ pub async fn user_stats(
     headers: HeaderMap,
     Path((name, kind)): Path<(String, String)>,
 ) -> Response {
-    let _ = match native_auth(&state, &headers, "scrobble") {
+    let _ = match native_auth(&state, &headers, "read") {
         Ok(u) => u,
         Err(e) => return e,
     };
@@ -498,6 +512,10 @@ pub async fn follow_user(
     };
     match social::follow(&db, &caller, &target.id) {
         Ok(()) => {
+            let caller_name = users::find_user_by_id(&db, &caller)
+                .map(|u| u.username)
+                .unwrap_or_default();
+            let _ = social::notify(&db, &target.id, "follow", &format!("{caller_name} started following you"));
             state.hub.publish(format!("feed:{}", target.id), "follow".to_string());
             Json(serde_json::json!({ "status": "ok" })).into_response()
         }
@@ -510,12 +528,218 @@ pub struct FriendEntry {
     pub username: String,
 }
 
+pub async fn unfollow_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<FollowBody>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "social") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let target = match users::find_user_by_name(&db, &body.username) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    match social::unfollow(&db, &caller, &target.id) {
+        Ok(()) => Json(serde_json::json!({ "status": "ok" })).into_response(),
+        Err(e) => ApiError::from(e).into_problem_response(),
+    }
+}
+
+pub async fn block_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<FollowBody>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "social") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let target = match users::find_user_by_name(&db, &body.username) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    match social::block(&db, &caller, &target.id) {
+        Ok(()) => Json(serde_json::json!({ "status": "ok" })).into_response(),
+        Err(e) => ApiError::from(e).into_problem_response(),
+    }
+}
+
+pub async fn unblock_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<FollowBody>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "social") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let target = match users::find_user_by_name(&db, &body.username) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    match social::unblock(&db, &caller, &target.id) {
+        Ok(()) => Json(serde_json::json!({ "status": "ok" })).into_response(),
+        Err(e) => ApiError::from(e).into_problem_response(),
+    }
+}
+
+pub async fn list_followers(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let _ = match native_auth(&state, &headers, "read") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    let followers = social::followers(&db, &user.id).unwrap_or_default();
+    let mut out = Vec::new();
+    for fid in followers {
+        if let Ok(u) = users::find_user_by_id(&db, &fid) {
+            out.push(FriendEntry { username: u.username });
+        }
+    }
+    Json(serde_json::json!({ "items": out })).into_response()
+}
+
+/// Friend feed: recent listens + loves from mutual friends (§10.2),
+/// privacy-aware (private listens excluded, blocks enforced).
+pub async fn friend_feed(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "read") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    if caller != user.id
+        && (social::is_blocked(&db, &user.id, &caller).unwrap_or(false)
+            || social::is_blocked(&db, &caller, &user.id).unwrap_or(false))
+    {
+        return ApiError::Forbidden.into_problem_response();
+    }
+    let limit: i64 = q.get("limit").and_then(|l| l.parse().ok()).unwrap_or(50).clamp(1, 200);
+    let friends = social::friends(&db, &user.id).unwrap_or_default();
+    let mut items: Vec<serde_json::Value> = Vec::new();
+    for fid in &friends {
+        let uname = users::find_user_by_id(&db, fid)
+            .map(|u| u.username)
+            .unwrap_or_default();
+        for row in listens::recent_listens(&db, fid, limit.min(20), None).unwrap_or_default() {
+            if row.visibility >= 3 {
+                continue;
+            }
+            items.push(serde_json::json!({
+                "type": "scrobble", "user": uname,
+                "artist": row.raw_artist, "track": row.raw_track,
+                "listened_at": chrono::DateTime::from_timestamp(row.listened_at, 0)
+                    .map(|d| d.to_rfc3339()).unwrap_or_default(),
+            }));
+        }
+        for (artist, track) in listens::loved_tracks(&db, fid, 10).unwrap_or_default() {
+            items.push(serde_json::json!({
+                "type": "love", "user": uname, "artist": artist, "track": track,
+            }));
+        }
+    }
+    items.truncate(limit as usize);
+    Json(serde_json::json!({ "items": items })).into_response()
+}
+
+pub async fn list_notifications(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "read") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    if let Err(e) = self_only(&caller, &user.id) {
+        return e;
+    }
+    let unread_only = q.get("unread").map(|u| u == "true").unwrap_or(false);
+    let rows = social::notifications(&db, &user.id, 100, unread_only).unwrap_or_default();
+    Json(serde_json::json!({ "items": rows.iter().map(|(id, kind, text, read_at, created)| {
+        serde_json::json!({ "id": id, "kind": kind, "text": text,
+            "read": read_at.is_some(), "created_at": created })
+    }).collect::<Vec<_>>() }))
+    .into_response()
+}
+
+pub async fn read_notifications(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "scrobble") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    if let Err(e) = self_only(&caller, &user.id) {
+        return e;
+    }
+    match social::mark_notifications_read(&db, &user.id) {
+        Ok(()) => Json(serde_json::json!({ "status": "ok" })).into_response(),
+        Err(e) => ApiError::from(e).into_problem_response(),
+    }
+}
+
 pub async fn list_friends(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let _ = match native_auth(&state, &headers, "social") {
+    let _ = match native_auth(&state, &headers, "read") {
         Ok(u) => u,
         Err(e) => return e,
     };
@@ -544,7 +768,7 @@ pub async fn recommendations(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     use resonance_recommender as rec;
-    let _ = match native_auth(&state, &headers, "scrobble") {
+    let _ = match native_auth(&state, &headers, "read") {
         Ok(u) => u,
         Err(e) => return e,
     };

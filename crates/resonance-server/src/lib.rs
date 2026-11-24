@@ -7,6 +7,7 @@ pub mod lastfm;
 pub mod lastfm_read;
 pub mod listenbrainz;
 pub mod native;
+pub mod oauth;
 pub mod portability;
 pub mod sse;
 pub mod state;
@@ -62,7 +63,20 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/search", get(native::search_native))
         .route("/api/v1/users/{name}/stats/{kind}", get(native::user_stats))
         .route("/api/v1/follow", post(native::follow_user))
+        .route("/api/v1/unfollow", post(native::unfollow_user))
+        .route("/api/v1/block", post(native::block_user))
+        .route("/api/v1/unblock", post(native::unblock_user))
         .route("/api/v1/users/{name}/friends", get(native::list_friends))
+        .route("/api/v1/users/{name}/followers", get(native::list_followers))
+        .route("/api/v1/users/{name}/feed", get(native::friend_feed))
+        .route(
+            "/api/v1/users/{name}/notifications",
+            get(native::list_notifications).post(native::read_notifications),
+        )
+        // OAuth2 (§11.7)
+        .route("/api/v1/oauth/apps", post(oauth::register_app))
+        .route("/oauth/authorize", get(oauth::authorize))
+        .route("/oauth/token", post(oauth::token))
         .route(
             "/api/v1/users/{name}/recommendations",
             get(native::recommendations),

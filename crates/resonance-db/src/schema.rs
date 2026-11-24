@@ -188,6 +188,36 @@ CREATE TABLE IF NOT EXISTS web_sessions (
     expiry     INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS notifications (
+    id         TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL,
+    text       TEXT NOT NULL,
+    read_at    INTEGER,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications (user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS oauth_clients (
+    client_id     TEXT PRIMARY KEY,
+    secret_hash   TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    owner_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    redirect_uris TEXT NOT NULL DEFAULT '[]',
+    created_at    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oauth_codes (
+    code_hash    TEXT PRIMARY KEY,
+    client_id    TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+    user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    redirect_uri TEXT NOT NULL,
+    challenge    TEXT,
+    scopes       TEXT NOT NULL DEFAULT 'scrobble',
+    expires_at   INTEGER NOT NULL,
+    used_at      INTEGER
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     id        TEXT PRIMARY KEY,
     user_id   TEXT,

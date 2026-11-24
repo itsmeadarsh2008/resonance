@@ -4,6 +4,7 @@
 //! Postgres in the Community/Public profiles.
 
 pub mod listens;
+pub mod oauth;
 pub mod schema;
 pub mod stats;
 pub mod social;

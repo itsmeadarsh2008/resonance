@@ -68,6 +68,55 @@ pub fn block(conn: &Connection, blocker: &str, blocked: &str) -> Result<(), DbEr
     Ok(())
 }
 
+pub fn unblock(conn: &Connection, blocker: &str, blocked: &str) -> Result<(), DbError> {
+    conn.execute(
+        "DELETE FROM blocks WHERE blocker_id = ?1 AND blocked_id = ?2",
+        params![blocker, blocked],
+    )?;
+    Ok(())
+}
+
+pub fn notify(conn: &Connection, user_id: &str, kind: &str, text: &str) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT INTO notifications (id, user_id, kind, text, created_at) VALUES (?1,?2,?3,?4,?5)",
+        params![Uuid::now_v7().to_string(), user_id, kind, text, now()],
+    )?;
+    Ok(())
+}
+
+/// One notification row: (id, kind, text, read_at, created_at).
+pub type NotificationRow = (String, String, String, Option<i64>, i64);
+
+pub fn notifications(
+    conn: &Connection,
+    user_id: &str,
+    limit: i64,
+    unread_only: bool,
+) -> Result<Vec<NotificationRow>, DbError> {
+    let mut sql =
+        "SELECT id, kind, text, read_at, created_at FROM notifications WHERE user_id = ?1".to_string();
+    if unread_only {
+        sql.push_str(" AND read_at IS NULL");
+    }
+    sql.push_str(" ORDER BY created_at DESC LIMIT ?2");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut out: Vec<NotificationRow> = Vec::new();
+    for row in stmt.query_map(params![user_id, limit], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    })? {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+pub fn mark_notifications_read(conn: &Connection, user_id: &str) -> Result<(), DbError> {
+    conn.execute(
+        "UPDATE notifications SET read_at = ?1 WHERE user_id = ?2 AND read_at IS NULL",
+        params![now(), user_id],
+    )?;
+    Ok(())
+}
+
 pub fn is_blocked(conn: &Connection, blocker: &str, blocked: &str) -> Result<bool, DbError> {
     Ok(conn
         .query_row(
