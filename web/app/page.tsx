@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect } from "react";
-import { ArrowRight, Disc3 } from "lucide-react";
+import { IconArrowRight, IconDisc } from "@tabler/icons-react";
 
 import { useAuth } from "@/lib/auth";
 import { buttonVariants } from "@/components/ui/button";
@@ -28,7 +28,7 @@ export default function Home() {
     <div className="mx-auto max-w-3xl px-4 py-10">
       <div className="flex items-center justify-between">
         <span className="flex items-center gap-2 font-semibold">
-          <Disc3 />
+          <IconDisc />
           resonance
         </span>
         <Link className="text-sm text-muted-foreground hover:text-foreground" href="/login">
@@ -37,7 +37,7 @@ export default function Home() {
       </div>
 
       <div className="mt-16 flex max-w-xl flex-col gap-6 md:mt-24">
-        <h1 className="text-5xl font-bold leading-[1.05] tracking-tight md:text-6xl">
+        <h1 className="font-heading text-5xl font-bold leading-[1.05] tracking-tight md:text-6xl">
           Your last music scrobbler.
         </h1>
         <p className="max-w-md text-lg text-muted-foreground">
@@ -47,7 +47,7 @@ export default function Home() {
         <div>
           <Link className={buttonVariants({ size: "lg" })} href="/register">
             Get started
-            <ArrowRight data-icon="inline-end" />
+            <IconArrowRight data-icon="inline-end" />
           </Link>
         </div>
       </div>

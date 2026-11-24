@@ -3,22 +3,20 @@
 import type { ReactNode } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { Disc3, History, LayoutDashboard, Search, Settings, Sparkles, Users, Download, ShieldCheck, LogOut } from "lucide-react";
+import { IconDisc, IconHistory, IconLayoutDashboard, IconSearch, IconSettings, IconSparkles, IconUsers, IconDownload, IconShieldCheck, IconLogout } from "@tabler/icons-react";
 
 import { AuthProvider, useAuth } from "@/lib/auth";
-import { Island, IslandProvider } from "@/lib/island";
-import { NowPlayingIsland } from "@/components/now-playing-island";
 import { Button, buttonVariants } from "@/components/ui/button";
 
 const LINKS = [
-  { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
-  { href: "/history", label: "History", icon: History },
-  { href: "/friends", label: "Friends", icon: Users },
-  { href: "/recommendations", label: "For you", icon: Sparkles },
-  { href: "/search", label: "Search", icon: Search },
-  { href: "/import", label: "Import", icon: Download },
-  { href: "/settings", label: "Settings", icon: Settings },
-  { href: "/admin", label: "Admin", icon: ShieldCheck },
+  { href: "/dashboard", label: "Dashboard", icon: IconLayoutDashboard },
+  { href: "/history", label: "History", icon: IconHistory },
+  { href: "/friends", label: "Friends", icon: IconUsers },
+  { href: "/recommendations", label: "For you", icon: IconSparkles },
+  { href: "/search", label: "Search", icon: IconSearch },
+  { href: "/import", label: "Import", icon: IconDownload },
+  { href: "/settings", label: "Settings", icon: IconSettings },
+  { href: "/admin", label: "Admin", icon: IconShieldCheck },
 ];
 
 function Shell({ children }: { children: ReactNode }) {
@@ -34,7 +32,7 @@ function Shell({ children }: { children: ReactNode }) {
       <header className="sticky top-0 z-40 border-b bg-background/80 backdrop-blur">
         <div className="mx-auto flex h-14 max-w-5xl items-center gap-2 px-4">
           <Link href="/dashboard" className="flex items-center gap-2 font-semibold">
-            <Disc3 className="h-5 w-5" />
+            <IconDisc className="h-5 w-5" />
             <span>resonance</span>
           </Link>
           <nav className="ml-4 hidden items-center gap-1 md:flex">
@@ -64,7 +62,7 @@ function Shell({ children }: { children: ReactNode }) {
                     router.push("/login");
                   }}
                 >
-                  <LogOut data-icon="inline-start" />
+                  <IconLogout data-icon="inline-start" />
                 </Button>
               </>
             ) : (
@@ -97,11 +95,7 @@ function Shell({ children }: { children: ReactNode }) {
 export function Providers({ children }: { children: ReactNode }) {
   return (
     <AuthProvider>
-      <IslandProvider>
-        <Island placement="viewport" />
-        <NowPlayingIsland />
-        <Shell>{children}</Shell>
-      </IslandProvider>
+      <Shell>{children}</Shell>
     </AuthProvider>
   );
 }

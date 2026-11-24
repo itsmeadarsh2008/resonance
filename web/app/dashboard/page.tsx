@@ -52,6 +52,9 @@ export default function DashboardPage() {
   const wrapped = useApi<Wrapped>(
     session ? `/api/v1/users/${session.username}/wrapped?period=month` : null,
   );
+  const nowPlaying = useApi<{ now_playing: { artist: string; track: string; album: string | null } | null }>(
+    session ? `/api/v1/users/${session.username}/nowplaying` : null,
+  );
   const recent = useApi<{ items: ListenItem[] }>(
     session ? `/api/v1/users/${session.username}/listens?limit=10` : null,
   );
@@ -60,7 +63,24 @@ export default function DashboardPage() {
 
   return (
     <div className="flex flex-col gap-6">
-      <h1 className="text-2xl font-bold">Good to see you, {session.username}</h1>
+      <h1 className="font-heading text-2xl font-bold">Good to see you, {session.username}</h1>
+
+      {nowPlaying.data?.now_playing && (
+        <Card>
+          <CardHeader className="pb-1">
+            <CardTitle className="text-sm font-medium">Now playing</CardTitle>
+            <CardDescription>Live from your scrobbler</CardDescription>
+          </CardHeader>
+          <CardContent className="text-lg font-semibold">
+            {nowPlaying.data.now_playing.artist} — {nowPlaying.data.now_playing.track}
+            {nowPlaying.data.now_playing.album && (
+              <span className="text-sm font-normal text-muted-foreground">
+                {" "}· {nowPlaying.data.now_playing.album}
+              </span>
+            )}
+          </CardContent>
+        </Card>
+      )}
 
       <div className="grid gap-4 md:grid-cols-4">
         {[

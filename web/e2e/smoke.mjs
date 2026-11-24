@@ -29,6 +29,8 @@ const check = (name, ok) => {
 // Landing: left-aligned editorial hero, one CTA
 await page.goto(`${WEB}/`, { waitUntil: "networkidle" });
 check("landing renders", await page.getByText("Your last music scrobbler.").isVisible());
+check("nav labels intact", (await page.getByRole("link", { name: "History" }).count()) > 0);
+check("no leaked icon names", (await page.getByText("IconHistory").count()) === 0);
 check(
   "hero left-aligned",
   await page.evaluate(() => {
@@ -60,16 +62,10 @@ await page.goto(`${WEB}/history`, { waitUntil: "networkidle" });
 await page.getByText("Listening history").waitFor({ timeout: 10000 }).catch(() => {});
 check("history shows scrobble", (await page.locator("text=Alison").count()) > 0);
 
-// Island pill in DOM (engine mounts exactly one)
-const pill = await page.evaluate(() => {
-  const els = [...document.querySelectorAll("*")];
-  return els.filter((e) => {
-    const r = e.getBoundingClientRect();
-    return r.width > 80 && r.width < 120 && r.height > 30 && r.height < 45 &&
-      Math.abs(r.top - 10) < 30;
-  }).length;
-});
-check("island pill present", pill >= 1);
+// Now-playing card reflects the live scrobble state (back on the dashboard)
+await page.goto(`${WEB}/dashboard`, { waitUntil: "networkidle" });
+await page.getByText("Now playing").first().waitFor({ timeout: 10000 }).catch(() => {});
+check("now-playing card present", (await page.getByText("Now playing").count()) > 0);
 
 // Recommendations + friends pages load
 await page.goto(`${WEB}/recommendations`, { waitUntil: "networkidle" });

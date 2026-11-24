@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
-import { Heart, History, Trash2 } from "lucide-react";
+import { IconHeart, IconHistory, IconTrash } from "@tabler/icons-react";
 
 import { api, type ListenItem } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
@@ -92,7 +92,7 @@ export default function HistoryPage() {
           <Empty>
             <EmptyHeader>
               <EmptyMedia variant="icon">
-                <History />
+                <IconHistory />
               </EmptyMedia>
               <EmptyTitle>No scrobbles yet</EmptyTitle>
               <EmptyDescription>
@@ -121,10 +121,10 @@ export default function HistoryPage() {
                   </TableCell>
                   <TableCell className="text-right">
                     <Button variant="ghost" size="icon" title="Love" onClick={() => love(l, true)}>
-                      <Heart data-icon="inline-start" />
+                      <IconHeart data-icon="inline-start" />
                     </Button>
                     <Button variant="ghost" size="icon" title="Delete" onClick={() => remove(l)}>
-                      <Trash2 data-icon="inline-start" />
+                      <IconTrash data-icon="inline-start" />
                     </Button>
                   </TableCell>
                 </TableRow>

@@ -6,7 +6,7 @@ import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/use-api";
-import { Rss, UserRound } from "lucide-react";
+import { IconRss, IconUser } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
@@ -114,7 +114,7 @@ export default function FriendsPage() {
                 <Empty>
                   <EmptyHeader>
                     <EmptyMedia variant="icon">
-                      <Rss />
+                      <IconRss />
                     </EmptyMedia>
                     <EmptyTitle>Quiet here</EmptyTitle>
                     <EmptyDescription>Follow someone who scrobbles.</EmptyDescription>
@@ -145,7 +145,7 @@ export default function FriendsPage() {
                 <Empty>
                   <EmptyHeader>
                     <EmptyMedia variant="icon">
-                      <UserRound />
+                      <IconUser />
                     </EmptyMedia>
                     <EmptyTitle>No friends yet</EmptyTitle>
                     <EmptyDescription>Mutual follows show up here.</EmptyDescription>

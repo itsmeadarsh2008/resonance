@@ -3,7 +3,7 @@
 import { useRouter } from "next/navigation";
 import { useEffect } from "react";
 
-import { Sparkles } from "lucide-react";
+import { IconSparkles } from "@tabler/icons-react";
 
 import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/use-api";
@@ -59,7 +59,7 @@ export default function RecommendationsPage() {
             <Empty>
               <EmptyHeader>
                 <EmptyMedia variant="icon">
-                  <Sparkles />
+                  <IconSparkles />
                 </EmptyMedia>
                 <EmptyTitle>Nothing to suggest yet</EmptyTitle>
                 <EmptyDescription>Scrobble a little first.</EmptyDescription>
