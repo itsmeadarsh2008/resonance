@@ -181,6 +181,33 @@ pub async fn metadata_search(
     .into_response()
 }
 
+/// Artwork for one entity: album cover + artist profile image (§11, Koito-style).
+/// Cached server-side; missing art yields nulls, never errors.
+pub async fn metadata_artwork(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let _ = match native_auth(&state, &headers, "read") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let Some(artist) = q.get("artist").cloned().filter(|a| !a.is_empty()) else {
+        return ApiError::BadRequest("artist is required".into()).into_problem_response();
+    };
+    let art = resonance_plugin::artwork_for(
+        &artist,
+        q.get("track").map(|s| s.as_str()),
+        q.get("album").map(|s| s.as_str()),
+    )
+    .await;
+    Json(serde_json::json!({
+        "cover": art.cover_url,
+        "artist_image": art.artist_image,
+    }))
+    .into_response()
+}
+
 pub async fn metadata_lookup(
     State(state): State<AppState>,
     headers: HeaderMap,

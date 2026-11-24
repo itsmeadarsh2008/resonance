@@ -3,6 +3,7 @@
 //! Tiers: declarative (zero code), WASM, sidecar, native. Every tier speaks
 //! the same capability interfaces; the host picks the transport.
 
+pub mod artwork;
 pub mod declarative;
 pub mod host;
 pub mod provider;
@@ -11,6 +12,7 @@ pub mod providers_musicbrainz;
 pub mod providers_public;
 pub mod resolver;
 
+pub use artwork::{artwork_for, Artwork, ArtworkResult};
 pub use host::{Circuit, Registry};
 pub use provider::{Candidate, MetadataProvider, ProviderError, SearchQuery};
 pub use resolver::{confidence, merge, resolve, ResolvedEntity, RESOLVE_THRESHOLD};

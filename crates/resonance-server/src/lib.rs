@@ -98,6 +98,7 @@ pub fn router(state: AppState) -> Router {
             get(metadata::metadata_search),
         )
         .route("/api/v1/metadata/lookup", get(metadata::metadata_lookup))
+        .route("/api/v1/metadata/artwork", get(metadata::metadata_artwork))
         .route(
             "/api/v1/metadata/providers",
             get(metadata::list_providers),

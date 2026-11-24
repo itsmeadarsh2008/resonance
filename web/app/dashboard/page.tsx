@@ -6,8 +6,10 @@ import { useEffect } from "react";
 
 import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/use-api";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useArtworks } from "@/lib/use-artwork";
 import type { ListenItem } from "@/lib/api";
 
 interface Wrapped {
@@ -59,25 +61,42 @@ export default function DashboardPage() {
     session ? `/api/v1/users/${session.username}/listens?limit=10` : null,
   );
 
+  const np = nowPlaying.data?.now_playing ?? null;
+  const art = useArtworks([
+    ...(np ? [{ artist: np.artist, track: np.track, album: np.album }] : []),
+    ...(wrapped.data?.top_artists.map((a) => ({ artist: a.artist })) ?? []),
+    ...(wrapped.data?.top_tracks.map((t) => ({ artist: t.artist, track: t.track })) ?? []),
+  ]);
+  const artKey = (artist: string, track?: string | null, album?: string | null) =>
+    `${artist}|||${track ?? ""}|||${album ?? ""}`;
+
   if (!session) return null;
 
   return (
     <div className="flex flex-col gap-6">
       <h1 className="font-heading text-2xl font-bold">Good to see you, {session.username}</h1>
 
-      {nowPlaying.data?.now_playing && (
+      {np && (
         <Card>
           <CardHeader className="pb-1">
             <CardTitle className="text-sm font-medium">Now playing</CardTitle>
             <CardDescription>Live from your scrobbler</CardDescription>
           </CardHeader>
-          <CardContent className="text-lg font-semibold">
-            {nowPlaying.data.now_playing.artist} — {nowPlaying.data.now_playing.track}
-            {nowPlaying.data.now_playing.album && (
-              <span className="text-sm font-normal text-muted-foreground">
-                {" "}· {nowPlaying.data.now_playing.album}
-              </span>
+          <CardContent className="flex items-center gap-4">
+            {art[artKey(np.artist, np.track, np.album)]?.cover && (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={art[artKey(np.artist, np.track, np.album)]!.cover!.url}
+                alt={`${np.album ?? np.track} cover`}
+                className="size-16 rounded-md object-cover"
+              />
             )}
+            <div className="text-lg font-semibold">
+              {np.artist} — {np.track}
+              {np.album && (
+                <div className="text-sm font-normal text-muted-foreground">{np.album}</div>
+              )}
+            </div>
           </CardContent>
         </Card>
       )}
@@ -110,10 +129,23 @@ export default function DashboardPage() {
           <CardContent>
             <ol className="flex flex-col gap-1 text-sm">
               {wrapped.data?.top_artists.map((a, i) => (
-                <li key={a.artist} className="flex justify-between gap-2">
-                  <span className="truncate">
-                    <span className="mr-2 font-mono text-muted-foreground">{String(i + 1).padStart(2, "0")}</span>
-                    {a.artist}
+                <li key={a.artist} className="flex items-center justify-between gap-2">
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Avatar className="size-8">
+                      {art[artKey(a.artist)]?.artist_image && (
+                        <AvatarImage
+                          src={art[artKey(a.artist)]!.artist_image!.url}
+                          alt={a.artist}
+                        />
+                      )}
+                      <AvatarFallback className="text-[10px]">
+                        {a.artist.slice(0, 2).toUpperCase()}
+                      </AvatarFallback>
+                    </Avatar>
+                    <span className="truncate">
+                      <span className="mr-2 font-mono text-muted-foreground">{String(i + 1).padStart(2, "0")}</span>
+                      {a.artist}
+                    </span>
                   </span>
                   <span className="shrink-0 font-mono tabular-nums text-muted-foreground">{a.plays}</span>
                 </li>
@@ -129,10 +161,24 @@ export default function DashboardPage() {
           <CardContent>
             <ol className="flex flex-col gap-1 text-sm">
               {wrapped.data?.top_tracks.map((t, i) => (
-                <li key={`${t.artist}-${t.track}`} className="flex justify-between gap-2">
-                  <span className="truncate">
-                    <span className="mr-2 font-mono text-muted-foreground">{String(i + 1).padStart(2, "0")}</span>
-                    {t.artist} — {t.track}
+                <li key={`${t.artist}-${t.track}`} className="flex items-center justify-between gap-2">
+                  <span className="flex min-w-0 items-center gap-2">
+                    {art[artKey(t.artist, t.track)]?.cover ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img
+                        src={art[artKey(t.artist, t.track)]!.cover!.url}
+                        alt=""
+                        className="size-8 rounded-md object-cover"
+                        loading="lazy"
+                      />
+                    ) : (
+                      <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-muted font-mono text-[10px] text-muted-foreground">
+                        {String(i + 1).padStart(2, "0")}
+                      </span>
+                    )}
+                    <span className="truncate">
+                      {t.artist} — {t.track}
+                    </span>
                   </span>
                   <span className="shrink-0 font-mono tabular-nums text-muted-foreground">{t.plays}</span>
                 </li>
