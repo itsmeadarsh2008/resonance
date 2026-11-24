@@ -52,6 +52,15 @@ pub fn router(state: AppState) -> Router {
         // Native v1 (§4.4)
         .route("/api/v1/users", post(native::register))
         .route("/api/v1/session/login", post(native::login))
+        .route(
+            "/api/v1/users/{name}/tokens",
+            get(native::list_tokens),
+        )
+        .route(
+            "/api/v1/users/{name}/tokens/{id}",
+            delete(native::revoke_token),
+        )
+        .route("/api/v1/admin/rebuild-stats", post(native::admin_rebuild))
         .route("/api/v1/auth/approve", post(native::approve_token))
         .route(
             "/api/v1/users/{name}/listens",
@@ -166,6 +175,9 @@ pub fn router(state: AppState) -> Router {
             }),
         )
         .layer(manager)
+        // Browsers call the API cross-origin (web UI on another port/host);
+        // Bearer-token auth means a wildcard policy is safe here (§15).
+        .layer(tower_http::cors::CorsLayer::permissive())
         .layer(middleware::from_fn_with_state(
             ratelimit,
             ratelimit::rate_limit_middleware,

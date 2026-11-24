@@ -906,6 +906,99 @@ pub async fn wrapped(
     .into_response()
 }
 
+/// List the caller's personal access tokens (prefixes only, §9.2).
+pub async fn list_tokens(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "read") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    if let Err(e) = self_only(&caller, &user.id) {
+        return e;
+    }
+    let tokens = users::list_pats(&db, &user.id).unwrap_or_default();
+    Json(serde_json::json!({ "items": tokens.iter().map(|t| {
+        serde_json::json!({ "id": t.prefix, "label": t.label,
+            "scopes": t.scopes, "created_at": t.created_at })
+    }).collect::<Vec<_>>() }))
+    .into_response()
+}
+
+/// Revoke a token by id prefix (logout everywhere uses this).
+pub async fn revoke_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((name, id)): Path<(String, String)>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "scrobble") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    if let Err(e) = self_only(&caller, &user.id) {
+        return e;
+    }
+    match users::revoke_pat(&db, &user.id, &id) {
+        Ok(true) => Json(serde_json::json!({ "status": "ok" })).into_response(),
+        _ => ApiError::NotFound.into_problem_response(),
+    }
+}
+
+/// Trigger a stats rebuild (admin only, §13).
+pub async fn admin_rebuild(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<HashMap<String, String>>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "scrobble") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let is_admin = state
+        .lock_db()
+        .ok()
+        .and_then(|db| users::find_user_by_id(&db, &caller).ok())
+        .map(|u| u.role == "admin")
+        .unwrap_or(false);
+    if !is_admin {
+        return ApiError::Forbidden.into_problem_response();
+    }
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    if let Some(name) = body.get("user") {
+        let user = match users::find_user_by_name(&db, name) {
+            Ok(u) => u,
+            Err(_) => return ApiError::NotFound.into_problem_response(),
+        };
+        match resonance_db::stats::rebuild_user(&db, &user.id) {
+            Ok(n) => Json(serde_json::json!({ "rebuilt": n })).into_response(),
+            Err(e) => ApiError::from(e).into_problem_response(),
+        }
+    } else {
+        Json(serde_json::json!({ "status": "use the CLI for full rebuilds" })).into_response()
+    }
+}
+
 pub async fn sse_stream(
     State(state): State<AppState>,
     Query(q): Query<HashMap<String, String>>,

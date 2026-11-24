@@ -1,0 +1,76 @@
+// Browser smoke test for the Resonance web UI.
+// Expects a running backend + frontend (see `just e2e`) and a seeded user.
+//
+//   WEB_URL=http://127.0.0.1:3000 API_URL=http://127.0.0.1:4040 \
+//   E2E_USER=e2euser E2E_PASSWORD=secret \
+//   PLAYWRIGHT_SHELL=/path/to/chrome-headless-shell \
+//   node web/e2e/smoke.mjs
+import { chromium } from "playwright-core";
+
+const SHELL =
+  process.env.PLAYWRIGHT_SHELL ??
+  `${process.env.HOME}/.cache/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell`;
+const WEB = process.env.WEB_URL ?? "http://127.0.0.1:3000";
+const USER = process.env.E2E_USER ?? "e2euser";
+const PASSWORD = process.env.E2E_PASSWORD ?? "e2ePW123456";
+
+const browser = await chromium.launch({ executablePath: SHELL });
+const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+const errors = [];
+page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+page.on("pageerror", (e) => errors.push(String(e)));
+
+let failed = 0;
+const check = (name, ok) => {
+  console.log(`${ok ? "PASS" : "FAIL"} ${name}`);
+  if (!ok) failed += 1;
+};
+
+// Landing
+await page.goto(`${WEB}/`, { waitUntil: "networkidle" });
+check("landing renders", await page.getByText("resonance").first().isVisible());
+
+// Login
+await page.goto(`${WEB}/login`, { waitUntil: "networkidle" });
+await page.getByLabel("Username").fill(USER);
+await page.getByLabel("Password").fill(PASSWORD);
+await page.locator("form button[type=submit]").click();
+await page.waitForURL("**/dashboard", { timeout: 10000 });
+check("login redirects to dashboard", page.url().includes("/dashboard"));
+check(
+  "greeting shows user",
+  await page.getByText(`Good to see you, ${USER}`).isVisible(),
+);
+
+// Dashboard data (seeded via API before this ran)
+await page.getByText("Slowdive", { exact: true }).first().waitFor({ timeout: 10000 }).catch(() => {});
+check("top artist rendered", await page.getByText("Slowdive", { exact: true }).first().isVisible());
+check("clock rendered", (await page.locator("[title*='plays']").count()) > 0);
+
+// History
+await page.goto(`${WEB}/history`, { waitUntil: "networkidle" });
+await page.getByText("Listening history").waitFor({ timeout: 10000 }).catch(() => {});
+check("history shows scrobble", (await page.locator("text=Alison").count()) > 0);
+
+// Island pill in DOM (engine mounts exactly one)
+const pill = await page.evaluate(() => {
+  const els = [...document.querySelectorAll("*")];
+  return els.filter((e) => {
+    const r = e.getBoundingClientRect();
+    return r.width > 80 && r.width < 120 && r.height > 30 && r.height < 45 &&
+      Math.abs(r.top - 10) < 30;
+  }).length;
+});
+check("island pill present", pill >= 1);
+
+// Recommendations + friends pages load
+await page.goto(`${WEB}/recommendations`, { waitUntil: "networkidle" });
+check("recommendations loads", await page.getByText("audra-v2").first().isVisible());
+await page.goto(`${WEB}/friends`, { waitUntil: "networkidle" });
+check("friends loads", await page.getByRole("tab", { name: /followers/i }).isVisible());
+
+console.log(`console errors: ${errors.length}`);
+errors.slice(0, 10).forEach((e) => console.log("  !", e.slice(0, 200)));
+await browser.close();
+if (errors.length > 0) failed += errors.length;
+process.exitCode = failed > 0 ? 1 : 0;

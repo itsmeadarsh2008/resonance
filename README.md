@@ -7,6 +7,18 @@ Libre.fm/GNU FM, ListenBrainz), written in Rust. Full specification lives in
 
 ## Run it
 
+The [justfile](justfile) covers every workflow (`just --list`); highlights:
+
+```sh
+just setup && just build            # install deps, build backend
+just dev-api                        # backend on :4040 (blocking)
+just dev-web                        # Next.js UI on :3000 (blocking, needs backend)
+just seed                           # demo user + scrobbles
+just e2e                            # headless-browser pass on temp ports
+```
+
+Or raw cargo:
+
 ```sh
 cargo run -p resonance -- admin create-user you hunter2
 cargo run -p resonance -- all-in-one --db resonance.sqlite
@@ -33,6 +45,9 @@ See [docs/OPERATORS.md](docs/OPERATORS.md) for clients, backups, and jobs.
   Spotify, CSV), exporters (JSONL/CSV/LB/Last.fm), destination fan-out
 - `crates/resonance-server` — protocol adapters + native API + OAuth2
 - `crates/resonance` — the `resonance` binary (`all-in-one`, `admin …`)
+- `web/` — Next.js + shadcn UI (dashboard, history, friends, Wrapped,
+  import/export, settings, admin) with an islandcn Dynamic Island for
+  now-playing; `web/e2e/smoke.mjs` is the browser harness
 
 ## Status
 

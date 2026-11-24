@@ -207,6 +207,42 @@ pub fn mint_pat(conn: &Connection, user_id: &str, label: &str, scopes: &str) -> 
     Ok(token)
 }
 
+pub struct PatRow {
+    pub prefix: String,
+    pub label: String,
+    pub scopes: String,
+    pub created_at: i64,
+}
+
+/// List a user's tokens (prefix only — the secret is shown once at mint).
+pub fn list_pats(conn: &Connection, user_id: &str) -> Result<Vec<PatRow>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT substr(token_hash, 1, 12), label, scopes, created_at FROM personal_access_tokens
+         WHERE user_id = ?1 AND revoked_at IS NULL ORDER BY created_at DESC",
+    )?;
+    let mut out = Vec::new();
+    for row in stmt.query_map(params![user_id], |r| {
+        Ok(PatRow {
+            prefix: r.get(0)?,
+            label: r.get(1)?,
+            scopes: r.get(2)?,
+            created_at: r.get(3)?,
+        })
+    })? {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Revoke a token by hash prefix.
+pub fn revoke_pat(conn: &Connection, user_id: &str, prefix: &str) -> Result<bool, DbError> {
+    Ok(conn.execute(
+        "UPDATE personal_access_tokens SET revoked_at = ?1
+         WHERE user_id = ?2 AND token_hash LIKE ?3 || '%' AND revoked_at IS NULL",
+        params![now(), user_id, prefix],
+    )? > 0)
+}
+
 /// Resolve a PAT to (user, scopes).
 pub fn user_for_pat(conn: &Connection, token: &str) -> Result<(String, String), DbError> {
     conn.query_row(
