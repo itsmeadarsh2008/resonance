@@ -110,7 +110,7 @@ e2e user="e2euser" password="e2ePW123456":
     ./target/debug/resonance admin create-user {{user}} {{password}} --db "$E2EDB" >/dev/null
     ./target/debug/resonance all-in-one --listen 127.0.0.1:4444 --db "$E2EDB" --relaxed-signature &>/tmp/resonance-e2e-api.log &
     API_PID=$!
-    cleanup() { kill $API_PID $WEB_PID 2>/dev/null; rm -f "$E2EDB"; }
+    cleanup() { kill $API_PID $WEB_PID 2>/dev/null; rm -f "$E2EDB"; rm -rf web/.next-e2e; }
     trap cleanup EXIT
     for i in $(seq 1 30); do curl -sf "$API/healthz" >/dev/null && break; sleep 1; done
     TOKEN=$(curl -s -X POST $API/api/v1/session/login \
@@ -123,7 +123,10 @@ e2e user="e2euser" password="e2ePW123456":
             -d "{\"artist\":\"$artist\",\"track\":\"$track\",\"album\":\"$album\"}" > /dev/null; \
         sleep 1.1; \
     done
-    cd web && NEXT_PUBLIC_API_URL=$API npm run dev -- --port 3001 &>/tmp/resonance-e2e-web.log &
+    curl -s -X POST $API/1/submit-listens \
+        -H "Authorization: Token $TOKEN" -H 'Content-Type: application/json' \
+        -d '{"listen_type":"playing_now","payload":[{"track_metadata":{"artist_name":"Slowdive","track_name":"Alison"}}]}' > /dev/null
+    cd web && NEXT_PUBLIC_API_URL=$API NEXT_DIST_DIR=.next-e2e npm run dev -- --port 3001 &>/tmp/resonance-e2e-web.log &
     WEB_PID=$!
     for i in $(seq 1 60); do curl -sf "$WEB/login" >/dev/null && break; sleep 2; done
     WEB_URL=$WEB E2E_USER={{user}} E2E_PASSWORD={{password}} node web/e2e/smoke.mjs

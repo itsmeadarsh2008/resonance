@@ -69,6 +69,7 @@ check("now-playing card present", (await page.getByText("Now playing").count()) 
 
 // Recommendations + friends pages load
 await page.goto(`${WEB}/recommendations`, { waitUntil: "networkidle" });
+await page.getByText("audra-v2").first().waitFor({ timeout: 10000 }).catch(() => {});
 check("recommendations loads", await page.getByText("audra-v2").first().isVisible());
 await page.goto(`${WEB}/friends`, { waitUntil: "networkidle" });
 check("friends loads", await page.getByRole("tab", { name: /followers/i }).isVisible());

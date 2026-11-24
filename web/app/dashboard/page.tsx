@@ -74,32 +74,33 @@ export default function DashboardPage() {
 
   return (
     <div className="flex flex-col gap-6">
-      <h1 className="font-heading text-2xl font-bold">Good to see you, {session.username}</h1>
-
-      {np && (
-        <Card>
-          <CardHeader className="pb-1">
-            <CardTitle className="text-sm font-medium">Now playing</CardTitle>
-            <CardDescription>Live from your scrobbler</CardDescription>
-          </CardHeader>
-          <CardContent className="flex items-center gap-4">
-            {art[artKey(np.artist, np.track, np.album)]?.cover && (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img
-                src={art[artKey(np.artist, np.track, np.album)]!.cover!.url}
-                alt={`${np.album ?? np.track} cover`}
-                className="size-16 rounded-md object-cover"
-              />
-            )}
-            <div className="text-lg font-semibold">
-              {np.artist} — {np.track}
-              {np.album && (
-                <div className="text-sm font-normal text-muted-foreground">{np.album}</div>
-              )}
-            </div>
-          </CardContent>
-        </Card>
-      )}
+      <div className="flex items-center gap-4">
+        {np && art[artKey(np.artist, np.track, np.album)]?.cover ? (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img
+            src={art[artKey(np.artist, np.track, np.album)]!.cover!.url}
+            alt={`${np.album ?? np.track} cover`}
+            className="size-16 shrink-0 rounded-md object-cover"
+          />
+        ) : (
+          <span className="flex size-16 shrink-0 items-center justify-center rounded-md bg-muted font-mono text-sm font-bold text-muted-foreground">
+            {session.username.slice(0, 2).toUpperCase()}
+          </span>
+        )}
+        <div className="min-w-0">
+          <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">
+            Last 30 days
+          </p>
+          <h1 className="truncate font-heading text-2xl font-bold md:text-3xl">
+            Good to see you, {session.username}
+          </h1>
+          {np && (
+            <p className="mt-1 truncate text-sm text-muted-foreground">
+              Now playing — {np.artist} — {np.track}
+            </p>
+          )}
+        </div>
+      </div>
 
       <div className="grid gap-4 md:grid-cols-4">
         {[
