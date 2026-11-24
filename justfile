@@ -107,6 +107,12 @@ e2e user="e2euser" password="e2ePW123456":
     E2EDB="$(mktemp /tmp/resonance-e2e-XXXX.sqlite)"
     export RESONANCE_API_PORT=4444 RESONANCE_WEB_PORT=3001
     API="http://127.0.0.1:4444"; WEB="http://127.0.0.1:3001"
+    # Clear stale listeners from killed runs so our servers can bind.
+    for p in 4444 3001; do \
+        for pid in $(ss -ltnp 2>/dev/null | grep ":$p " | grep -oP "pid=\K\d+" | sort -u); do \
+            kill $pid 2>/dev/null; \
+        done; \
+    done
     ./target/debug/resonance admin create-user {{user}} {{password}} --db "$E2EDB" >/dev/null
     ./target/debug/resonance all-in-one --listen 127.0.0.1:4444 --db "$E2EDB" --relaxed-signature &>/tmp/resonance-e2e-api.log &
     API_PID=$!
