@@ -819,6 +819,88 @@ pub async fn recommendations(
     .into_response()
 }
 
+/// Year-in-review ("Wrapped") for any period (§11.3): totals, tops,
+/// listening clock (hour × weekday), streak, discovery rate.
+pub async fn wrapped(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let _ = match native_auth(&state, &headers, "read") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    let days: i64 = match q.get("period").map(|p| p.as_str()) {
+        Some("month") => 30,
+        Some("week") => 7,
+        _ => 365,
+    };
+    let since = chrono::Utc::now().timestamp() - days * 86400;
+    let rows = listens::recent_listens(&db, &user.id, i64::MAX, None).unwrap_or_default();
+    let in_period: Vec<_> = rows.into_iter().filter(|r| r.listened_at >= since).collect();
+    let total_plays = in_period.len() as i64;
+    let mut minutes = 0i64;
+    let mut by_artist: HashMap<String, i64> = HashMap::new();
+    let mut by_track: HashMap<(String, String), i64> = HashMap::new();
+    let mut clock = vec![vec![0i64; 7]; 24];
+    let mut artists_before: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for r in &in_period {
+        *by_artist.entry(r.raw_artist.clone()).or_insert(0) += 1;
+        *by_track.entry((r.raw_artist.clone(), r.raw_track.clone())).or_insert(0) += 1;
+        if let Some(d) = chrono::DateTime::from_timestamp(r.listened_at, 0) {
+            use chrono::{Datelike, Timelike};
+            let h = d.hour() as usize;
+            let w = d.weekday().num_days_from_monday() as usize;
+            clock[h][w] += 1;
+        }
+    }
+    // Duration + pre-period artists need full rows (recent_listens omits duration).
+    if let Ok(mut stmt) = db.prepare(
+        "SELECT COALESCE(SUM(duration_ms),0), COUNT(*) FROM listens WHERE user_id = ?1 AND listened_at >= ?2",
+    ) {
+        if let Ok((ms, _)) = stmt.query_row(rusqlite::params![user.id, since], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        }) {
+            minutes = ms / 60000;
+        }
+    }
+    if let Ok(mut stmt) = db.prepare(
+        "SELECT DISTINCT raw_artist FROM listens WHERE user_id = ?1 AND listened_at < ?2",
+    ) {
+        if let Ok(rows) = stmt.query_map(rusqlite::params![user.id, since], |r| r.get::<_, String>(0)) {
+            for a in rows.flatten() {
+                artists_before.insert(a);
+            }
+        }
+    }
+    let new_artists = by_artist.keys().filter(|a| !artists_before.contains(*a)).count();
+    let mut top_artists: Vec<_> = by_artist.into_iter().collect();
+    top_artists.sort_by_key(|(_, plays)| std::cmp::Reverse(*plays));
+    top_artists.truncate(5);
+    let mut top_tracks: Vec<_> = by_track.into_iter().collect();
+    top_tracks.sort_by_key(|(_, plays)| std::cmp::Reverse(*plays));
+    top_tracks.truncate(5);
+    let streak = resonance_db::stats::streak_days(&db, &user.id).unwrap_or(0);
+    Json(serde_json::json!({
+        "user": user.username, "period_days": days,
+        "total_plays": total_plays, "minutes": minutes,
+        "streak_days": streak, "new_artists": new_artists,
+        "top_artists": top_artists.iter().map(|(a, p)| serde_json::json!({"artist": a, "plays": p})).collect::<Vec<_>>(),
+        "top_tracks": top_tracks.iter().map(|((a, t), p)| serde_json::json!({"artist": a, "track": t, "plays": p})).collect::<Vec<_>>(),
+        "listening_clock": clock,
+    }))
+    .into_response()
+}
+
 pub async fn sse_stream(
     State(state): State<AppState>,
     Query(q): Query<HashMap<String, String>>,

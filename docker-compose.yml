@@ -1,0 +1,36 @@
+# Resonance deployment profiles (SPEC §16).
+#
+# Solo (default): one container, SQLite, embedded pump. No external services.
+#   docker compose up -d
+#
+# Community: uncomment postgres + valkey below and point the app at them when
+# the Postgres-backed profile lands (schema is already Postgres-compatible).
+#   docker compose --profile community up -d
+
+services:
+  app:
+    build: .
+    image: resonance:latest
+    ports:
+      - "4040:4040"
+    volumes:
+      - resonance-data:/data
+    environment:
+      - RUST_LOG=info
+    restart: unless-stopped
+
+  # --- Community profile (optional, future) ---
+  # postgres:
+  #   image: postgres:16
+  #   profiles: ["community"]
+  #   environment:
+  #     - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-change-me}
+  #   volumes:
+  #     - pg-data:/var/lib/postgresql/data
+  # valkey:
+  #   image: valkey/valkey:8
+  #   profiles: ["community"]
+
+volumes:
+  resonance-data:
+  # pg-data:

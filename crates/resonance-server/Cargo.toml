@@ -22,6 +22,7 @@ uuid = { workspace = true }
 rusqlite = { workspace = true }
 md5 = { workspace = true }
 resonance-sync = { path = "../resonance-sync" }
+resonance-plugin = { path = "../resonance-plugin" }
 tokio-stream = { workspace = true }
 async-trait = { workspace = true }
 time = { workspace = true }

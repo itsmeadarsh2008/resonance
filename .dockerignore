@@ -1,0 +1,5 @@
+target/
+wrappedfm/node_modules/
+wrappedfm/out/
+*.sqlite
+.git/

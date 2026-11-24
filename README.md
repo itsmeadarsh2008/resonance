@@ -1,2 +1,44 @@
 # resonance
-Your last music scrobbler.
+
+Your last music scrobbler. A self-hostable, plugin-based listening-history
+platform: a drop-in server for existing scrobbling clients (Last.fm,
+Libre.fm/GNU FM, ListenBrainz), written in Rust. Full specification lives in
+[references/SPEC.md](references/SPEC.md).
+
+## Run it
+
+```sh
+cargo run -p resonance -- admin create-user you hunter2
+cargo run -p resonance -- all-in-one --db resonance.sqlite
+# or: docker compose up -d   # http://localhost:4040
+```
+
+Point clients at the host: Last.fm 2.0 → `/2.0/`, AS 1.2 → `/scrobbler/`,
+ListenBrainz → `/1/`, native REST+JSON → `/api/v1/*`, web login → `/web/*`.
+See [docs/OPERATORS.md](docs/OPERATORS.md) for clients, backups, and jobs.
+
+## Layout
+
+- `crates/resonance-core` — domain model, ingest validation, signatures,
+  handshake math, password/token crypto
+- `crates/resonance-db` — Solo-profile SQLite storage (Postgres-compatible
+  SQL): users, sessions, listens, loves, social, delivery queue, OAuth
+- `crates/resonance-plugin` — plugin manifests, host (lifecycle, circuit
+  breaker), declarative providers, metadata providers
+  (MusicBrainz/iTunes/Deezer + bring-your-own-key TIDAL/Qobuz/Apple),
+  resolver with confidence scoring
+- `crates/resonance-recommender` — Audra v2: phase system, weight profiles,
+  diversity gate
+- `crates/resonance-sync` — importers (Last.fm pull, ListenBrainz,
+  Spotify, CSV), exporters (JSONL/CSV/LB/Last.fm), destination fan-out
+- `crates/resonance-server` — protocol adapters + native API + OAuth2
+- `crates/resonance` — the `resonance` binary (`all-in-one`, `admin …`)
+
+## Status
+
+M0–M4 + metadata/intelligence surfaces done and covered by tests
+(`cargo test --workspace`, incl. the `api_smoke` conformance harness).
+Deliberately later: Postgres/ClickHouse profiles, WASM/sidecar plugin
+runtimes (declarative + native work today), WebAuthn/OIDC/TOTP (password
+auth via `axum-login` today), federation. `wrappedfm/` is a separate
+Remotion side project, not part of this server.

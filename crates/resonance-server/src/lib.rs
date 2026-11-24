@@ -6,6 +6,7 @@ pub mod errors;
 pub mod lastfm;
 pub mod lastfm_read;
 pub mod listenbrainz;
+pub mod metadata;
 pub mod native;
 pub mod oauth;
 pub mod portability;
@@ -77,6 +78,32 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/oauth/apps", post(oauth::register_app))
         .route("/oauth/authorize", get(oauth::authorize))
         .route("/oauth/token", post(oauth::token))
+        // Public metadata API (§8.6)
+        .route(
+            "/api/v1/metadata/search",
+            get(metadata::metadata_search),
+        )
+        .route("/api/v1/metadata/lookup", get(metadata::metadata_lookup))
+        .route(
+            "/api/v1/metadata/providers",
+            get(metadata::list_providers),
+        )
+        .route(
+            "/api/v1/metadata/providers/{id}",
+            post(metadata::configure_provider),
+        )
+        // Stats widgets: Wrapped for any period (§11.3)
+        .route("/api/v1/users/{name}/wrapped", get(native::wrapped))
+        // UI extension slots (§7.7)
+        .route(
+            "/api/v1/ui/slots",
+            get(|| async {
+                axum::Json(serde_json::json!({ "slots": [
+                    "dashboard.widget", "profile.tab", "track.actions",
+                    "artist.sidebar", "settings.panel", "feed.item", "admin.panel",
+                ] }))
+            }),
+        )
         .route(
             "/api/v1/users/{name}/recommendations",
             get(native::recommendations),
