@@ -2,12 +2,22 @@
 
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
-import { Heart, Trash2 } from "lucide-react";
+import { Heart, History, Trash2 } from "lucide-react";
 
 import { api, type ListenItem } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Skeleton } from "@/components/ui/skeleton";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 
 export default function HistoryPage() {
   const { session } = useAuth();
@@ -15,6 +25,7 @@ export default function HistoryPage() {
   const [items, setItems] = useState<ListenItem[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
   const [done, setDone] = useState(false);
+  const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     if (session === null) router.replace("/login");
@@ -23,14 +34,19 @@ export default function HistoryPage() {
   const load = useCallback(
     async (next?: string | null) => {
       if (!session) return;
-      const q = next ? `?limit=50&cursor=${next}` : "?limit=50";
-      const data = await api<{ items: ListenItem[]; next_cursor: string | null }>(
-        `/api/v1/users/${session.username}/listens${q}`,
-        session.token,
-      );
-      setItems((prev) => (next ? [...prev, ...data.items] : data.items));
-      setCursor(data.next_cursor);
-      if (!data.next_cursor) setDone(true);
+      setLoading(true);
+      try {
+        const q = next ? `?limit=50&cursor=${next}` : "?limit=50";
+        const data = await api<{ items: ListenItem[]; next_cursor: string | null }>(
+          `/api/v1/users/${session.username}/listens${q}`,
+          session.token,
+        );
+        setItems((prev) => (next ? [...prev, ...data.items] : data.items));
+        setCursor(data.next_cursor);
+        if (!data.next_cursor) setDone(true);
+      } finally {
+        setLoading(false);
+      }
     },
     [session],
   );
@@ -63,26 +79,60 @@ export default function HistoryPage() {
     <Card>
       <CardHeader>
         <CardTitle>Listening history</CardTitle>
+        <CardDescription>Latest first. Deleting here is permanent.</CardDescription>
       </CardHeader>
-      <CardContent className="flex flex-col gap-1">
-        {items.map((l) => (
-          <div key={l.id} className="flex items-center gap-2 text-sm">
-            <span className="min-w-0 flex-1 truncate">
-              {l.artist} — {l.track}
-              {l.album && <span className="text-muted-foreground"> · {l.album}</span>}
-            </span>
-            <span className="hidden shrink-0 text-muted-foreground sm:inline">
-              {new Date(l.listened_at).toLocaleString()}
-            </span>
-            <Button variant="ghost" size="icon" title="Love" onClick={() => love(l, true)}>
-              <Heart className="h-4 w-4" />
-            </Button>
-            <Button variant="ghost" size="icon" title="Delete" onClick={() => remove(l)}>
-              <Trash2 className="h-4 w-4" />
-            </Button>
+      <CardContent>
+        {loading && items.length === 0 ? (
+          <div className="flex flex-col gap-2">
+            <Skeleton className="h-8 w-full" />
+            <Skeleton className="h-8 w-full" />
+            <Skeleton className="h-8 w-full" />
           </div>
-        ))}
-        {!done && (
+        ) : items.length === 0 ? (
+          <Empty>
+            <EmptyHeader>
+              <EmptyMedia variant="icon">
+                <History />
+              </EmptyMedia>
+              <EmptyTitle>No scrobbles yet</EmptyTitle>
+              <EmptyDescription>
+                Point a client at this server and your history lands here.
+              </EmptyDescription>
+            </EmptyHeader>
+          </Empty>
+        ) : (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Track</TableHead>
+                <TableHead>Played</TableHead>
+                <TableHead className="w-24 text-right">Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {items.map((l) => (
+                <TableRow key={l.id}>
+                  <TableCell>
+                    {l.artist} — {l.track}
+                    {l.album && <span className="text-muted-foreground"> · {l.album}</span>}
+                  </TableCell>
+                  <TableCell className="whitespace-nowrap text-muted-foreground">
+                    {new Date(l.listened_at).toLocaleString()}
+                  </TableCell>
+                  <TableCell className="text-right">
+                    <Button variant="ghost" size="icon" title="Love" onClick={() => love(l, true)}>
+                      <Heart data-icon="inline-start" />
+                    </Button>
+                    <Button variant="ghost" size="icon" title="Delete" onClick={() => remove(l)}>
+                      <Trash2 data-icon="inline-start" />
+                    </Button>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+        {!done && items.length > 0 && (
           <Button variant="outline" className="mt-2" onClick={() => load(cursor)}>
             Load more
           </Button>

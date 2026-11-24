@@ -223,6 +223,17 @@ pub fn get_nowplaying(
     .map_err(DbError::Sqlite)
 }
 
+/// Start time of the current now-playing, if one is live.
+pub fn nowplaying_started_at(conn: &Connection, user_id: &str) -> Result<Option<i64>, DbError> {
+    conn.query_row(
+        "SELECT started_at FROM nowplaying WHERE user_id = ?1 AND expires_at > ?2",
+        params![user_id, now()],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(DbError::Sqlite)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

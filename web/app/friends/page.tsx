@@ -6,10 +6,17 @@ import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/use-api";
+import { Rss, UserRound } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+
+function initials(name: string) {
+  return name.slice(0, 2).toUpperCase();
+}
 
 interface FeedItem {
   type: string;
@@ -85,20 +92,34 @@ export default function FriendsPage() {
         <TabsContent value="feed">
           <Card>
             <CardContent className="flex flex-col gap-1 pt-4 text-sm">
-              {feed.data?.items.map((f, i) => (
-                <div key={i} className="flex gap-2">
-                  <span className="font-medium">{f.user}</span>
-                  {f.type === "love" ? (
-                    <span>loved {f.artist} — {f.track}</span>
-                  ) : (
-                    <span className="truncate">
-                      scrobbled {f.artist} — {f.track}
-                    </span>
-                  )}
-                </div>
-              ))}
-              {!feed.data?.items.length && (
-                <p className="text-muted-foreground">Nothing yet — follow someone who scrobbles.</p>
+              {feed.data?.items.length ? (
+                feed.data.items.map((f, i) => (
+                  <div key={i} className="flex items-center gap-2">
+                    <Avatar className="size-6">
+                      <AvatarFallback className="text-[10px]">{initials(f.user)}</AvatarFallback>
+                    </Avatar>
+                    <span className="font-medium">{f.user}</span>
+                    {f.type === "love" ? (
+                      <span className="truncate">
+                        loved {f.artist} — {f.track}
+                      </span>
+                    ) : (
+                      <span className="truncate">
+                        scrobbled {f.artist} — {f.track}
+                      </span>
+                    )}
+                  </div>
+                ))
+              ) : (
+                <Empty>
+                  <EmptyHeader>
+                    <EmptyMedia variant="icon">
+                      <Rss />
+                    </EmptyMedia>
+                    <EmptyTitle>Quiet here</EmptyTitle>
+                    <EmptyDescription>Follow someone who scrobbles.</EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
               )}
             </CardContent>
           </Card>
@@ -106,14 +127,31 @@ export default function FriendsPage() {
         <TabsContent value="friends">
           <Card>
             <CardContent className="flex flex-col gap-1 pt-4 text-sm">
-              {friends.data?.items.map((f) => (
-                <div key={f.username} className="flex items-center justify-between">
-                  <span>{f.username}</span>
-                  <Button variant="ghost" size="sm" onClick={() => unfollow(f.username)}>
-                    Unfollow
-                  </Button>
-                </div>
-              ))}
+              {friends.data?.items.length ? (
+                friends.data.items.map((f) => (
+                  <div key={f.username} className="flex items-center justify-between">
+                    <span className="flex items-center gap-2">
+                      <Avatar className="size-6">
+                        <AvatarFallback className="text-[10px]">{initials(f.username)}</AvatarFallback>
+                      </Avatar>
+                      {f.username}
+                    </span>
+                    <Button variant="ghost" size="sm" onClick={() => unfollow(f.username)}>
+                      Unfollow
+                    </Button>
+                  </div>
+                ))
+              ) : (
+                <Empty>
+                  <EmptyHeader>
+                    <EmptyMedia variant="icon">
+                      <UserRound />
+                    </EmptyMedia>
+                    <EmptyTitle>No friends yet</EmptyTitle>
+                    <EmptyDescription>Mutual follows show up here.</EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
+              )}
             </CardContent>
           </Card>
         </TabsContent>
@@ -121,7 +159,12 @@ export default function FriendsPage() {
           <Card>
             <CardContent className="flex flex-col gap-1 pt-4 text-sm">
               {followers.data?.items.map((f) => (
-                <div key={f.username}>{f.username}</div>
+                <div key={f.username} className="flex items-center gap-2">
+                  <Avatar className="size-6">
+                    <AvatarFallback className="text-[10px]">{initials(f.username)}</AvatarFallback>
+                  </Avatar>
+                  {f.username}
+                </div>
               ))}
             </CardContent>
           </Card>

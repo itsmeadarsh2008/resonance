@@ -3,11 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { Glyph } from "@/components/islandcn/glyph";
-import {
-  MusicGlyph,
-  PlayerPlayGlyph,
-  HeartGlyph,
-} from "@/components/islandcn/glyphs";
+import { HeartGlyph, MusicGlyph } from "@/components/islandcn/glyphs";
 import {
   BottomBar,
   ExpandedBottom,
@@ -21,8 +17,10 @@ import {
   MinimalPair,
   TitleStack,
 } from "@/components/islandcn/island-text";
-import { IslandButton } from "@/components/islandcn/island-button";
 import { Artwork } from "@/components/islandcn/artwork";
+import { IslandButton } from "@/components/islandcn/island-button";
+import { LevelMeter } from "@/components/islandcn/level-meter";
+import { TickingTime } from "@/components/islandcn/ticking-time";
 import { islandAccent, islandInk } from "@/components/islandcn/theme";
 import { useActivity } from "@/components/islandcn/use-activity";
 import { API_BASE } from "@/lib/api";
@@ -32,29 +30,35 @@ interface Track {
   artist: string;
   track: string;
   album: string | null;
+  /** Unix seconds the current play started at (server clock). */
+  startedAt: number | null;
 }
 
 function Activity({ item, loved, onLove }: { item: Track; loved: boolean; onLove: () => void }) {
   const accent = islandAccent.green;
+  const seed = `${item.artist} — ${item.track}`;
   useActivity(
     () => ({
       id: "now-playing",
       group: "playback",
       label: `Now playing ${item.track} by ${item.artist}`,
       compact: {
-        leading: <Glyph icon={MusicGlyph} color={accent} />,
-        trailing: <CompactText>{item.track}</CompactText>,
+        leading: <Artwork seed={seed} size={22} />,
+        trailing: <LevelMeter bars={4} color={accent} height={14} />,
       },
       minimal: (
         <MinimalPair
-          leading={<Glyph icon={PlayerPlayGlyph} color={accent} />}
-          trailing={<CompactText>{item.track}</CompactText>}
+          leading={<Artwork seed={seed} size={18} />}
+          trailing={<CompactText>Live</CompactText>}
         />
       ),
       expanded: {
-        center: (
-          <TitleStack title={item.track} subtitle={item.artist} />
+        leading: (
+          <ExpandedSide>
+            <Artwork seed={seed} size={60} />
+          </ExpandedSide>
         ),
+        center: <TitleStack title={item.track} subtitle={item.artist} />,
         trailing: (
           <ExpandedSide align="end">
             <IslandButton
@@ -69,11 +73,15 @@ function Activity({ item, loved, onLove }: { item: Track; loved: boolean; onLove
           <ExpandedBottom gap={6}>
             <ExpandedSubtitle color={islandInk.secondary}>
               {item.album ?? "Now scrobbling"}
+              {item.startedAt != null && (
+                <>
+                  {" · "}
+                  <TickingTime source={{ kind: "elapsed", since: item.startedAt * 1000 }} />
+                </>
+              )}
             </ExpandedSubtitle>
             <BottomBar>
-              <SensorRow
-                glyph={<Glyph icon={MusicGlyph} color={accent} size={18} />}
-              >
+              <SensorRow glyph={<Glyph icon={MusicGlyph} color={accent} size={18} />}>
                 <ContextLabel>Now playing</ContextLabel>
               </SensorRow>
             </BottomBar>
@@ -81,7 +89,7 @@ function Activity({ item, loved, onLove }: { item: Track; loved: boolean; onLove
         ),
       },
     }),
-    [item.artist, item.track, item.album, loved, onLove, accent],
+    [item.artist, item.track, item.album, item.startedAt, loved, onLove, accent, seed],
   );
   return null;
 }
@@ -104,9 +112,19 @@ export function NowPlayingIsland() {
       );
       if (!res.ok) return;
       const data = await res.json();
-      setItem(data.now_playing ?? null);
+      const np = data.now_playing;
+      setItem(
+        np
+          ? {
+              artist: np.artist as string,
+              track: np.track as string,
+              album: (np.album as string | null) ?? null,
+              startedAt: (np.started_at as number | null) ?? null,
+            }
+          : null,
+      );
     } catch {
-      /* offline: island simply stays idle */
+      /* offline: island stays idle */
     }
   }, [session]);
 
@@ -151,8 +169,4 @@ export function NowPlayingIsland() {
       onLove={onLove}
     />
   );
-}
-
-export function NowPlayingArtwork({ seed, src }: { seed: string; src?: string | null }) {
-  return <Artwork seed={seed} src={src ?? undefined} />;
 }

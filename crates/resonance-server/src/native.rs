@@ -401,8 +401,10 @@ pub async fn now_playing_native(
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
     let np = listens::get_nowplaying(&db, &user.id).unwrap_or(None);
+    let started_at = listens::nowplaying_started_at(&db, &user.id).unwrap_or(None);
     Json(serde_json::json!({ "now_playing": np.map(|(a, t, al)| {
-        serde_json::json!({ "artist": a, "track": t, "album": al }) }) }))
+        serde_json::json!({ "artist": a, "track": t, "album": al,
+            "started_at": started_at }) }) }))
     .into_response()
 }
 

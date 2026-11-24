@@ -6,10 +6,12 @@ import { useEffect, useState } from "react";
 import { api, API_BASE } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/use-api";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 
 export default function ImportPage() {
   const { session } = useAuth();
@@ -74,28 +76,32 @@ export default function ImportPage() {
       <Card>
         <CardHeader>
           <CardTitle>Import history</CardTitle>
+          <CardDescription>Idempotent and resumable; dry-run first.</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
-          <div className="flex gap-2">
+          <ToggleGroup
+            value={[source]}
+            onValueChange={(v) => {
+              if (v[0]) setSource(v[0] as typeof source);
+            }}
+            aria-label="Import source"
+          >
             {(["csv", "listenbrainz", "spotify", "lastfm"] as const).map((s) => (
-              <Button
-                key={s}
-                variant={source === s ? "secondary" : "outline"}
-                size="sm"
-                onClick={() => setSource(s)}
-              >
+              <ToggleGroupItem key={s} value={s} aria-label={s}>
                 {s}
-              </Button>
+              </ToggleGroupItem>
             ))}
-          </div>
-          <div className="grid gap-1.5">
-            <Label>Paste export data (CSV / JSON / JSONL depending on source)</Label>
+          </ToggleGroup>
+          <Field>
+            <FieldLabel htmlFor="import-data">Export data</FieldLabel>
             <textarea
+              id="import-data"
               className="min-h-32 rounded-md border bg-background p-2 font-mono text-xs"
               value={data}
               onChange={(e) => setData(e.target.value)}
+              placeholder="CSV / JSON / JSONL depending on source"
             />
-          </div>
+          </Field>
           <div className="flex gap-2">
             <Button variant="outline" onClick={() => runImport(true)}>
               Dry run
@@ -103,7 +109,7 @@ export default function ImportPage() {
             <Button onClick={() => runImport(false)}>Import</Button>
           </div>
           {report != null && (
-            <pre className="overflow-x-auto rounded bg-muted p-2 text-xs">
+            <pre className="overflow-x-auto rounded bg-muted p-2 font-mono text-xs">
               {JSON.stringify(report, null, 2)}
             </pre>
           )}
@@ -112,7 +118,10 @@ export default function ImportPage() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Destinations (fan-out)</CardTitle>
+          <CardTitle>Destinations</CardTitle>
+          <CardDescription>
+            New scrobbles fan out to every enabled destination, with retries and a dead-letter queue.
+          </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-2">
           {dests.data?.items.map((d) => (
@@ -125,32 +134,40 @@ export default function ImportPage() {
               </Button>
             </div>
           ))}
-          <div className="mt-2 flex gap-2">
+          <Field orientation="horizontal">
             <Input
               placeholder="https://example.com/hook"
               value={destUrl}
               onChange={(e) => setDestUrl(e.target.value)}
+              aria-label="Webhook URL"
             />
             <Button onClick={addDestination} disabled={!destUrl}>
               Add webhook
             </Button>
-          </div>
-          <p className="text-xs text-muted-foreground">
-            New scrobbles fan out to every enabled destination with retries and a dead-letter queue.
-          </p>
+          </Field>
         </CardContent>
       </Card>
 
       <Card>
         <CardHeader>
           <CardTitle>Export</CardTitle>
+          <CardDescription>Downloads use your signed-in session.</CardDescription>
         </CardHeader>
-        <CardContent className="flex gap-2">
-          {(["jsonl", "csv", "listenbrainz", "lastfm"] as const).map((f) => (
-            <Button key={f} variant="outline" size="sm" onClick={() => download(f)}>
-              {f}
-            </Button>
-          ))}
+        <CardContent className="flex flex-col gap-2">
+          <div className="flex gap-2">
+            {(["jsonl", "csv", "listenbrainz", "lastfm"] as const).map((f) => (
+              <Button key={f} variant="outline" size="sm" onClick={() => download(f)}>
+                {f}
+              </Button>
+            ))}
+          </div>
+          <Alert>
+            <AlertTitle>Lossless lives in JSONL</AlertTitle>
+            <AlertDescription>
+              Only the JSONL export keeps raw strings, resolution results and metadata. The other
+              formats are shaped for the tool they target.
+            </AlertDescription>
+          </Alert>
         </CardContent>
       </Card>
     </div>

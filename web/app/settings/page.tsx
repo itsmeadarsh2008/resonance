@@ -7,9 +7,9 @@ import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/use-api";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 
 interface Rule {
   id: string;
@@ -86,6 +86,7 @@ export default function SettingsPage() {
       <Card>
         <CardHeader>
           <CardTitle>Normalization rules</CardTitle>
+          <CardDescription>Regex rewrites applied at ingest, in position order.</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-2">
           {rules.data?.items.map((r) => (
@@ -98,20 +99,24 @@ export default function SettingsPage() {
               </Button>
             </div>
           ))}
-          <div className="mt-2 grid gap-2 md:grid-cols-4">
-            <div className="grid gap-1.5">
-              <Label>Name</Label>
-              <Input value={ruleName} onChange={(e) => setRuleName(e.target.value)} />
-            </div>
-            <div className="grid gap-1.5 md:col-span-2">
-              <Label>Pattern (regex)</Label>
-              <Input value={pattern} onChange={(e) => setPattern(e.target.value)} />
-            </div>
-            <div className="grid gap-1.5">
-              <Label>Replacement</Label>
-              <Input value={replacement} onChange={(e) => setReplacement(e.target.value)} />
-            </div>
-          </div>
+          <FieldGroup className="mt-2 grid gap-2 md:grid-cols-4">
+            <Field>
+              <FieldLabel htmlFor="rule-name">Name</FieldLabel>
+              <Input id="rule-name" value={ruleName} onChange={(e) => setRuleName(e.target.value)} />
+            </Field>
+            <Field className="md:col-span-2">
+              <FieldLabel htmlFor="rule-pattern">Pattern (regex)</FieldLabel>
+              <Input id="rule-pattern" value={pattern} onChange={(e) => setPattern(e.target.value)} />
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="rule-replacement">Replacement</FieldLabel>
+              <Input
+                id="rule-replacement"
+                value={replacement}
+                onChange={(e) => setReplacement(e.target.value)}
+              />
+            </Field>
+          </FieldGroup>
           <Button className="w-fit" onClick={addRule}>
             Add track rule
           </Button>
@@ -121,11 +126,11 @@ export default function SettingsPage() {
       <Card>
         <CardHeader>
           <CardTitle>App passwords</CardTitle>
+          <CardDescription>
+            For old-school scrobblers (AS 1.2 handshake) and mobile auth. Shown once, never stored.
+          </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-2">
-          <p className="text-sm text-muted-foreground">
-            For old-school scrobblers (AS 1.2 handshake) and mobile auth. Shown once, never stored.
-          </p>
           {newSecret && (
             <p className="rounded bg-muted p-2 font-mono text-xs break-all">
               {newSecret}
@@ -136,20 +141,22 @@ export default function SettingsPage() {
               {p.label}
             </div>
           ))}
-          <div className="flex gap-2">
+          <Field orientation="horizontal">
             <Input
               placeholder="Label, e.g. vlc"
               value={appLabel}
               onChange={(e) => setAppLabel(e.target.value)}
+              aria-label="App password label"
             />
             <Button onClick={createAppPassword}>Create</Button>
-          </div>
+          </Field>
         </CardContent>
       </Card>
 
       <Card>
         <CardHeader>
           <CardTitle>Sessions & tokens</CardTitle>
+          <CardDescription>Personal access tokens, most recent first.</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-1 text-sm">
           {tokens.data?.items.map((t) => (

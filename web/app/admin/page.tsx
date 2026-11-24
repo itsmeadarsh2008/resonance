@@ -7,9 +7,9 @@ import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/use-api";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 
 export default function AdminPage() {
   const { session } = useAuth();
@@ -62,6 +62,7 @@ export default function AdminPage() {
       <Card>
         <CardHeader>
           <CardTitle>Metadata providers</CardTitle>
+          <CardDescription>Bring-your-own-key catalogs stay disabled until configured.</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-2 text-sm">
           {providers.data?.providers.map((p) => (
@@ -73,34 +74,38 @@ export default function AdminPage() {
               </span>
             </div>
           ))}
-          <div className="mt-2 grid gap-2 md:grid-cols-4">
-            <div className="grid gap-1.5">
-              <Label>Provider</Label>
-              <Input value={provider} onChange={(e) => setProvider(e.target.value)} />
-            </div>
-            <div className="grid gap-1.5">
-              <Label>Client ID</Label>
-              <Input value={clientId} onChange={(e) => setClientId(e.target.value)} />
-            </div>
-            <div className="grid gap-1.5">
-              <Label>Client secret</Label>
+          <FieldGroup className="mt-2 grid gap-2 md:grid-cols-4">
+            <Field>
+              <FieldLabel htmlFor="provider">Provider</FieldLabel>
+              <Input id="provider" value={provider} onChange={(e) => setProvider(e.target.value)} />
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="client-id">Client ID</FieldLabel>
+              <Input id="client-id" value={clientId} onChange={(e) => setClientId(e.target.value)} />
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="client-secret">Client secret</FieldLabel>
               <Input
+                id="client-secret"
                 type="password"
                 value={clientSecret}
                 onChange={(e) => setClientSecret(e.target.value)}
               />
-            </div>
-            <div className="flex items-end">
+            </Field>
+            <Field className="justify-end">
               <Button onClick={saveProvider}>Save credentials</Button>
-            </div>
-          </div>
+            </Field>
+          </FieldGroup>
         </CardContent>
       </Card>
 
       <Card>
         <CardHeader>
           <div className="flex items-center justify-between">
-            <CardTitle>Dead-letter queue ({dlq.data?.items.length ?? 0})</CardTitle>
+            <div>
+              <CardTitle>Dead-letter queue ({dlq.data?.items.length ?? 0})</CardTitle>
+              <CardDescription>Failed outbound deliveries, newest first.</CardDescription>
+            </div>
             <Button variant="outline" size="sm" onClick={replay}>
               Replay all
             </Button>

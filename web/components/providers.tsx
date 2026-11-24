@@ -47,7 +47,7 @@ function Shell({ children }: { children: ReactNode }) {
                   size: "sm",
                 })}
               >
-                <Icon className="mr-1 h-4 w-4" />
+                <Icon data-icon="inline-start" className="mr-1" />
                 {label}
               </Link>
             ))}
@@ -64,7 +64,7 @@ function Shell({ children }: { children: ReactNode }) {
                     router.push("/login");
                   }}
                 >
-                  <LogOut className="h-4 w-4" />
+                  <LogOut data-icon="inline-start" />
                 </Button>
               </>
             ) : (

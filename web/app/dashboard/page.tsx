@@ -6,7 +6,7 @@ import { useEffect } from "react";
 
 import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/use-api";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { ListenItem } from "@/lib/api";
 
@@ -64,18 +64,17 @@ export default function DashboardPage() {
 
       <div className="grid gap-4 md:grid-cols-4">
         {[
-          ["Plays (30d)", wrapped.data?.total_plays],
-          ["Minutes", wrapped.data?.minutes],
-          ["Day streak", wrapped.data?.streak_days],
-          ["New artists", wrapped.data?.new_artists],
-        ].map(([label, value]) => (
+          ["Plays", "last 30 days", wrapped.data?.total_plays],
+          ["Minutes", "time listening", wrapped.data?.minutes],
+          ["Day streak", "consecutive days", wrapped.data?.streak_days],
+          ["New artists", "first-time plays", wrapped.data?.new_artists],
+        ].map(([label, hint, value]) => (
           <Card key={label as string}>
             <CardHeader className="pb-1">
-              <CardTitle className="text-sm font-medium text-muted-foreground">
-                {label}
-              </CardTitle>
+              <CardTitle className="text-sm font-medium">{label}</CardTitle>
+              <CardDescription>{hint}</CardDescription>
             </CardHeader>
-            <CardContent className="text-2xl font-bold">
+            <CardContent className="font-mono text-2xl font-bold tabular-nums">
               {wrapped.loading ? <Skeleton className="h-8 w-16" /> : (value ?? 0)}
             </CardContent>
           </Card>
@@ -86,13 +85,17 @@ export default function DashboardPage() {
         <Card>
           <CardHeader>
             <CardTitle>Top artists</CardTitle>
+            <CardDescription>Last 30 days, by plays</CardDescription>
           </CardHeader>
           <CardContent>
             <ol className="flex flex-col gap-1 text-sm">
-              {wrapped.data?.top_artists.map((a) => (
-                <li key={a.artist} className="flex justify-between">
-                  <span>{a.artist}</span>
-                  <span className="text-muted-foreground">{a.plays}</span>
+              {wrapped.data?.top_artists.map((a, i) => (
+                <li key={a.artist} className="flex justify-between gap-2">
+                  <span className="truncate">
+                    <span className="mr-2 font-mono text-muted-foreground">{String(i + 1).padStart(2, "0")}</span>
+                    {a.artist}
+                  </span>
+                  <span className="shrink-0 font-mono tabular-nums text-muted-foreground">{a.plays}</span>
                 </li>
               ))}
             </ol>
@@ -101,15 +104,17 @@ export default function DashboardPage() {
         <Card>
           <CardHeader>
             <CardTitle>Top tracks</CardTitle>
+            <CardDescription>Last 30 days, by plays</CardDescription>
           </CardHeader>
           <CardContent>
             <ol className="flex flex-col gap-1 text-sm">
-              {wrapped.data?.top_tracks.map((t) => (
-                <li key={`${t.artist}-${t.track}`} className="flex justify-between">
-                  <span>
+              {wrapped.data?.top_tracks.map((t, i) => (
+                <li key={`${t.artist}-${t.track}`} className="flex justify-between gap-2">
+                  <span className="truncate">
+                    <span className="mr-2 font-mono text-muted-foreground">{String(i + 1).padStart(2, "0")}</span>
                     {t.artist} — {t.track}
                   </span>
-                  <span className="text-muted-foreground">{t.plays}</span>
+                  <span className="shrink-0 font-mono tabular-nums text-muted-foreground">{t.plays}</span>
                 </li>
               ))}
             </ol>
@@ -120,6 +125,7 @@ export default function DashboardPage() {
       <Card>
         <CardHeader>
           <CardTitle>Listening clock</CardTitle>
+          <CardDescription>Plays by hour and weekday, last 30 days</CardDescription>
         </CardHeader>
         <CardContent>
           {wrapped.data ? (
@@ -137,6 +143,7 @@ export default function DashboardPage() {
               Recent scrobbles
             </Link>
           </CardTitle>
+          <CardDescription>Latest first</CardDescription>
         </CardHeader>
         <CardContent>
           <ol className="flex flex-col gap-1 text-sm">

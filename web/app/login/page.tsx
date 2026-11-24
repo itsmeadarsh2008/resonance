@@ -6,27 +6,27 @@ import { useState } from "react";
 
 import { useAuth } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 
 export default function LoginPage() {
   const { login } = useAuth();
   const router = useRouter();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [invalid, setInvalid] = useState(false);
   const [busy, setBusy] = useState(false);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
-    setError(null);
+    setInvalid(false);
     try {
       await login(username.trim(), password);
       router.replace("/dashboard");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "sign in failed");
+    } catch {
+      setInvalid(true);
     } finally {
       setBusy(false);
     }
@@ -36,38 +36,45 @@ export default function LoginPage() {
     <div className="mx-auto max-w-sm py-16">
       <Card>
         <CardHeader>
-          <CardTitle>Sign in to resonance</CardTitle>
+          <CardTitle>Sign in</CardTitle>
+          <CardDescription>Your listens are waiting.</CardDescription>
         </CardHeader>
         <CardContent>
-          <form onSubmit={submit} className="flex flex-col gap-4">
-            <div className="grid gap-1.5">
-              <Label htmlFor="username">Username</Label>
-              <Input
-                id="username"
-                autoComplete="username"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                required
-              />
-            </div>
-            <div className="grid gap-1.5">
-              <Label htmlFor="password">Password</Label>
-              <Input
-                id="password"
-                type="password"
-                autoComplete="current-password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                required
-              />
-            </div>
-            {error && <p className="text-sm text-destructive">{error}</p>}
-            <Button type="submit" disabled={busy}>
-              {busy ? "Signing in…" : "Sign in"}
-            </Button>
-            <p className="text-sm text-muted-foreground">
-              No account? <Link className="underline" href="/register">Register</Link>
-            </p>
+          <form onSubmit={submit}>
+            <FieldGroup>
+              <Field data-invalid={invalid || undefined}>
+                <FieldLabel htmlFor="username">Username</FieldLabel>
+                <Input
+                  id="username"
+                  autoComplete="username"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  required
+                  aria-invalid={invalid}
+                />
+              </Field>
+              <Field data-invalid={invalid || undefined}>
+                <FieldLabel htmlFor="password">Password</FieldLabel>
+                <Input
+                  id="password"
+                  type="password"
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  required
+                  aria-invalid={invalid}
+                />
+                {invalid && <FieldError>Wrong username or password.</FieldError>}
+              </Field>
+              <Field>
+                <Button type="submit" disabled={busy}>
+                  {busy ? "Signing in…" : "Sign in"}
+                </Button>
+                <FieldDescription>
+                  No account? <Link className="underline" href="/register">Register</Link>
+                </FieldDescription>
+              </Field>
+            </FieldGroup>
           </form>
         </CardContent>
       </Card>

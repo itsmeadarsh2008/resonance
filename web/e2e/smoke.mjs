@@ -26,9 +26,17 @@ const check = (name, ok) => {
   if (!ok) failed += 1;
 };
 
-// Landing
+// Landing: left-aligned editorial hero, one CTA
 await page.goto(`${WEB}/`, { waitUntil: "networkidle" });
-check("landing renders", await page.getByText("resonance").first().isVisible());
+check("landing renders", await page.getByText("Your last music scrobbler.").isVisible());
+check(
+  "hero left-aligned",
+  await page.evaluate(() => {
+    const h1 = document.querySelector("h1");
+    return h1 ? ["left", "start"].includes(getComputedStyle(h1).textAlign) : false;
+  }),
+);
+check("index rows present", (await page.getByText("Drop-in APIs").count()) > 0);
 
 // Login
 await page.goto(`${WEB}/login`, { waitUntil: "networkidle" });
@@ -43,8 +51,8 @@ check(
 );
 
 // Dashboard data (seeded via API before this ran)
-await page.getByText("Slowdive", { exact: true }).first().waitFor({ timeout: 10000 }).catch(() => {});
-check("top artist rendered", await page.getByText("Slowdive", { exact: true }).first().isVisible());
+await page.getByText("Slowdive").first().waitFor({ timeout: 10000 }).catch(() => {});
+check("top artist rendered", await page.getByText("Slowdive").first().isVisible());
 check("clock rendered", (await page.locator("[title*='plays']").count()) > 0);
 
 // History
@@ -68,6 +76,12 @@ await page.goto(`${WEB}/recommendations`, { waitUntil: "networkidle" });
 check("recommendations loads", await page.getByText("audra-v2").first().isVisible());
 await page.goto(`${WEB}/friends`, { waitUntil: "networkidle" });
 check("friends loads", await page.getByRole("tab", { name: /followers/i }).isVisible());
+
+// Import toggle group + settings fields
+await page.goto(`${WEB}/import`, { waitUntil: "networkidle" });
+check("import toggle group", (await page.getByRole("group", { name: /import source/i }).count()) > 0);
+await page.goto(`${WEB}/settings`, { waitUntil: "networkidle" });
+check("settings fields", (await page.getByText("Normalization rules").count()) > 0);
 
 console.log(`console errors: ${errors.length}`);
 errors.slice(0, 10).forEach((e) => console.log("  !", e.slice(0, 200)));
