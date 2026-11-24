@@ -83,9 +83,12 @@ export default function DashboardPage() {
             className="size-16 shrink-0 rounded-md object-cover"
           />
         ) : (
-          <span className="flex size-16 shrink-0 items-center justify-center rounded-md bg-muted font-mono text-sm font-bold text-muted-foreground">
-            {session.username.slice(0, 2).toUpperCase()}
-          </span>
+          // eslint-disable-next-line @next/next/no-img-element
+          <img
+            src="/avatar.jpg"
+            alt={`${session.username} profile image`}
+            className="size-16 shrink-0 rounded-md object-cover"
+          />
         )}
         <div className="min-w-0">
           <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">
