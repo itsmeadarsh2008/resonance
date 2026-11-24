@@ -113,7 +113,12 @@ async fn main() {
                 .await
                 .expect("bind listen address");
             println!("resonance all-in-one listening on {listen} (db: {db})");
-            axum::serve(listener, app).await.expect("serve");
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .expect("serve");
         }
         Command::Admin { job } => match job {
             AdminJob::DeliverOnce { db } => {

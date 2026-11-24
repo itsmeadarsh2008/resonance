@@ -170,6 +170,130 @@ pub fn delete_rule(conn: &Connection, user_id: &str, id: &str) -> Result<bool, D
     )? > 0)
 }
 
+/// User tag application (Last.fm `addTags`, §4.1.1).
+pub fn tag_apply(
+    conn: &Connection,
+    user_id: &str,
+    entity_type: &str,
+    entity_artist: &str,
+    entity_name: &str,
+    tags: &[String],
+) -> Result<(), DbError> {
+    for tag in tags.iter().map(|t| t.trim().to_lowercase()).filter(|t| !t.is_empty()).take(10) {
+        conn.execute(
+            "INSERT OR IGNORE INTO user_tags (user_id, entity_type, entity_artist, entity_name, tag, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6)",
+            params![user_id, entity_type, entity_artist, entity_name, tag, now()],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn tag_remove(
+    conn: &Connection,
+    user_id: &str,
+    entity_type: &str,
+    entity_artist: &str,
+    entity_name: &str,
+    tag: &str,
+) -> Result<(), DbError> {
+    conn.execute(
+        "DELETE FROM user_tags WHERE user_id = ?1 AND entity_type = ?2 AND entity_artist = ?3 AND entity_name = ?4 AND tag = ?5",
+        params![user_id, entity_type, entity_artist, entity_name, tag.trim().to_lowercase()],
+    )?;
+    Ok(())
+}
+
+/// Tags one user applied to an entity.
+pub fn entity_tags(
+    conn: &Connection,
+    user_id: &str,
+    entity_type: &str,
+    entity_artist: &str,
+    entity_name: &str,
+) -> Result<Vec<String>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT tag FROM user_tags WHERE user_id = ?1 AND entity_type = ?2 AND entity_artist = ?3 AND entity_name = ?4 ORDER BY tag",
+    )?;
+    let mut out = Vec::new();
+    for row in stmt.query_map(params![user_id, entity_type, entity_artist, entity_name], |r| {
+        r.get::<_, String>(0)
+    })? {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Top tags for an entity across all users, with counts.
+pub fn entity_top_tags(
+    conn: &Connection,
+    entity_type: &str,
+    entity_artist: &str,
+    entity_name: &str,
+    limit: i64,
+) -> Result<Vec<(String, i64)>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT tag, COUNT(*) FROM user_tags WHERE entity_type = ?1 AND entity_artist = ?2 AND entity_name = ?3
+         GROUP BY tag ORDER BY COUNT(*) DESC, tag LIMIT ?4",
+    )?;
+    let mut out = Vec::new();
+    for row in stmt.query_map(params![entity_type, entity_artist, entity_name, limit], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })? {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// A user's most-used tags.
+pub fn user_top_tags(conn: &Connection, user_id: &str, limit: i64) -> Result<Vec<(String, i64)>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT tag, COUNT(*) FROM user_tags WHERE user_id = ?1 GROUP BY tag ORDER BY COUNT(*) DESC, tag LIMIT ?2",
+    )?;
+    let mut out = Vec::new();
+    for row in stmt.query_map(params![user_id, limit], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })? {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Global tag leaderboard (instance-wide charts, §13).
+pub fn global_top_tags(conn: &Connection, limit: i64) -> Result<Vec<(String, i64)>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT tag, COUNT(*) FROM user_tags GROUP BY tag ORDER BY COUNT(*) DESC, tag LIMIT ?1",
+    )?;
+    let mut out = Vec::new();
+    for row in stmt.query_map(params![limit], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })? {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Top artists/albums/tracks carrying a tag.
+pub fn tagged_entities(
+    conn: &Connection,
+    tag: &str,
+    entity_type: &str,
+    limit: i64,
+) -> Result<Vec<(String, String, i64)>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT entity_artist, entity_name, COUNT(*) FROM user_tags
+         WHERE tag = ?1 AND entity_type = ?2
+         GROUP BY entity_artist, entity_name ORDER BY COUNT(*) DESC LIMIT ?3",
+    )?;
+    let mut out = Vec::new();
+    for row in stmt.query_map(params![tag.trim().to_lowercase(), entity_type, limit], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+    })? {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 pub fn upsert_alias(
     conn: &Connection,
     canonical: &str,

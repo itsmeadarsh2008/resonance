@@ -45,12 +45,100 @@ pub trait DestinationSender: Send + Sync {
     async fn send(&self, config: &DestConfig, payload: &serde_json::Value) -> Result<(), String>;
 }
 
+/// True when an IP is publicly routable. Manual ranges only (no unstable
+/// `is_global`): private, loopback, link-local, unspecified, broadcast,
+/// multicast, reserved and documentation space are all rejected.
+pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v) => {
+            use std::net::Ipv4Addr;
+            if v.is_private()
+                || v.is_loopback()
+                || v.is_link_local()
+                || v.is_multicast()
+                || v.is_unspecified()
+                || v == Ipv4Addr::BROADCAST
+            {
+                return false;
+            }
+            let o = v.octets();
+            if o[0] == 0 // current network
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2) // TEST-NET-1
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100) // TEST-NET-2
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113) // TEST-NET-3
+                || (o[0] == 198 && (o[1] & 0xfe) == 18) // benchmarking 198.18/15
+                || (o[0] == 192 && o[1] == 0) // IETF assignments 192.0.0.0/24
+                || o[0] >= 224
+            // multicast + future use
+            {
+                return false;
+            }
+            true
+        }
+        std::net::IpAddr::V6(v) => {
+            if v.is_loopback() || v.is_multicast() || v.is_unspecified() {
+                return false;
+            }
+            let s = v.segments();
+            if (s[0] & 0xfe00) == 0xfc00 {
+                return false; // unique-local fc00::/7
+            }
+            if (s[0] & 0xffc0) == 0xfe80 {
+                return false; // link-local fe80::/10
+            }
+            if s[0] == 0x2001 && s[1] == 0x0db8 {
+                return false; // documentation 2001:db8::/32
+            }
+            true
+        }
+    }
+}
+
+/// Reject non-global destinations: webhook URLs are operator/user-supplied,
+/// so the host must resolve exclusively to public IPs (SPEC §15 SSRF rules).
+/// Returns false (fail closed) on parse or resolution errors.
+pub fn url_is_global(url_str: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    let url = match reqwest::Url::parse(url_str) {
+        Ok(u) => u,
+        Err(_) => return false,
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let host = match url.host_str() {
+        Some(h) => h,
+        None => return false,
+    };
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return is_public_ip(ip);
+    }
+    let port = match url.port_or_known_default() {
+        Some(p) => p,
+        None => return false,
+    };
+    let mut any = false;
+    let Ok(addrs) = format!("{host}:{port}").to_socket_addrs() else {
+        return false;
+    };
+    for addr in addrs {
+        if !is_public_ip(addr.ip()) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
 /// Generic webhook: POST JSON, 2xx succeeds.
 pub struct WebhookSender;
 
 #[async_trait]
 impl DestinationSender for WebhookSender {
     async fn send(&self, config: &DestConfig, payload: &serde_json::Value) -> Result<(), String> {
+        if !url_is_global(&config.url) {
+            return Err(format!("webhook url rejected (non-global host): {}", config.url));
+        }
         let mut req = reqwest::Client::new().post(&config.url).json(payload);
         if let Some(token) = &config.token {
             req = req.bearer_auth(token);
@@ -236,6 +324,17 @@ pub fn fanout(conn: &Connection, user_id: &str, payload: &serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssrf_guard_blocks_private_hosts() {
+        assert!(!url_is_global("http://127.0.0.1:9/hook"));
+        assert!(!url_is_global("http://10.0.0.5/x"));
+        assert!(!url_is_global("http://[::1]/x"));
+        assert!(!url_is_global("ftp://example.com/x"));
+        assert!(!url_is_global("not a url"));
+        // Documentation IPs (TEST-NET-1) are not global.
+        assert!(!url_is_global("http://192.0.2.1/x"));
+    }
 
     #[test]
     fn backoff_grows_and_dlqs() {

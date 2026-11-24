@@ -249,6 +249,12 @@ async fn handle_authed(
         "track.updateNowPlaying" => handle_now_playing(state, &caller, merged, as_json).await,
         "track.love" => handle_love(state, &caller, merged, true, as_json).await,
         "track.unlove" => handle_love(state, &caller, merged, false, as_json).await,
+        "track.addTags" => handle_tag_write(state, &caller, merged, "track", true, as_json).await,
+        "track.removeTag" => handle_tag_write(state, &caller, merged, "track", false, as_json).await,
+        "artist.addTags" => handle_tag_write(state, &caller, merged, "artist", true, as_json).await,
+        "artist.removeTag" => handle_tag_write(state, &caller, merged, "artist", false, as_json).await,
+        "album.addTags" => handle_tag_write(state, &caller, merged, "album", true, as_json).await,
+        "album.removeTag" => handle_tag_write(state, &caller, merged, "album", false, as_json).await,
         _ => crate::lastfm_read::handle_read(state, &caller, method, merged, as_json).await,
     }
 }
@@ -397,6 +403,12 @@ async fn handle_scrobble(
             "accepted": accepted_one,
         }));
     }
+    for _ in 0..accepted {
+        state.inc_metric("scrobbles_accepted");
+    }
+    for _ in 0..ignored {
+        state.inc_metric("scrobbles_ignored");
+    }
     state.hub.publish(
         format!("feed:{}", caller.user_id),
         format!("scrobbles:{accepted}"),
@@ -459,6 +471,46 @@ async fn handle_now_playing(
         "track": { "corrected": "0", "#text": track },
     }});
     Ok(ok_envelope(&xml, json, as_json))
+}
+
+/// `*.addTags` / `*.removeTag`: user tags on entities (§4.1.1).
+/// `tags` is a comma-separated list; at most 10 stored per call.
+async fn handle_tag_write(
+    state: &AppState,
+    caller: &authn::Caller,
+    merged: &HashMap<String, String>,
+    entity_type: &str,
+    add: bool,
+    as_json: bool,
+) -> Result<Response, ApiError> {
+    let artist = merged.get("artist").cloned().unwrap_or_default();
+    let name = match entity_type {
+        "track" => merged.get("track").cloned().unwrap_or_default(),
+        "album" => merged.get("album").cloned().unwrap_or_default(),
+        _ => artist.clone(),
+    };
+    if artist.trim().is_empty() || name.trim().is_empty() {
+        return Err(ApiError::LastFm(LastFmError::invalid_parameters(
+            "artist and track/album are required",
+        )));
+    }
+    let tags: Vec<String> = merged
+        .get("tags")
+        .map(|t| t.split(',').map(|s| s.to_string()).collect())
+        .unwrap_or_default();
+    if add && tags.is_empty() {
+        return Err(ApiError::LastFm(LastFmError::invalid_parameters(
+            "tags is required",
+        )));
+    }
+    let conn = state.lock_db()?;
+    if add {
+        resonance_db::social::tag_apply(&conn, &caller.user_id, entity_type, &artist, &name, &tags)?;
+    } else {
+        let tag = merged.get("tag").cloned().unwrap_or_default();
+        resonance_db::social::tag_remove(&conn, &caller.user_id, entity_type, &artist, &name, &tag)?;
+    }
+    Ok(ok_envelope("", serde_json::json!({}), as_json))
 }
 
 async fn handle_love(

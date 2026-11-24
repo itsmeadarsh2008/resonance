@@ -134,6 +134,18 @@ CREATE TABLE IF NOT EXISTS user_rules (
 );
 CREATE INDEX IF NOT EXISTS idx_user_rules ON user_rules (user_id, position);
 
+CREATE TABLE IF NOT EXISTS user_tags (
+    user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    entity_type  TEXT NOT NULL,
+    entity_artist TEXT NOT NULL,
+    entity_name  TEXT NOT NULL,
+    tag          TEXT NOT NULL,
+    created_at   INTEGER NOT NULL,
+    PRIMARY KEY (user_id, entity_type, entity_artist, entity_name, tag)
+);
+CREATE INDEX IF NOT EXISTS idx_user_tags_entity ON user_tags (entity_type, entity_artist, entity_name);
+CREATE INDEX IF NOT EXISTS idx_user_tags_tag ON user_tags (tag);
+
 CREATE TABLE IF NOT EXISTS entity_aliases (
     canonical TEXT NOT NULL,
     alias     TEXT NOT NULL,

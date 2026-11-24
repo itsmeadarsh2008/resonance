@@ -8,6 +8,7 @@ pub mod lastfm_read;
 pub mod listenbrainz;
 pub mod hygiene;
 pub mod metadata;
+pub mod ratelimit;
 pub mod native;
 pub mod oauth;
 pub mod portability;
@@ -19,6 +20,7 @@ pub use errors::ApiError;
 pub use state::{AppState, ResConfig};
 
 use axum::{
+    middleware,
     routing::{delete, get, post},
     Router,
 };
@@ -26,6 +28,8 @@ use axum::{
 /// Build the full adapter router.
 pub fn router(state: AppState) -> Router {
     let manager = web::manager_layer(&state);
+    let metrics_state = state.clone();
+    let ratelimit = state.ratelimit.clone();
     Router::new()
         // Last.fm 2.0 (§4.1)
         .route("/2.0/", get(lastfm::handle_2_0).post(lastfm::handle_2_0))
@@ -152,6 +156,23 @@ pub fn router(state: AppState) -> Router {
         .route("/web/logout", post(web::web_logout))
         .route("/web/me", get(web::web_me))
         .route("/healthz", get(|| async { "ok" }))
+        .route(
+            "/metrics",
+            get(|axum::extract::State(s): axum::extract::State<AppState>| async move {
+                (
+                    [("content-type", "text/plain; version=0.0.4")],
+                    s.render_metrics(),
+                )
+            }),
+        )
         .layer(manager)
+        .layer(middleware::from_fn_with_state(
+            ratelimit,
+            ratelimit::rate_limit_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            metrics_state,
+            ratelimit::metrics_middleware,
+        ))
         .with_state(state)
 }

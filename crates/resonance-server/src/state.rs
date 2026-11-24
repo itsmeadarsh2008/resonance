@@ -40,6 +40,10 @@ pub struct AppState {
     pub as12: Arc<Mutex<HashMap<String, String>>>,
     /// Mobile-auth failure counters: username → (failures, locked_until).
     pub lockouts: Arc<Mutex<HashMap<String, (u32, i64)>>>,
+    /// In-process counters for `/metrics` (SPEC §17).
+    pub metrics: Arc<Mutex<HashMap<String, u64>>>,
+    /// Edge rate limiter (SPEC §15).
+    pub ratelimit: crate::ratelimit::RateLimit,
 }
 
 impl AppState {
@@ -50,7 +54,30 @@ impl AppState {
             hub: Hub::new(),
             as12: Arc::new(Mutex::new(HashMap::new())),
             lockouts: Arc::new(Mutex::new(HashMap::new())),
+            metrics: Arc::new(Mutex::new(HashMap::new())),
+            ratelimit: crate::ratelimit::RateLimit::default(),
         }
+    }
+
+    /// Increment an in-process counter (never panics on lock failure).
+    pub fn inc_metric(&self, key: &str) {
+        if let Ok(mut map) = self.metrics.lock() {
+            *map.entry(key.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    /// Render counters in Prometheus text exposition format.
+    pub fn render_metrics(&self) -> String {
+        let mut out = String::from("# HELP resonance_requests Requests by path segment.\n# TYPE resonance_requests counter\n");
+        if let Ok(map) = self.metrics.lock() {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for key in keys {
+                let name = key.replace(['.', '-'], "_");
+                out.push_str(&format!("resonance_{name} {}\n", map[key]));
+            }
+        }
+        out
     }
 
     pub fn lock_db(

@@ -51,7 +51,7 @@ pub async fn handle_read(
         "user.getLovedTracks" => user_loved(state, caller, merged, as_json).await,
         "user.getFriends" => user_friends(state, caller, merged, as_json).await,
         "user.getTopTags" | "user.getPersonalTags" => {
-            Ok(ok_envelope("<toptags></toptags>", serde_json::json!({ "toptags": { "tag": [] } }), as_json))
+            user_tag_tops(state, caller, merged, as_json).await
         }
         "user.getWeeklyChartList" => weekly_list(state, caller, merged, as_json).await,
         "user.getWeeklyArtistChart" => {
@@ -70,14 +70,24 @@ pub async fn handle_read(
         "artist.getInfo" | "album.getInfo" | "track.getInfo" => {
             entity_info(state, caller, method, merged, as_json).await
         }
-        "artist.getTopTracks" | "artist.getTopAlbums" | "artist.getTopTags" => {
-            Ok(empty_ok(method, as_json))
+        "artist.getTopTracks" => artist_tops(state, "track", merged, as_json).await,
+        "artist.getTopAlbums" => artist_tops(state, "album", merged, as_json).await,
+        "track.getTags" | "artist.getTags" | "album.getTags" => {
+            entity_user_tags(state, caller, method, merged, as_json).await
         }
-        "track.getTopTags" | "track.getTopFans" | "track.getSimilar" | "artist.getSimilar"
-        | "tag.getInfo" | "tag.getTopArtists" | "tag.getTopAlbums" | "tag.getTopTracks"
-        | "tag.getTopTags" | "tag.getSimilar" | "tag.getWeeklyChartList" => {
-            Ok(empty_ok(method, as_json))
+        "track.getTopTags" | "artist.getTopTags" | "album.getTopTags" => {
+            entity_top_tags(state, method, merged, as_json).await
         }
+        "artist.getCorrection" | "album.getCorrection" | "track.getCorrection" => {
+            get_correction(state, method, merged, as_json).await
+        }
+        "track.getTopFans" | "track.getSimilar" | "artist.getSimilar"
+        | "tag.getSimilar" | "tag.getWeeklyChartList" => Ok(empty_ok(method, as_json)),
+        "tag.getInfo" => tag_info(state, merged, as_json).await,
+        "tag.getTopTags" => tag_tops(state, merged, as_json).await,
+        "tag.getTopArtists" => tagged_list(state, "artist", merged, as_json).await,
+        "tag.getTopAlbums" => tagged_list(state, "album", merged, as_json).await,
+        "tag.getTopTracks" => tagged_list(state, "track", merged, as_json).await,
         "chart.getTopArtists" => {
             instance_chart(state, merged, as_json, TopKind::Artists).await
         }
@@ -604,6 +614,236 @@ async fn weekly_chart(
         TopKind::Tracks => "weeklytrackchart",
     };
     Ok(render_tops(root, &user.username, kind, &rows, as_json))
+}
+
+/// Entity identity for tag methods: (type, artist, name).
+fn tag_entity(merged: &HashMap<String, String>, method: &str) -> (String, String, String) {
+    let kind = method.split('.').next().unwrap_or("track").to_string();
+    let artist = merged.get("artist").cloned().unwrap_or_default();
+    let name = match kind.as_str() {
+        "track" => merged.get("track").cloned().unwrap_or_default(),
+        "album" => merged.get("album").cloned().unwrap_or_default(),
+        _ => artist.clone(),
+    };
+    (kind, artist, name)
+}
+
+fn render_tag_list(root: &str, tags: &[(String, i64)], as_json: bool) -> Response {
+    let mut xml = format!("<{root}>");
+    let mut items = Vec::new();
+    for (tag, count) in tags {
+        xml.push_str(&format!("<tag><name>{}</name><count>{count}</count></tag>", xml_escape(tag)));
+        items.push(serde_json::json!({ "name": tag, "count": count.to_string() }));
+    }
+    xml.push_str(&format!("</{root}>"));
+    ok_envelope(&xml, serde_json::json!({ root: { "tag": items } }), as_json)
+}
+
+async fn user_tag_tops(
+    state: &AppState,
+    caller: &Caller,
+    merged: &HashMap<String, String>,
+    as_json: bool,
+) -> Result<Response, ApiError> {
+    let conn = state.lock_db()?;
+    let user = target_user(&conn, caller, merged)?;
+    let limit = limit_of(merged, 50);
+    let tags = social::user_top_tags(&conn, &user.id, limit).unwrap_or_default();
+    Ok(render_tag_list("toptags", &tags, as_json))
+}
+
+async fn entity_user_tags(
+    state: &AppState,
+    caller: &Caller,
+    method: &str,
+    merged: &HashMap<String, String>,
+    as_json: bool,
+) -> Result<Response, ApiError> {
+    let conn = state.lock_db()?;
+    let (kind, artist, name) = tag_entity(merged, method);
+    let tags = social::entity_tags(&conn, &caller.user_id, &kind, &artist, &name).unwrap_or_default();
+    let counts: Vec<(String, i64)> = tags.into_iter().map(|t| (t, 1)).collect();
+    Ok(render_tag_list("tags", &counts, as_json))
+}
+
+async fn entity_top_tags(
+    state: &AppState,
+    method: &str,
+    merged: &HashMap<String, String>,
+    as_json: bool,
+) -> Result<Response, ApiError> {
+    let conn = state.lock_db()?;
+    let (kind, artist, name) = tag_entity(merged, method);
+    let limit = limit_of(merged, 50);
+    let tags = social::entity_top_tags(&conn, &kind, &artist, &name, limit).unwrap_or_default();
+    Ok(render_tag_list("toptags", &tags, as_json))
+}
+
+/// Correction via the alias table: `artist` (kind artist/album) or
+/// `artist - track` (kind track). Empty `<corrections/>` when unknown.
+async fn get_correction(
+    state: &AppState,
+    method: &str,
+    merged: &HashMap<String, String>,
+    as_json: bool,
+) -> Result<Response, ApiError> {
+    let conn = state.lock_db()?;
+    let artist = merged.get("artist").cloned().unwrap_or_default();
+    let (kind, key, corrected_name) = match method {
+        "track.getCorrection" => {
+            let track = merged.get("track").cloned().unwrap_or_default();
+            let key = format!("{artist} - {track}");
+            let hit: Option<String> = conn
+                .query_row(
+                    "SELECT canonical FROM entity_aliases WHERE alias = ?1 AND kind = 'track'",
+                    rusqlite::params![key],
+                    |r| r.get(0),
+                )
+                .ok();
+            ("track", key, hit)
+        }
+        _ => {
+            let kind = if method.starts_with("album.") { "album" } else { "artist" };
+            let hit: Option<String> = conn
+                .query_row(
+                    "SELECT canonical FROM entity_aliases WHERE alias = ?1 AND kind = ?2",
+                    rusqlite::params![artist, kind],
+                    |r| r.get(0),
+                )
+                .ok();
+            (kind, artist.clone(), hit)
+        }
+    };
+    let (name, was_corrected) = match corrected_name {
+        Some(c) => (c, true),
+        None => (key, false),
+    };
+    let flag = if was_corrected { "1" } else { "0" };
+    let (xml, json) = match kind {
+        "track" => (
+            format!("<corrections><correction artistcorrected=\"0\" trackcorrected=\"{flag}\"><track><name>{}</name></track></correction></corrections>", xml_escape(&name)),
+            serde_json::json!({ "corrections": { "correction": {
+                "@attr": { "trackcorrected": flag }, "track": { "name": name } } } }),
+        ),
+        _ => (
+            format!("<corrections><correction artistcorrected=\"{flag}\"><artist><name>{}</name></artist></correction></corrections>", xml_escape(&name)),
+            serde_json::json!({ "corrections": { "correction": {
+                "@attr": { "artistcorrected": flag }, "artist": { "name": name } } } }),
+        ),
+    };
+    Ok(ok_envelope(&xml, json, as_json))
+}
+
+/// Local top tracks/albums for one artist (our own data, §4.1.1 compat rule).
+async fn artist_tops(
+    state: &AppState,
+    what: &str,
+    merged: &HashMap<String, String>,
+    as_json: bool,
+) -> Result<Response, ApiError> {
+    let conn = state.lock_db()?;
+    let artist = merged.get("artist").cloned().unwrap_or_default();
+    let limit = limit_of(merged, 50);
+    let (sql, root, item) = if what == "track" {
+        (
+            "SELECT raw_track, COUNT(*) FROM listens WHERE raw_artist = ?1 GROUP BY raw_track ORDER BY COUNT(*) DESC LIMIT ?2",
+            "toptracks",
+            "track",
+        )
+    } else {
+        (
+            "SELECT raw_album, COUNT(*) FROM listens WHERE raw_artist = ?1 AND raw_album IS NOT NULL GROUP BY raw_album ORDER BY COUNT(*) DESC LIMIT ?2",
+            "topalbums",
+            "album",
+        )
+    };
+    let mut stmt = conn.prepare(sql).map_err(ApiError::from)?;
+    let mut xml = format!("<{root} artist=\"{}\">", xml_escape(&artist));
+    let mut items = Vec::new();
+    if let Ok(rows) = stmt.query_map(rusqlite::params![artist, limit], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    }) {
+        for (rank, row) in rows.flatten().enumerate() {
+            xml.push_str(&format!(
+                "<{item} rank=\"{}\"><name>{}</name><playcount>{}</playcount></{item}>",
+                rank + 1,
+                xml_escape(&row.0),
+                row.1
+            ));
+            items.push(serde_json::json!({ "@attr": { "rank": (rank + 1).to_string() },
+                "name": row.0, "playcount": row.1.to_string() }));
+        }
+    }
+    xml.push_str(&format!("</{root}>"));
+    let json = serde_json::json!({ root: { "@attr": { "artist": artist }, item: items } });
+    Ok(ok_envelope(&xml, json, as_json))
+}
+
+async fn tag_info(
+    state: &AppState,
+    merged: &HashMap<String, String>,
+    as_json: bool,
+) -> Result<Response, ApiError> {
+    let conn = state.lock_db()?;
+    let tag = merged.get("tag").cloned().unwrap_or_default();
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM user_tags WHERE tag = ?1",
+            rusqlite::params![tag.trim().to_lowercase()],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let xml = format!(
+        "<tag><name>{}</name><total>{count}</total></tag>",
+        xml_escape(&tag)
+    );
+    let json = serde_json::json!({ "tag": {
+        "name": tag, "total": count.to_string() } });
+    Ok(ok_envelope(&xml, json, as_json))
+}
+
+async fn tag_tops(
+    state: &AppState,
+    merged: &HashMap<String, String>,
+    as_json: bool,
+) -> Result<Response, ApiError> {
+    let conn = state.lock_db()?;
+    let limit = limit_of(merged, 50);
+    let tags = social::global_top_tags(&conn, limit).unwrap_or_default();
+    Ok(render_tag_list("toptags", &tags, as_json))
+}
+
+async fn tagged_list(
+    state: &AppState,
+    entity_type: &str,
+    merged: &HashMap<String, String>,
+    as_json: bool,
+) -> Result<Response, ApiError> {
+    let conn = state.lock_db()?;
+    let tag = merged.get("tag").cloned().unwrap_or_default();
+    let limit = limit_of(merged, 50);
+    let rows = social::tagged_entities(&conn, &tag, entity_type, limit).unwrap_or_default();
+    let (root, item) = match entity_type {
+        "artist" => ("topartists", "artist"),
+        "album" => ("topalbums", "album"),
+        _ => ("toptracks", "track"),
+    };
+    let mut xml = format!("<{root} tag=\"{}\">", xml_escape(&tag));
+    let mut items = Vec::new();
+    for (rank, (artist, name, count)) in rows.iter().enumerate() {
+        xml.push_str(&format!(
+            "<{item} rank=\"{}\"><name>{}</name><count>{count}</count><artist><name>{}</name></artist></{item}>",
+            rank + 1,
+            xml_escape(name),
+            xml_escape(artist),
+        ));
+        items.push(serde_json::json!({ "@attr": { "rank": (rank + 1).to_string() },
+            "name": name, "count": count.to_string() }));
+    }
+    xml.push_str(&format!("</{root}>"));
+    let json = serde_json::json!({ root: {
+        "@attr": { "tag": tag }, item: items } });
+    Ok(ok_envelope(&xml, json, as_json))
 }
 
 async fn taste_compare(
