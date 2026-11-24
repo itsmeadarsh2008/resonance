@@ -8,7 +8,7 @@ import { IconDisc, IconHistory, IconLayoutDashboard, IconSearch, IconSettings, I
 import { cn } from "@/lib/utils";
 import { AuthProvider, useAuth } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
-import GradientASCII from "@/components/GradientASCII";
+import { SiteBackground } from "@/components/site-background";
 
 const LINKS = [
   { href: "/dashboard", label: "Dashboard", icon: IconLayoutDashboard },
@@ -49,37 +49,7 @@ function Shell({ children }: { children: ReactNode }) {
 
   return (
     <div className="min-h-screen bg-background text-foreground">
-      {/* Rotated ASCII strip, right edge: the horizon turned vertical */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none fixed inset-y-0 right-0 z-0 hidden w-44 overflow-hidden md:block lg:w-60"
-      >
-        <div
-          className="absolute left-1/2 top-1/2"
-          style={{
-            width: "100vh",
-            height: "100%",
-            transform: "translate(-50%, -50%) rotate(90deg)",
-          }}
-        >
-          <GradientASCII
-            colors={["#4c0519", "#881337", "#e11a48", "#fb7185"]}
-            shape="horizon"
-            cellSize={18}
-            density={0.5}
-            glyphOpacity={0.55}
-            gradientOpacity={0.65}
-            glow={0.15}
-            speed={0.7}
-            flow={0.4}
-            softness={0.65}
-            scale={1.15}
-            grain={0.06}
-            mouseInteraction={false}
-            clickEffect="none"
-          />
-        </div>
-      </div>
+      <SiteBackground />
       {/* Left icon rail (koito-style) */}
       <aside className="fixed inset-y-0 left-0 z-40 hidden w-14 flex-col items-center gap-1 border-r bg-background py-3 md:flex">
         <Link href="/dashboard" aria-label="resonance home" className="mb-2 flex size-10 items-center justify-center">
@@ -91,12 +61,13 @@ function Shell({ children }: { children: ReactNode }) {
         <div className="mt-auto flex flex-col items-center gap-1">
           {session ? (
             <>
-              <span
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src="/avatar.jpg"
+                alt={`${session.username} profile image`}
                 title={session.username}
-                className="flex size-10 items-center justify-center rounded-lg bg-muted font-mono text-xs font-bold text-muted-foreground"
-              >
-                {session.username.slice(0, 2).toUpperCase()}
-              </span>
+                className="size-10 rounded-lg object-cover"
+              />
               <Button
                 variant="ghost"
                 size="icon"
