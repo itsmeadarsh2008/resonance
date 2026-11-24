@@ -133,8 +133,8 @@ pub async fn submit_listens(
                 let ins = listens::ListenInsert {
                     user_id: uid.clone(),
                     listened_at: item.listened_at.unwrap_or(0),
-                    raw_artist: artist,
-                    raw_track: track,
+                    raw_artist: artist.clone(),
+                    raw_track: track.clone(),
                     raw_album: meta.and_then(|m| m.release_name.clone()),
                     raw_album_artist: None,
                     duration_ms,
@@ -146,8 +146,20 @@ pub async fn submit_listens(
                     additional: additional.to_string(),
                     visibility: 0,
                 };
-                if listens::insert_listen(&db, &ins).is_err() {
-                    return ApiError::Internal.into_problem_response();
+                match listens::insert_listen(&db, &ins) {
+                    Ok((id, true)) => crate::portability::fanout_listen(
+                        &db,
+                        &uid,
+                        &id,
+                        &artist,
+                        &track,
+                        meta.and_then(|m| m.release_name.clone()).as_deref(),
+                        item.listened_at.unwrap_or(0),
+                        "listenbrainz",
+                        false,
+                    ),
+                    Ok(_) => {}
+                    Err(_) => return ApiError::Internal.into_problem_response(),
                 }
             }
         }

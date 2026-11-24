@@ -27,7 +27,7 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 /// PAT auth; session keys (`sk`) are accepted as full-access Bearer tokens
 /// so CLI clients can use one credential everywhere.
 #[allow(clippy::result_large_err)]
-fn native_auth(
+pub(crate) fn native_auth(
     state: &AppState,
     headers: &HeaderMap,
     _scope: &str,
@@ -262,6 +262,9 @@ pub async fn create_listen(
         return ApiError::BadRequest("timestamp outside the realtime window".into())
             .into_problem_response();
     }
+    let private = body.private.unwrap_or(false);
+    let (fan_artist, fan_track, fan_album) =
+        (body.artist.clone(), body.track.clone(), body.album.clone());
     let ins = listens::ListenInsert {
         user_id: user.id.clone(),
         listened_at,
@@ -273,10 +276,23 @@ pub async fn create_listen(
         source: "native".into(),
         client: None,
         additional: "{}".into(),
-        visibility: if body.private.unwrap_or(false) { 3 } else { 0 },
+        visibility: if private { 3 } else { 0 },
     };
     match listens::insert_listen(&db, &ins) {
-        Ok((id, _)) => {
+        Ok((id, fresh)) => {
+            if fresh {
+                crate::portability::fanout_listen(
+                    &db,
+                    &user.id,
+                    &id,
+                    &fan_artist,
+                    &fan_track,
+                    fan_album.as_deref(),
+                    listened_at,
+                    "native",
+                    private,
+                );
+            }
             state.hub.publish(format!("feed:{}", user.id), "scrobbles:1".to_string());
             (
                 axum::http::StatusCode::CREATED,

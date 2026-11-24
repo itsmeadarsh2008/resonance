@@ -19,3 +19,4 @@ clap = { workspace = true }
 tokio = { workspace = true }
 rusqlite = { workspace = true }
 resonance-db = { path = "../resonance-db" }
+resonance-sync = { path = "../resonance-sync" }

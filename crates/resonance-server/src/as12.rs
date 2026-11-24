@@ -202,10 +202,24 @@ pub async fn submit(
             visibility: 0,
         };
         let _ = key;
-        if listens::insert_listen(&db, &ins).is_err() {
-            return as12::HandshakeResponse::Failed("server error".into())
-                .render()
-                .into_response();
+        match listens::insert_listen(&db, &ins) {
+            Ok((id, true)) => crate::portability::fanout_listen(
+                &db,
+                &uid,
+                &id,
+                artist,
+                track,
+                f.get(&k("b")).map(|s| s.as_str()),
+                listened_at,
+                "as12",
+                false,
+            ),
+            Ok(_) => {}
+            Err(_) => {
+                return as12::HandshakeResponse::Failed("server error".into())
+                    .render()
+                    .into_response()
+            }
         }
     }
     state.hub.publish(format!("feed:{uid}"), "scrobbles:batch".to_string());

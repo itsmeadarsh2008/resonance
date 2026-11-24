@@ -2,6 +2,7 @@
 members = [
     "crates/resonance-core",
     "crates/resonance-db",
+    "crates/resonance-sync",
     "crates/resonance-plugin",
     "crates/resonance-recommender",
     "crates/resonance-server",
@@ -38,3 +39,4 @@ serde_urlencoded = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots"] }
 serde_yaml = "0.9"
 bytes = "1"
+csv = "1"

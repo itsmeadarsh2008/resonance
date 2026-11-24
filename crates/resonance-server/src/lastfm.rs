@@ -321,11 +321,12 @@ async fn handle_scrobble(
         let (artist, artist_corr) = corrected(&conn, "artist", &draft.artist);
         let (track, track_corr) = corrected(&conn, "track", &draft.track);
         let outcome = sc::check_timestamp(draft, now);
+        let t = draft.timestamp;
         let (code, accepted_one) = match outcome {
             sc::ScrobbleOutcome::Accepted => {
                 let ins = listens::ListenInsert {
                     user_id: caller.user_id.clone(),
-                    listened_at: draft.timestamp,
+                    listened_at: t,
                     raw_artist: draft.artist.clone(),
                     raw_track: draft.track.clone(),
                     raw_album: draft.album.clone(),
@@ -336,7 +337,20 @@ async fn handle_scrobble(
                     additional: "{}".into(),
                     visibility: 0,
                 };
-                listens::insert_listen(&conn, &ins)?;
+                let (id, fresh) = listens::insert_listen(&conn, &ins)?;
+                if fresh {
+                    crate::portability::fanout_listen(
+                        &conn,
+                        &caller.user_id,
+                        &id,
+                        &draft.artist,
+                        &draft.track,
+                        draft.album.as_deref(),
+                        t,
+                        "lastfm2",
+                        false,
+                    );
+                }
                 accepted += 1;
                 (0, true)
             }

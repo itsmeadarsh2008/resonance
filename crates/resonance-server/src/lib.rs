@@ -7,6 +7,7 @@ pub mod lastfm;
 pub mod lastfm_read;
 pub mod listenbrainz;
 pub mod native;
+pub mod portability;
 pub mod sse;
 pub mod state;
 pub mod web;
@@ -67,6 +68,20 @@ pub fn router(state: AppState) -> Router {
             get(native::recommendations),
         )
         .route("/api/v1/stream", get(native::sse_stream))
+        // Portability (§12)
+        .route(
+            "/api/v1/users/{name}/destinations",
+            get(portability::list_destinations).post(portability::add_destination),
+        )
+        .route(
+            "/api/v1/users/{name}/destinations/{id}",
+            delete(portability::remove_destination),
+        )
+        .route(
+            "/api/v1/users/{name}/imports",
+            get(portability::list_imports).post(portability::start_import),
+        )
+        .route("/api/v1/users/{name}/export", get(portability::export_data))
         // Web session auth (axum-login, username + password)
         .route("/web/login", post(web::web_login))
         .route("/web/logout", post(web::web_logout))

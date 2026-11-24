@@ -44,6 +44,11 @@ enum AdminJob {
         #[arg(long, default_value = "resonance.sqlite")]
         db: String,
     },
+    /// Pump the outbound delivery queue once (cron use).
+    DeliverOnce {
+        #[arg(long, default_value = "resonance.sqlite")]
+        db: String,
+    },
     /// Create a user. First user becomes admin.
     CreateUser {
         username: String,
@@ -69,6 +74,28 @@ async fn main() {
             relaxed_signature,
             registration_open,
         } => {
+            // Outbound delivery pump on a dedicated OS thread with its own
+            // connection and runtime: no lock contention with serving (§12.3).
+            let pump_db = db.clone();
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("pump runtime");
+                rt.block_on(async move {
+                    let conn = resonance_db::open(&pump_db).expect("open database for pump");
+                    loop {
+                        let stats = resonance_sync::delivery::pump_once(&conn).await;
+                        if stats.delivered + stats.retried + stats.dead_lettered > 0 {
+                            println!(
+                                "delivery pump: {} delivered, {} retried, {} dead-lettered",
+                                stats.delivered, stats.retried, stats.dead_lettered
+                            );
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    }
+                });
+            });
             if relaxed_signature {
                 eprintln!("WARNING: relaxed-signature mode is on; api_sig is not verified");
             }
@@ -89,6 +116,14 @@ async fn main() {
             axum::serve(listener, app).await.expect("serve");
         }
         Command::Admin { job } => match job {
+            AdminJob::DeliverOnce { db } => {
+                let conn = resonance_db::open(&db).expect("open database");
+                let stats = resonance_sync::delivery::pump_once(&conn).await;
+                println!(
+                    "delivered: {}, retried: {}, dead-lettered: {}",
+                    stats.delivered, stats.retried, stats.dead_lettered
+                );
+            }
             AdminJob::RebuildStats { user, db } => {
                 let conn = resonance_db::open(&db).expect("open database");
                 match user {
