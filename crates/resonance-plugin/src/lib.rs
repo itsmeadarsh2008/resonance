@@ -1,8 +1,19 @@
-//! Plugin manifest + capabilities (SPEC §7.3–§7.4).
+//! Plugin-first platform core (SPEC §7).
 //!
-//! Every plugin ships a `plugin.toml`: identity, tier, provided
-//! capabilities, permissions (network egress allow-list, secrets, user-data
-//! scopes), resource limits and cache policy.
+//! Tiers: declarative (zero code), WASM, sidecar, native. Every tier speaks
+//! the same capability interfaces; the host picks the transport.
+
+pub mod declarative;
+pub mod host;
+pub mod provider;
+pub mod providers_gated;
+pub mod providers_musicbrainz;
+pub mod providers_public;
+pub mod resolver;
+
+pub use host::{Circuit, Registry};
+pub use provider::{Candidate, MetadataProvider, ProviderError, SearchQuery};
+pub use resolver::{confidence, merge, resolve, ResolvedEntity, RESOLVE_THRESHOLD};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -26,7 +37,7 @@ pub enum Tier {
     Native,
 }
 
-/// Capability a plugin provides (SPEC §7.4 catalogue, subset in M0).
+/// Capability a plugin provides (SPEC §7.4 catalogue, M0 subset).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
