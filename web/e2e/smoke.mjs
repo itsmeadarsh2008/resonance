@@ -126,9 +126,23 @@ check(
   }),
 );
 await page.getByRole("button", { name: "Default" }).click();
-await page.getByLabel("Backdrop image").fill("notaurl");
+await page.getByLabel("Backdrop image or video").fill("notaurl");
 await page.getByRole("button", { name: "Set URL" }).click();
-check("invalid backdrop rejected", (await page.getByText(/https:\/\/ image URL/i).count()) > 0);
+check("invalid backdrop rejected", (await page.getByText(/https:\/\/ image or video URL/i).count()) > 0);
+await page.getByLabel("Backdrop image or video").fill("https://example.com/bg.mp4");
+await page.getByRole("button", { name: "Set URL" }).click();
+check(
+  "video backdrop renders a video element",
+  await page.evaluate(() => !!document.querySelector('div[aria-hidden="true"] video')),
+);
+await page.getByLabel("Backdrop image or video").fill("https://example.com/bg.jpg");
+await page.getByRole("button", { name: "Set URL" }).click();
+check(
+  "image backdrop renders an img element",
+  await page.evaluate(
+    () => !!document.querySelector('div[aria-hidden="true"] img[src*="example.com/bg.jpg"]'),
+  ),
+);
 
 // Mobile viewport: no horizontal overflow, bottom tab bar reachable
 await page.setViewportSize({ width: 375, height: 812 });

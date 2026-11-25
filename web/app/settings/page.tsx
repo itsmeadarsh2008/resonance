@@ -11,7 +11,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { MAX_UPLOAD_BYTES, useAppearance, type Align } from "@/components/appearance";
+import { useAppearance, type Align } from "@/components/appearance";
 
 interface Rule {
   id: string;
@@ -36,6 +36,7 @@ export default function SettingsPage() {
   const [fontNote, setFontNote] = useState<string | null>(null);
   const [bgDraft, setBgDraft] = useState("");
   const [bgNote, setBgNote] = useState<string | null>(null);
+  const [bgBusy, setBgBusy] = useState(false);
 
   useEffect(() => {
     if (session === null) router.replace("/login");
@@ -99,24 +100,28 @@ export default function SettingsPage() {
     if (!err) setBgDraft("");
   }
 
-  function uploadBackground(file: File | undefined) {
-    if (!file) return;
-    if (!file.type.startsWith("image/")) {
-      setBgNote("That file is not an image.");
-      return;
+  async function uploadBackground(file: File | undefined) {
+    if (!file || bgBusy) return;
+    setBgBusy(true);
+    setBgNote(
+      file.type.startsWith("video/")
+        ? "Storing video…"
+        : "Resizing photo to fit browser storage…",
+    );
+    try {
+      const err = await appearance.setBackgroundFile(file);
+      setBgNote(
+        err ??
+          (file.type.startsWith("video/") ? "Video backdrop updated." : "Backdrop updated."),
+      );
+    } finally {
+      setBgBusy(false);
     }
-    if (file.size > MAX_UPLOAD_BYTES) {
-      setBgNote(`Image is too large for browser storage (max ${(MAX_UPLOAD_BYTES / 1024 / 1024).toFixed(1)} MB).`);
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const err = appearance.setBackgroundUrl(String(reader.result ?? ""));
-      setBgNote(err ?? "Backdrop updated.");
-    };
-    reader.onerror = () => setBgNote("Could not read that file.");
-    reader.readAsDataURL(file);
   }
+
+  const hasBackdrop =
+    appearance.settings.backgroundUrl != null ||
+    appearance.settings.backgroundVideoId != null;
 
   return (
     <div className="flex flex-col gap-6">
@@ -185,11 +190,16 @@ export default function SettingsPage() {
           </Field>
 
           <Field>
-            <FieldLabel htmlFor="bg-url">Backdrop image</FieldLabel>
+            <FieldLabel htmlFor="bg-url">Backdrop image or video</FieldLabel>
+            {appearance.settings.backgroundKind === "video" && hasBackdrop && (
+              <p className="text-sm text-muted-foreground">
+                Video backdrop active — it plays muted on loop behind the glow.
+              </p>
+            )}
             <div className="flex flex-col gap-2 sm:flex-row">
               <Input
                 id="bg-url"
-                placeholder="https://… or pick a file below"
+                placeholder="https://… image/video URL, or pick a file below"
                 value={bgDraft}
                 onChange={(e) => {
                   setBgDraft(e.target.value);
@@ -208,14 +218,15 @@ export default function SettingsPage() {
                 <input
                   id="bg-upload"
                   type="file"
-                  accept="image/*"
+                  accept="image/*,video/*"
                   className="sr-only"
+                  disabled={bgBusy}
                   onChange={(e) => {
                     uploadBackground(e.target.files?.[0]);
                     e.target.value = "";
                   }}
                 />
-                {appearance.settings.backgroundUrl && (
+                {hasBackdrop && (
                   <Button variant="ghost" onClick={() => {
                     appearance.clearBackground();
                     setBgNote("Backdrop removed.");
