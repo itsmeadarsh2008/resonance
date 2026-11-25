@@ -11,6 +11,8 @@ import { TrackText } from "@/components/track-text";
 import { useApi } from "@/lib/use-api";
 import { useArtworks } from "@/lib/use-artwork";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
 
@@ -28,14 +30,14 @@ export default function RecommendationsPage() {
     if (session === null) router.replace("/login");
   }, [session, router]);
 
-  const recs = useApi<Recs>(
+  const { data, error, loading, reload } = useApi<Recs>(
     session ? `/api/v1/users/${session.username}/recommendations?limit=20` : null,
   );
   const art = useArtworks(
-    (recs.data?.items ?? []).map((r) => ({ artist: r.artist, track: r.track })),
+    (data?.items ?? []).map((r) => ({ artist: r.artist, track: r.track })),
   );
   const artKey = (artist: string, track?: string | null) => `${artist}|||${track ?? ""}|||`;
-  const maxScore = Math.max(0.001, ...(recs.data?.items.map((r) => r.score) ?? [0]));
+  const maxScore = Math.max(0.001, ...(data?.items.map((r) => r.score) ?? [0]));
 
   if (!session) return null;
 
@@ -50,9 +52,9 @@ export default function RecommendationsPage() {
       <Card>
         <CardHeader>
           <CardTitle className="text-base">Recommendations</CardTitle>
-          {recs.data && (
+          {data && (
             <CardDescription>
-              {recs.data.engine} · {recs.data.phase} phase ·{" "}
+              {data.engine} · {data.phase} phase ·{" "}
               <Link className="underline underline-offset-4" href="/friends">
                 compare taste with a friend
               </Link>
@@ -60,15 +62,25 @@ export default function RecommendationsPage() {
           )}
         </CardHeader>
         <CardContent>
-          {recs.loading ? (
+          {loading ? (
             <div className="flex flex-col gap-2">
               <Skeleton className="h-12 w-full" />
               <Skeleton className="h-12 w-full" />
               <Skeleton className="h-12 w-full" />
             </div>
-          ) : recs.data?.items.length ? (
+          ) : error ? (
+            <Alert variant="destructive">
+              <AlertTitle>Could not load recommendations</AlertTitle>
+              <AlertDescription className="flex flex-col items-start gap-3">
+                <span>{error}</span>
+                <Button variant="outline" size="sm" onClick={reload}>
+                  Try again
+                </Button>
+              </AlertDescription>
+            </Alert>
+          ) : data?.items.length ? (
             <ol className="flex flex-col">
-              {recs.data.items.map((r, i) => (
+              {data.items.map((r, i) => (
                 <li
                   key={`${r.artist}-${r.track}`}
                   className="flex items-center gap-3 border-b py-2.5 text-sm last:border-0"
@@ -110,14 +122,16 @@ export default function RecommendationsPage() {
               ))}
             </ol>
           ) : (
-            recs.data && (
+            data && (
               <Empty>
                 <EmptyHeader>
                   <EmptyMedia variant="icon">
                     <IconSparkles />
                   </EmptyMedia>
                   <EmptyTitle>Nothing to suggest yet</EmptyTitle>
-                  <EmptyDescription>Scrobble a little first.</EmptyDescription>
+                  <EmptyDescription>
+                    Listen and scrobble a few tracks, then come back for personalized picks.
+                  </EmptyDescription>
                 </EmptyHeader>
               </Empty>
             )
