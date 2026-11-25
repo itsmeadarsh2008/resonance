@@ -20,18 +20,37 @@ function keyOf(k: ArtworkKey) {
   return `${k.artist}|||${k.track ?? ""}|||${k.album ?? ""}`;
 }
 
-/** Session memory: tiles remount on every tab switch, the network should not. */
-const clientCache = new Map<string, ArtworkEntry>();
+function hasArt(e: ArtworkEntry) {
+  return e.cover != null || e.artist_image != null;
+}
+
+/**
+ * Session memory: tiles remount on every tab switch, the network should
+ * not. Hits live for the session; misses expire after 2 minutes so tiles
+ * that went gray during a provider outage recover on their own.
+ */
+const MISS_TTL_MS = 2 * 60 * 1000;
+const clientCache = new Map<string, { at: number; entry: ArtworkEntry }>();
 /** In-flight dedupe: one request per key no matter how many tiles ask. */
 const inflight = new Map<string, Promise<ArtworkEntry>>();
+
+function cached(key: string): ArtworkEntry | undefined {
+  const c = clientCache.get(key);
+  if (!c) return undefined;
+  if (!hasArt(c.entry) && Date.now() - c.at > MISS_TTL_MS) {
+    clientCache.delete(key);
+    return undefined;
+  }
+  return c.entry;
+}
 
 function fetchEntry(
   key: string,
   token: string,
   item: ArtworkKey,
 ): Promise<ArtworkEntry> {
-  const cached = clientCache.get(key);
-  if (cached) return Promise.resolve(cached);
+  const hit = cached(key);
+  if (hit) return Promise.resolve(hit);
   let p = inflight.get(key);
   if (!p) {
     const params = new URLSearchParams({ artist: item.artist });
@@ -43,7 +62,7 @@ function fetchEntry(
     ).then(
       (entry) => {
         inflight.delete(key);
-        clientCache.set(key, entry);
+        clientCache.set(key, { at: Date.now(), entry });
         return entry;
       },
       (err) => {
@@ -70,7 +89,7 @@ export function useArtworks(items: ArtworkKey[]) {
     const missing: { key: string; item: ArtworkKey }[] = [];
     for (const item of items) {
       const k = keyOf(item);
-      const hit = clientCache.get(k);
+      const hit = cached(k);
       if (hit) base[k] = hit;
       else missing.push({ key: k, item });
     }

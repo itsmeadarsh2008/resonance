@@ -144,7 +144,10 @@ async fn deezer_artist_picture(artist: &str) -> Option<Artwork> {
     })
 }
 
-async fn track_cover(artist: &str, track: &str, album: Option<&str>) -> Option<Artwork> {
+/// Cover plus whether the CAA stage went Down (transient). Deezer/iTunes
+/// transport failures stay plain misses: they are fast and rarely down,
+/// while MusicBrainz outages are frequent enough to deserve their own TTL.
+async fn track_cover(artist: &str, track: &str, album: Option<&str>) -> (Option<Artwork>, bool) {
     // Deezer first with the full credit, then the headliner alone
     // (verbatim multi-artist credits match nothing on most providers),
     // finally the headliner with the tag-stripped title.
@@ -174,11 +177,14 @@ async fn track_cover(artist: &str, track: &str, album: Option<&str>) -> Option<A
                 .find(|c| same_artist(artist, &c.artist));
             if let Some(c) = hit {
                 if let Some(url) = c.cover_url {
-                    return Some(Artwork {
-                        url,
-                        source: "deezer".into(),
-                        attribution: c.attribution,
-                    });
+                    return (
+                        Some(Artwork {
+                            url,
+                            source: "deezer".into(),
+                            attribution: c.attribution,
+                        }),
+                        false,
+                    );
                 }
             }
         }
@@ -214,11 +220,14 @@ async fn track_cover(artist: &str, track: &str, album: Option<&str>) -> Option<A
             let hit = hits.into_iter().find(|c| same_artist(artist, &c.artist));
             if let Some(c) = hit {
                 if let Some(url) = c.cover_url {
-                    return Some(Artwork {
-                        url: url.replace("100x100", "600x600"),
-                        source: "itunes".into(),
-                        attribution: None,
-                    });
+                    return (
+                        Some(Artwork {
+                            url: url.replace("100x100", "600x600"),
+                            source: "itunes".into(),
+                            attribution: None,
+                        }),
+                        false,
+                    );
                 }
             }
         }
@@ -226,13 +235,18 @@ async fn track_cover(artist: &str, track: &str, album: Option<&str>) -> Option<A
     // Then MusicBrainz identity + Cover Art Archive pixels: covers the
     // regional and ranking gaps iTunes leaves (e.g. Indian catalog, short
     // generic titles drowned by other artists).
-    if let Some(cover) = caa_cover(artist, Some(track), album).await {
-        return Some(cover);
+    let (cover, down) = match caa_cover(artist, Some(track), album).await {
+        Caa::Hit(a) => return (Some(a), false),
+        Caa::Miss => (None, false),
+        Caa::Down => (None, true),
+    };
+    if cover.is_some() {
+        return (cover, down);
     }
     // Final fallback: YouTube video thumbnail. The channel + title guards
     // below still reject wrong-artist hits, so an unrelated viral video
     // can never become a cover.
-    innertube_cover(artist, &short).await
+    (innertube_cover(artist, &short).await, down)
 }
 
 /// Lowercase + diacritic-folded, for comparing provider spellings against
@@ -334,8 +348,9 @@ fn strip_trailing_suffix(track: &str) -> Option<String> {
 }
 
 /// Album cover when no track is known (entity=album lookup, iTunes only;
-/// Deezer album search is unreliable from most networks).
-async fn album_cover(artist: &str, album: &str) -> Option<Artwork> {
+/// Deezer album search is unreliable from most networks). Returns the cover
+/// plus whether the CAA stage went Down (see `track_cover`).
+async fn album_cover(artist: &str, album: &str) -> (Option<Artwork>, bool) {
     #[derive(Deserialize)]
     struct AlbumHit {
         #[serde(rename = "artistName")]
@@ -388,52 +403,63 @@ async fn album_cover(artist: &str, album: &str) -> Option<Artwork> {
         "https://itunes.apple.com/search?term={}&entity=album&attribute=artistTerm&limit=25",
         urlencode(artist.to_string())
     );
-    if let Some(body) = fetch(&scoped).await {
-        if let Some(hit) = body
-            .results
+    let itunes_hit = |body: &AlbumSearch| {
+        body.results
             .iter()
             .find(|r| (artist_hit(r) && title_hit(r)) || exact_hit(r))
-        {
-            if let Some(url) = hit.art.clone() {
-                return Some(Artwork {
-                    url: url.replace("100x100", "600x600"),
-                    source: "itunes".into(),
-                    attribution: None,
-                });
-            }
+            .and_then(|hit| hit.art.clone())
+            .map(|url| Artwork {
+                url: url.replace("100x100", "600x600"),
+                source: "itunes".into(),
+                attribution: None,
+            })
+    };
+    if let Some(body) = fetch(&scoped).await {
+        if let Some(art) = itunes_hit(&body) {
+            return (Some(art), false);
         }
     }
     // Fallback: generic search, artist match required.
     let term = urlencode(format!("{artist} {album}"));
     let url = format!("https://itunes.apple.com/search?term={term}&entity=album&limit=5");
     if let Some(body) = fetch(&url).await {
-        if let Some(hit) = body
-            .results
-            .iter()
-            .find(|r| (artist_hit(r) && title_hit(r)) || exact_hit(r))
-        {
-            if let Some(url) = hit.art.clone() {
-                return Some(Artwork {
-                    url: url.replace("100x100", "600x600"),
-                    source: "itunes".into(),
-                    attribution: None,
-                });
-            }
+        if let Some(art) = itunes_hit(&body) {
+            return (Some(art), false);
         }
     }
     // Then MusicBrainz identity + Cover Art Archive pixels.
-    if let Some(cover) = caa_cover(artist, None, Some(album)).await {
-        return Some(cover);
+    let (cover, down) = match caa_cover(artist, None, Some(album)).await {
+        Caa::Hit(a) => return (Some(a), false),
+        Caa::Miss => (None, false),
+        Caa::Down => (None, true),
+    };
+    if cover.is_some() {
+        return (cover, down);
     }
     // Final fallback: YouTube thumbnail for "artist + album".
     let query = strip_trailing_suffix(album).unwrap_or_else(|| album.to_string());
-    innertube_cover(artist, &query).await
+    (innertube_cover(artist, &query).await, down)
 }
 
 static MB_GATE: OnceLock<tokio::sync::Mutex<std::time::Instant>> = OnceLock::new();
 
-/// MusicBrainz courtesy gate: at most one search per ~1.1s per process.
-async fn mb_search(url: &str) -> Option<serde_json::Value> {
+/// MusicBrainz is flaky (periodic 503 "currently busy"): callers must know
+/// whether a lookup FAILED or DEFINITIVELY FOUND NOTHING, so an outage is
+/// never cached as a long miss.
+#[derive(Debug, PartialEq)]
+enum MbError {
+    Down,
+}
+
+/// A parsed MB body is definitive only when it is NOT an error envelope:
+/// the busy/outage responses parse as JSON too (`{"error": ...}`), and
+/// treating those as "no results" pins gray tiles for the whole miss TTL.
+fn mb_body_ok(status: reqwest::StatusCode, body: &serde_json::Value) -> bool {
+    status.is_success() && body.get("error").is_none()
+}
+
+async fn mb_search(url: &str) -> Result<serde_json::Value, MbError> {
+    // MusicBrainz courtesy gate: at most one search per ~1.1s per process.
     let gate = MB_GATE.get_or_init(|| {
         tokio::sync::Mutex::new(std::time::Instant::now() - Duration::from_secs(2))
     });
@@ -444,21 +470,44 @@ async fn mb_search(url: &str) -> Option<serde_json::Value> {
         }
         *last = std::time::Instant::now();
     }
-    super::provider::http_client()
+    let resp = super::provider::http_client()
         .get(url)
         .send()
         .await
-        .ok()?
-        .json()
-        .await
-        .ok()
+        .map_err(|_| MbError::Down)?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.map_err(|_| MbError::Down)?;
+    if mb_body_ok(status, &body) {
+        Ok(body)
+    } else {
+        Err(MbError::Down)
+    }
+}
+
+/// One MB lookup: found an ID, definitively found nothing, or MB is down.
+#[derive(Debug, PartialEq, Eq)]
+enum MbLookup {
+    Found(String),
+    NoMatch,
+    Down,
+}
+
+/// The CAA stage outcome: a cover, a definitive miss, or a transient
+/// outage (MB busy/5xx, or every pixel check failing at the transport
+/// level). Only `Down` revalidates quickly; a definitive `Miss` means every
+/// catalog answered and nothing matched.
+#[derive(Debug)]
+enum Caa {
+    Hit(Artwork),
+    Miss,
+    Down,
 }
 
 /// Cover Art Archive front image for a MusicBrainz release, verified live.
 /// Identity comes from MB (recording → release, or release directly when the
 /// album is known); only a 200 image/* response yields a URL, so the UI
 /// never renders a broken tile.
-async fn caa_cover(artist: &str, track: Option<&str>, album: Option<&str>) -> Option<Artwork> {
+async fn caa_cover(artist: &str, track: Option<&str>, album: Option<&str>) -> Caa {
     let clean_album = album
         .map(|a| strip_trailing_suffix(a).unwrap_or_else(|| a.to_string()))
         .filter(|a| !a.is_empty());
@@ -468,16 +517,21 @@ async fn caa_cover(artist: &str, track: Option<&str>, album: Option<&str>) -> Op
     let headliner = primary_artist(artist);
     // Candidate releases in rank order: exact phrase first, then the
     // word-group fallback (translation/store-shaped variants), then the
-    // recording's own release.
+    // recording's own release. Any MB query failing at the transport level
+    // marks the stage Down so an outage is never cached as a long miss.
     let mut release_ids: Vec<String> = Vec::new();
+    let mut mb_down = false;
     if let Some(al) = clean_album.as_deref() {
         let q = urlencode(format!("release:\"{al}\" AND artist:\"{headliner}\""));
-        release_ids.extend(
-            mb_release_from_search(&format!(
-                "https://musicbrainz.org/ws/2/release?query={q}&fmt=json&limit=5"
-            ))
-            .await,
-        );
+        match mb_release_from_search(&format!(
+            "https://musicbrainz.org/ws/2/release?query={q}&fmt=json&limit=5"
+        ))
+        .await
+        {
+            MbLookup::Found(id) => release_ids.push(id),
+            MbLookup::Down => mb_down = true,
+            MbLookup::NoMatch => {}
+        }
         // The scrobbled title is often a translation or a store-shaped
         // variant of the catalog title (English vs Japanese, quotes,
         // "Original Soundtrack" padding): a word-group query over the
@@ -489,25 +543,28 @@ async fn caa_cover(artist: &str, track: Option<&str>, album: Option<&str>) -> Op
                 "release:({}) AND artist:\"{headliner}\"",
                 words.join(" ")
             ));
-            release_ids.extend(
-                mb_releases_verified(
-                    &format!(
-                        "https://musicbrainz.org/ws/2/release?query={q}&fmt=json&limit=5"
-                    ),
-                    &headliner,
-                )
-                .await,
-            );
+            let (ids, down) = mb_releases_verified(
+                &format!(
+                    "https://musicbrainz.org/ws/2/release?query={q}&fmt=json&limit=5"
+                ),
+                &headliner,
+            )
+            .await;
+            release_ids.extend(ids);
+            mb_down |= down;
         }
     } else if let Some(t) = track {
         let title = short_title(t);
         let q = urlencode(format!("recording:\"{title}\" AND artist:\"{headliner}\""));
-        release_ids.extend(
-            mb_release_from_search(&format!(
-                "https://musicbrainz.org/ws/2/recording?query={q}&fmt=json&limit=5&inc=releases"
-            ))
-            .await,
-        );
+        match mb_release_from_search(&format!(
+            "https://musicbrainz.org/ws/2/recording?query={q}&fmt=json&limit=5&inc=releases"
+        ))
+        .await
+        {
+            MbLookup::Found(id) => release_ids.push(id),
+            MbLookup::Down => mb_down = true,
+            MbLookup::NoMatch => {}
+        }
     }
     // First candidate with live Cover Art Archive pixels wins. Later
     // candidates are verified same-artist releases, so a fan-made tag with
@@ -518,31 +575,41 @@ async fn caa_cover(artist: &str, track: Option<&str>, album: Option<&str>) -> Op
         let mut seen = std::collections::HashSet::new();
         release_ids.retain(|id| seen.insert(id.clone()));
     }
+    // A 404/4xx means "no art for this release" (definitive); a transport
+    // failure or 5xx means the archive may be unreachable (transient).
+    let mut pixel_down = false;
     for mbid in release_ids {
         let url = format!("https://coverartarchive.org/release/{mbid}/front-500");
-        let ok = super::provider::http_client()
-            .get(&url)
-            .send()
-            .await
-            .ok()
-            .filter(|r| r.status().is_success())
-            .map(|r| {
-                r.headers()
-                    .get("content-type")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .starts_with("image/")
-            })
-            .unwrap_or(false);
-        if ok {
-            return Some(Artwork {
-                url,
-                source: "coverartarchive".into(),
-                attribution: Some("Cover art from the Cover Art Archive".into()),
-            });
+        let resp = match super::provider::http_client().get(&url).send().await {
+            Ok(r) => r,
+            Err(_) => {
+                pixel_down = true;
+                continue;
+            }
+        };
+        if resp.status().is_success() {
+            let image = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .starts_with("image/");
+            if image {
+                return Caa::Hit(Artwork {
+                    url,
+                    source: "coverartarchive".into(),
+                    attribution: Some("Cover art from the Cover Art Archive".into()),
+                });
+            }
+        } else if resp.status().is_server_error() {
+            pixel_down = true;
         }
     }
-    None
+    if mb_down || pixel_down {
+        Caa::Down
+    } else {
+        Caa::Miss
+    }
 }
 
 /// Ranked release IDs whose artist credit names the queried artist: the
@@ -552,11 +619,13 @@ async fn caa_cover(artist: &str, track: Option<&str>, album: Option<&str>) -> Op
 /// scrobbled tag is sometimes a fan-made variant with no exact release
 /// (e.g. a translated anime OST title), and a sibling release by the same
 /// artist still beats a gray tile.
-async fn mb_releases_verified(url: &str, headliner: &str) -> Vec<String> {
-    let Some(body) = mb_search(url).await else {
-        return Vec::new();
+async fn mb_releases_verified(url: &str, headliner: &str) -> (Vec<String>, bool) {
+    let body = match mb_search(url).await {
+        Ok(b) => b,
+        Err(_) => return (Vec::new(), true),
     };
-    body.get("releases")
+    let ids: Vec<String> = body
+        .get("releases")
         .and_then(|r| r.as_array())
         .map(|rs| {
             rs.iter()
@@ -572,12 +641,16 @@ async fn mb_releases_verified(url: &str, headliner: &str) -> Vec<String> {
                 .filter_map(|r| r.get("id")?.as_str().map(|s| s.to_string()))
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    (ids, false)
 }
 
 /// First release MBID in a release- or recording-search response.
-async fn mb_release_from_search(url: &str) -> Option<String> {
-    let body = mb_search(url).await?;
+async fn mb_release_from_search(url: &str) -> MbLookup {
+    let body = match mb_search(url).await {
+        Ok(b) => b,
+        Err(_) => return MbLookup::Down,
+    };
     // Release search: data.releases[]. Recording search: data.recordings[].releases[].
     if let Some(id) = body
         .get("releases")
@@ -586,16 +659,25 @@ async fn mb_release_from_search(url: &str) -> Option<String> {
         .and_then(|r| r.get("id"))
         .and_then(|i| i.as_str())
     {
-        return Some(id.to_string());
+        return MbLookup::Found(id.to_string());
     }
-    body.get("recordings")?.as_array()?.iter().find_map(|rec| {
-        rec.get("releases")?
-            .as_array()?
-            .first()?
-            .get("id")?
-            .as_str()
-            .map(|s| s.to_string())
-    })
+    let found = body
+        .get("recordings")
+        .and_then(|r| r.as_array())
+        .and_then(|recs| {
+            recs.iter().find_map(|rec| {
+                rec.get("releases")?
+                    .as_array()?
+                    .first()?
+                    .get("id")?
+                    .as_str()
+                    .map(|s| s.to_string())
+            })
+        });
+    match found {
+        Some(id) => MbLookup::Found(id),
+        None => MbLookup::NoMatch,
+    }
 }
 
 /// Public YouTube WEB-client key (the same one the YouTube website embeds
@@ -704,6 +786,19 @@ fn tube_hits(body: &serde_json::Value) -> Vec<TubeHit> {
 /// first, then every significant word — so "Elley Duhé - Middle Of The
 /// Night (Official Video)" matches "MIDDLE OF THE NIGHT" while "PSYCHO
 /// (Official Video)" never matches "Predator".
+/// Normalized words: diacritics folded, punctuation detached (a literal
+/// `"` would otherwise glue to its word and defeat comparison).
+fn match_words(s: &str) -> Vec<String> {
+    norm(s)
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .filter(|w| w.len() > 2)
+        .map(|w| w.to_string())
+        .collect()
+}
+
 fn title_matches(query_title: &str, video_title: &str) -> bool {
     let q = norm(query_title);
     let v = norm(video_title);
@@ -713,8 +808,30 @@ fn title_matches(query_title: &str, video_title: &str) -> bool {
     if v.contains(&q) {
         return true;
     }
-    let words: Vec<&str> = q.split_whitespace().filter(|w| w.len() > 2).collect();
-    !words.is_empty() && words.iter().all(|w| v.contains(w))
+    // Packaging words ("Original Soundtrack", "Arc", ...) describe the
+    // edition, not the work: drop them so an official upload titled just
+    // "Swordsmith Village Arc" still matches. Of the remaining distinctive
+    // terms, at least half must match: translated titles mix vocabularies
+    // for the same work ("Kimetsu no Yaiba" vs "Demon Slayer"), so
+    // all-must-match would reject every legitimate upload. Single-word
+    // queries ("Predator", "Silver") still require that word, and the
+    // channel guard rejects other artists' videos regardless.
+    let words = match_words(query_title);
+    let vv: Vec<String> = match_words(video_title);
+    let distinctive: Vec<&String> = words.iter().filter(|w| !soundtrack_stoplist(w)).collect();
+    let need: Vec<&String> = if distinctive.is_empty() {
+        words.iter().collect()
+    } else {
+        distinctive
+    };
+    if need.is_empty() {
+        return false;
+    }
+    let hits = need
+        .iter()
+        .filter(|w| vv.iter().any(|x| x == **w))
+        .count();
+    hits * 2 >= need.len()
 }
 
 /// YouTube thumbnail for one entity: first search hit whose channel matches
@@ -856,29 +973,36 @@ fn urlencode(s: String) -> String {
     out
 }
 
+/// Outage revalidation: a transient Down revalidates quickly so gray
+/// tiles recover on their own once the provider is back.
+const DOWN_TTL: Duration = Duration::from_secs(60);
+
 /// Covers + artist image for one entity, cached. Never errors.
 pub async fn artwork_for(artist: &str, track: Option<&str>, album: Option<&str>) -> ArtworkResult {
     let key = cache_key(artist, track, album);
     if let Some(hit) = cache_get(&key) {
         return hit;
     }
-    let (cover_url, artist_image) = tokio::join!(
+    let ((cover_url, down), artist_image) = tokio::join!(
         async {
             match (track, album) {
                 (Some(t), _) => track_cover(artist, t, album).await,
                 (None, Some(al)) => album_cover(artist, al).await,
-                (None, None) => None,
+                (None, None) => (None, false),
             }
         },
         deezer_artist_picture(artist),
     );
     let result = ArtworkResult { cover_url, artist_image };
-    // Hits cache for a day; misses cache briefly so one slow provider or
-    // transient MB 503 neither pins a null for 24h nor re-hammers the
-    // chain on every page load. Artist-only lookups always cache.
+    // Hits cache for a day. Definitive misses cache 30min. A transient
+    // outage (MB/CAA down) caches only 60s: long enough to survive one
+    // page of tiles, short enough that recovery shows up on its own.
+    // Artist-only lookups always cache.
     let cover_requested = track.is_some() || album.is_some();
     let ttl = if result.cover_url.is_some() || !cover_requested {
         HIT_TTL
+    } else if down {
+        DOWN_TTL
     } else {
         MISS_TTL
     };
@@ -1081,6 +1205,60 @@ mod artwork_tests {
             vec!["kimetsu", "yaiba", "swordsmith", "village"]
         );
         assert_eq!(album_keywords("OST"), vec!["ost"]);
+    }
+
+    #[test]
+    fn mb_body_ok_rejects_outages_and_errors() {
+        use super::mb_body_ok;
+        use reqwest::StatusCode;
+        // Definitive: 200 with results, even zero.
+        assert!(mb_body_ok(
+            StatusCode::OK,
+            &serde_json::json!({"count": 0, "releases": []})
+        ));
+        assert!(mb_body_ok(
+            StatusCode::OK,
+            &serde_json::json!({"count": 1, "releases": [{"id": "x"}]})
+        ));
+        // Transient: 503 busy envelope (parses as JSON, must not read as
+        // "no results"), any error envelope, any non-2xx.
+        assert!(!mb_body_ok(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &serde_json::json!({"error": "The MusicBrainz web server is currently busy."})
+        ));
+        assert!(!mb_body_ok(
+            StatusCode::OK,
+            &serde_json::json!({"error": "busy"})
+        ));
+        assert!(!mb_body_ok(StatusCode::BAD_GATEWAY, &serde_json::json!({})));
+    }
+
+    #[test]
+    fn video_title_guard_drops_packaging_words_but_keeps_precision() {
+        use super::title_matches;
+        // Official full-album upload missing the padding words still hits.
+        assert!(title_matches(
+            "Anime \"Kimetsu no Yaiba\" Swordsmith Village Arc Original Soundtrack",
+            "Swordsmith Village Arc Soundtrack"
+        ));
+        // Tracks query with the tag-stripped title (the real call path
+        // passes `short_title`), so edition tags never reach the guard.
+        assert!(title_matches(
+            "MIDDLE OF THE NIGHT",
+            "Elley Duhé - Middle Of The Night (Official Video)"
+        ));
+        // Unrelated titles still rejected, even sharing one word.
+        assert!(!title_matches(
+            "Predator",
+            "Anne-Marie x Aitch - PSYCHO (Official Video)"
+        ));
+        assert!(!title_matches(
+            "REACH OUT",
+            "milet「One Touch」MUSIC VIDEO"
+        ));
+        // A query that is ONLY packaging words falls back to all words.
+        assert!(title_matches("OST", "OST"));
+        assert!(!title_matches("", "Anything"));
     }
 
     #[test]
