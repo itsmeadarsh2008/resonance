@@ -311,7 +311,9 @@ Payload size, per-listen size and listens-per-request limits are configuration v
 ### 4.4 Native API v1
 
 - REST + JSON, OpenAPI 3.1, cursor pagination (`?cursor=&limit=`), RFC 3339 times, RFC 9457 problem+json errors.
-- Auth: session cookie (web), `Authorization: Bearer <PAT|OAuth access token>`; scoped.
+- OpenAPI is generated from the handlers (`utoipa`) and served at `/api/v1/openapi.json`; Swagger UI lives at `/docs`, so the document cannot drift from the route table.
+- Auth: session cookie (web), `Authorization: Bearer <PAT|OAuth access token|API key>`; scoped.
+- Per-account API keys (`rk_…`, hashed at rest, shown once) are minted at `POST /api/v1/users/{u}/api-keys`, listed/revoked by the owner, and accepted as Bearer tokens or `X-API-Key: <key>`. Scopes: `read`, `scrobble`, `social`, `*`.
 - Resources: `/users`, `/users/{u}/listens`, `/users/{u}/loves`, `/users/{u}/stats/*`, `/users/{u}/friends`, `/entities/{type}/{id}`, `/search`, `/plugins`, `/destinations`, `/imports`, `/exports`, `/webhooks`.
 - Realtime: `GET /api/v1/stream` (SSE) and `/api/v1/ws` for now-playing and friend feed.
 - GraphQL is **not** in v1 (ADR-008); consider later as a plugin-provided surface.

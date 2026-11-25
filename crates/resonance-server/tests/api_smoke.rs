@@ -253,3 +253,154 @@ async fn full_loop_register_login_scrobble_read_export() {
     assert!(tracks.contains(&"Wonderwall"), "{tracks:?}");
     assert!(tracks.contains(&"Alison"), "{tracks:?}");
 }
+
+#[tokio::test]
+async fn per_account_api_keys_authenticate_and_revoke() {
+    let app = router(state());
+    let (status, _) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/users",
+            None,
+            &serde_json::json!({"username": "keyuser", "password": "password123"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (_, body) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/session/login",
+            None,
+            &serde_json::json!({"username": "keyuser", "password": "password123"}),
+        ),
+    )
+    .await;
+    let pat = serde_json::from_slice::<Value>(&body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Mint a read-only key.
+    let (status, body) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/users/keyuser/api-keys",
+            Some(&pat),
+            &serde_json::json!({"label": "laptop", "scopes": "read"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created: Value = serde_json::from_slice(&body).unwrap();
+    let key = created["key"].as_str().unwrap().to_string();
+    let key_id = created["id"].as_str().unwrap().to_string();
+    assert!(key.starts_with("rk_"));
+    assert_eq!(created["scopes"], "read");
+
+    // The key authenticates reads via X-API-Key.
+    let (status, _) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/users/keyuser/profile")
+            .header("x-api-key", &key)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // ...but a read-only key cannot scrobble.
+    let (status, _) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/users/keyuser/listens",
+            Some(&key),
+            &serde_json::json!({"artist": "A", "track": "T"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Listing exposes only the prefix.
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/users/keyuser/api-keys")
+            .header("authorization", format!("Bearer {pat}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let listed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(listed["items"][0]["id"], key_id);
+    assert!(listed["items"][0].get("key").is_none());
+
+    // Revocation takes effect immediately.
+    let (status, _) = call(
+        &app,
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/v1/users/keyuser/api-keys/{key_id}"))
+            .header("authorization", format!("Bearer {pat}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/users/keyuser/profile")
+            .header("x-api-key", &key)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn openapi_document_is_served() {
+    let app = router(state());
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/openapi.json")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let doc: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(doc["openapi"], "3.1.0");
+    assert!(doc["paths"]["/api/v1/users/{name}/api-keys"].is_object());
+    assert_eq!(
+        doc["components"]["securitySchemes"]["apiKeyAuth"]["name"],
+        "X-API-Key"
+    );
+
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/docs")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let html = String::from_utf8_lossy(&body);
+    assert!(html.contains("@scalar/api-reference"));
+    assert!(html.contains("/api/v1/openapi.json"));
+}

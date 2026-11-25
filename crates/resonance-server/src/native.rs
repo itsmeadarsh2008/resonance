@@ -1,7 +1,9 @@
-//! Native API v1 (SPEC §4.4): REST+JSON, OpenAPI-shaped, RFC 9457 errors.
+//! Native API v1 (SPEC §4.4): REST+JSON, OpenAPI 3.1, RFC 9457 errors.
 //!
-//! Auth is `Authorization: Bearer <PAT|session sk>`. Cursor pagination via
-//! `?cursor=&limit=`, RFC 3339 times.
+//! Auth is `Authorization: Bearer <PAT|API key|session sk>` or
+//! `X-API-Key: <per-account key>`. Cursor pagination via `?cursor=&limit=`,
+//! RFC 3339 times. The OpenAPI document is generated from these handlers
+//! (`crate::openapi`) and served at `/api/v1/openapi.json`.
 
 use axum::{
     extract::{Path, Query, State},
@@ -10,11 +12,13 @@ use axum::{
     Json,
 };
 use chrono::{TimeZone, Utc};
-use resonance_db::{listens, social, users};
+use resonance_db::{api_keys, listens, social, users};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use utoipa::{IntoParams, ToSchema};
 
-use crate::{errors::ApiError, state::AppState};
+use crate::errors::{ApiError, ProblemDetails};
+use crate::state::AppState;
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
@@ -24,7 +28,11 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .strip_prefix("Bearer ")
 }
 
-/// PAT auth; session keys (`sk`) are accepted as full-access Bearer tokens
+fn api_key_header(headers: &HeaderMap) -> Option<&str> {
+    headers.get("x-api-key")?.to_str().ok()
+}
+
+/// PAT auth; per-account API keys and session keys (`sk`) are accepted too,
 /// so CLI clients can use one credential everywhere.
 /// Does a scope list grant `need`? `*` grants everything; `scrobble`
 /// implies `read` so ListenBrainz tokens work on native reads too.
@@ -42,12 +50,16 @@ pub(crate) fn native_auth(
     need: &str,
 ) -> Result<String, Response> {
     let unauthorized = || ApiError::Unauthorized.into_problem_response();
-    let token = bearer(headers).ok_or_else(unauthorized)?;
+    let token = bearer(headers)
+        .or_else(|| api_key_header(headers))
+        .ok_or_else(unauthorized)?;
     let db = state.lock_db().map_err(|_| unauthorized())?;
     let (uid, scopes) = if let Ok((uid, scopes)) = users::user_for_pat(&db, token) {
         (uid, scopes)
     } else if let Ok(uid) = users::user_for_session(&db, token) {
         (uid, "*".to_string())
+    } else if let Ok((uid, scopes)) = api_keys::user_for_api_key(&db, token) {
+        (uid, scopes)
     } else {
         return Err(unauthorized());
     };
@@ -67,40 +79,134 @@ fn self_only(caller: &str, target: &str) -> Result<(), Response> {
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// Registration usernames are normalized once, at the API boundary: trimming
+/// here fixes the old bug where `" alice "` registered a user that could only
+/// log in with the surrounding spaces intact.
+fn normalize_username(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    if name.is_empty() || name.chars().count() > 32 {
+        return None;
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+fn normalize_display_name(raw: Option<&str>, fallback: &str) -> Result<String, String> {
+    let name = raw.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(fallback);
+    if name.chars().count() > 60 {
+        return Err("display name is too long (max 60 characters)".into());
+    }
+    if name.chars().any(char::is_control) {
+        return Err("display name contains invalid characters".into());
+    }
+    Ok(name.to_string())
+}
+
+/// Avatars are stored as data URLs: the self-host profile has no object
+/// storage, and the client already downscales uploads to a 256px JPEG.
+fn validate_avatar(raw: Option<&str>) -> Result<Option<String>, String> {
+    const MAX_AVATAR_DATA_URL_BYTES: usize = 512 * 1024;
+    let Some(raw) = raw else { return Ok(None) };
+    let value = raw.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.len() > MAX_AVATAR_DATA_URL_BYTES {
+        return Err("profile picture is too large (max 512 KB)".into());
+    }
+    let payload = [
+        "data:image/jpeg;base64,",
+        "data:image/jpg;base64,",
+        "data:image/png;base64,",
+        "data:image/webp;base64,",
+    ]
+    .iter()
+    .find_map(|prefix| value.strip_prefix(prefix))
+    .ok_or_else(|| "profile picture must be a PNG, JPEG or WebP data URL".to_string())?;
+    if payload.is_empty()
+        || !payload
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return Err("profile picture data is malformed".into());
+    }
+    Ok(Some(value.to_string()))
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
 pub struct RegisterBody {
     pub username: String,
     pub display_name: Option<String>,
     pub password: String,
+    pub avatar: Option<String>,
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/users",
+    tag = "auth",
+    request_body = RegisterBody,
+    responses(
+        (status = 201, description = "Account created (first account becomes admin)", body = serde_json::Value),
+        (status = 400, description = "Invalid username, password, display name or picture", body = ProblemDetails),
+        (status = 403, description = "Registration is closed", body = ProblemDetails)
+    )
+)]
 pub async fn register(State(state): State<AppState>, Json(body): Json<RegisterBody>) -> Response {
     if !state.config.registration_open {
         return ApiError::Forbidden.into_problem_response();
     }
-    if body.username.trim().is_empty() || body.password.len() < 8 {
-        return ApiError::BadRequest("username required, password >= 8 chars".into())
+    let username = match normalize_username(&body.username) {
+        Some(u) => u,
+        None => {
+            return ApiError::BadRequest(
+                "username must be 1-32 characters: letters, numbers, dot, dash or underscore"
+                    .into(),
+            )
+            .into_problem_response()
+        }
+    };
+    if body.password.len() < 8 {
+        return ApiError::BadRequest("password must be at least 8 characters".into())
             .into_problem_response();
     }
+    let display_name = match normalize_display_name(body.display_name.as_deref(), &username) {
+        Ok(n) => n,
+        Err(e) => return ApiError::BadRequest(e).into_problem_response(),
+    };
+    let avatar = match validate_avatar(body.avatar.as_deref()) {
+        Ok(a) => a,
+        Err(e) => return ApiError::BadRequest(e).into_problem_response(),
+    };
     let db = match state.lock_db() {
         Ok(db) => db,
         Err(e) => return e.into_problem_response(),
     };
-    // First user becomes instance owner (§9.1 roles).
+    // First user becomes instance owner (§9.1 roles). The DB lock serializes
+    // the count + insert, so two simultaneous signups cannot both win admin.
     let empty: i64 = db
         .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
         .unwrap_or(0);
     let role = if empty == 0 { "admin" } else { "user" };
-    match users::create_user(
+    match users::create_user_with_avatar(
         &db,
-        &body.username,
-        body.display_name.as_deref().unwrap_or(&body.username),
+        &username,
+        &display_name,
         &body.password,
         role,
+        avatar.as_deref(),
     ) {
         Ok(u) => (
             axum::http::StatusCode::CREATED,
-            Json(serde_json::json!({ "id": u.id, "username": u.username, "role": role })),
+            Json(serde_json::json!({
+                "id": u.id, "username": u.username, "display_name": u.display_name,
+                "avatar": u.avatar, "role": role,
+            })),
         )
             .into_response(),
         Err(resonance_db::DbError::Conflict) => {
@@ -110,18 +216,53 @@ pub async fn register(State(state): State<AppState>, Json(body): Json<RegisterBo
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// Public bootstrap info for the auth screens: whether the admin account
+/// still has to be created and whether signup is open.
+#[utoipa::path(
+    get,
+    path = "/api/v1/setup",
+    tag = "auth",
+    responses((status = 200, description = "Bootstrap flags", body = serde_json::Value))
+)]
+pub async fn setup(State(state): State<AppState>) -> Response {
+    let first_user = state
+        .lock_db()
+        .ok()
+        .and_then(|db| {
+            db.query_row("SELECT COUNT(*) FROM users", [], |r| r.get::<_, i64>(0))
+                .ok()
+        })
+        .map(|count| count == 0)
+        .unwrap_or(false);
+    Json(serde_json::json!({
+        "first_user": first_user,
+        "registration_open": state.config.registration_open,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
 pub struct LoginBody {
     pub username: String,
     pub password: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/session/login",
+    tag = "auth",
+    request_body = LoginBody,
+    responses(
+        (status = 200, description = "Personal access token plus user profile", body = serde_json::Value),
+        (status = 401, description = "Wrong username or password", body = ProblemDetails)
+    )
+)]
 pub async fn login(State(state): State<AppState>, Json(body): Json<LoginBody>) -> Response {
     let db = match state.lock_db() {
         Ok(db) => db,
         Err(e) => return e.into_problem_response(),
     };
-    let user = match users::find_user_by_name(&db, &body.username) {
+    let user = match users::find_user_by_name(&db, body.username.trim()) {
         Ok(u) => u,
         Err(_) => return ApiError::Unauthorized.into_problem_response(),
     };
@@ -130,18 +271,35 @@ pub async fn login(State(state): State<AppState>, Json(body): Json<LoginBody>) -
     }
     match users::mint_pat(&db, &user.id, "login", "*") {
         Ok(token) => Json(serde_json::json!({
-            "token": token, "user": { "id": user.id, "username": user.username } }))
+            "token": token,
+            "user": {
+                "id": user.id, "username": user.username,
+                "display_name": user.display_name, "avatar": user.avatar,
+            }
+        }))
         .into_response(),
         Err(e) => ApiError::from(e).into_problem_response(),
     }
 }
 
 /// Bind a pending web-auth token to the caller (`cb` browser step, §4.1).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, ToSchema)]
 pub struct ApproveBody {
     pub token: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/approve",
+    tag = "auth",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    request_body = ApproveBody,
+    responses(
+        (status = 200, description = "Token approved", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 404, description = "Pending token not found", body = ProblemDetails)
+    )
+)]
 pub async fn approve_token(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -161,12 +319,27 @@ pub async fn approve_token(
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, IntoParams)]
 pub struct PageQuery {
+    /// Opaque cursor: the `listened_at` timestamp of the last row seen.
     pub cursor: Option<String>,
+    /// Page size, 1–200 (default 50).
     pub limit: Option<i64>,
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/users/{name}/listens",
+    tag = "listens",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username"), PageQuery),
+    responses(
+        (status = 200, description = "Recent listens, newest first", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 403, description = "Not your account", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
 pub async fn list_listens(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -215,16 +388,32 @@ pub async fn list_listens(
     Json(serde_json::json!({ "items": items, "next_cursor": next_cursor })).into_response()
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, ToSchema)]
 pub struct NewListenBody {
     pub artist: String,
     pub track: String,
+    /// RFC 3339 timestamp; defaults to now.
     pub listened_at: Option<String>,
     pub album: Option<String>,
     pub duration_ms: Option<i64>,
     pub private: Option<bool>,
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/users/{name}/listens",
+    tag = "listens",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username")),
+    request_body = NewListenBody,
+    responses(
+        (status = 201, description = "Listen stored (idempotent by dedupe key)", body = serde_json::Value),
+        (status = 400, description = "Missing fields or timestamp outside the realtime window", body = ProblemDetails),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 403, description = "Not your account", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
 pub async fn create_listen(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -323,6 +512,22 @@ pub async fn create_listen(
     }
 }
 
+#[utoipa::path(
+    delete,
+    path = "/api/v1/users/{name}/listens/{id}",
+    tag = "listens",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(
+        ("name" = String, Path, description = "Username"),
+        ("id" = String, Path, description = "Listen id")
+    ),
+    responses(
+        (status = 200, description = "Listen deleted", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 403, description = "Not your account", body = ProblemDetails),
+        (status = 404, description = "Listen not found", body = ProblemDetails)
+    )
+)]
 pub async fn delete_listen_native(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -349,13 +554,27 @@ pub async fn delete_listen_native(
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, ToSchema)]
 pub struct LoveBody {
     pub artist: String,
     pub track: String,
     pub loved: bool,
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/users/{name}/loves",
+    tag = "loves",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username")),
+    request_body = LoveBody,
+    responses(
+        (status = 200, description = "Love state applied", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 403, description = "Not your account", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
 pub async fn set_love_native(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -384,6 +603,19 @@ pub async fn set_love_native(
 }
 
 /// Loved tracks for the love-toggle state (§4.1 love/unlove).
+#[utoipa::path(
+    get,
+    path = "/api/v1/users/{name}/loves",
+    tag = "loves",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username")),
+    responses(
+        (status = 200, description = "Loved tracks", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 403, description = "Not your account", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
 pub async fn list_loves_native(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -411,6 +643,18 @@ pub async fn list_loves_native(
     .into_response()
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/users/{name}/nowplaying",
+    tag = "listens",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username")),
+    responses(
+        (status = 200, description = "Current now-playing track, if any", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
 pub async fn now_playing_native(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -436,10 +680,28 @@ pub async fn now_playing_native(
     .into_response()
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct SearchQuery {
+    /// Search term matched against artist and track names.
+    pub q: Option<String>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/search",
+    tag = "search",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(SearchQuery),
+    responses(
+        (status = 200, description = "Matching tracks with play counts", body = serde_json::Value),
+        (status = 400, description = "Missing q", body = ProblemDetails),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails)
+    )
+)]
 pub async fn search_native(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(q): Query<HashMap<String, String>>,
+    Query(q): Query<SearchQuery>,
 ) -> Response {
     let _ = match native_auth(&state, &headers, "read") {
         Ok(u) => u,
@@ -449,7 +711,7 @@ pub async fn search_native(
         Ok(db) => db,
         Err(e) => return e.into_problem_response(),
     };
-    let term = q.get("q").cloned().unwrap_or_default();
+    let term = q.q.clone().unwrap_or_default();
     if term.trim().is_empty() {
         return ApiError::BadRequest("q is required".into()).into_problem_response();
     }
@@ -482,6 +744,21 @@ pub async fn search_native(
     Json(serde_json::json!({ "items": out })).into_response()
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/users/{name}/stats/{kind}",
+    tag = "stats",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(
+        ("name" = String, Path, description = "Username"),
+        ("kind" = String, Path, description = "One of: artists, tracks, albums, activity")
+    ),
+    responses(
+        (status = 200, description = "Top entities or daily activity", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 404, description = "User or stat kind not found", body = ProblemDetails)
+    )
+)]
 pub async fn user_stats(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -545,11 +822,24 @@ pub async fn user_stats(
     Json(value).into_response()
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, ToSchema)]
 pub struct FollowBody {
     pub username: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/follow",
+    tag = "social",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    request_body = FollowBody,
+    responses(
+        (status = 200, description = "Now following", body = serde_json::Value),
+        (status = 400, description = "Cannot follow that account", body = ProblemDetails),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
 pub async fn follow_user(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -580,11 +870,23 @@ pub async fn follow_user(
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct FriendEntry {
     pub username: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/unfollow",
+    tag = "social",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    request_body = FollowBody,
+    responses(
+        (status = 200, description = "Unfollowed", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
 pub async fn unfollow_user(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -608,6 +910,18 @@ pub async fn unfollow_user(
     }
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/block",
+    tag = "social",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    request_body = FollowBody,
+    responses(
+        (status = 200, description = "Blocked", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
 pub async fn block_user(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -631,6 +945,18 @@ pub async fn block_user(
     }
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/unblock",
+    tag = "social",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    request_body = FollowBody,
+    responses(
+        (status = 200, description = "Unblocked", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
 pub async fn unblock_user(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -654,6 +980,18 @@ pub async fn unblock_user(
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/users/{name}/followers",
+    tag = "social",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username")),
+    responses(
+        (status = 200, description = "Follower usernames", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
 pub async fn list_followers(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -681,13 +1019,32 @@ pub async fn list_followers(
     Json(serde_json::json!({ "items": out })).into_response()
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct FeedQuery {
+    /// Maximum items, 1–200 (default 50).
+    pub limit: Option<i64>,
+}
+
 /// Friend feed: recent listens + loves from mutual friends (§10.2),
 /// privacy-aware (private listens excluded, blocks enforced).
+#[utoipa::path(
+    get,
+    path = "/api/v1/users/{name}/feed",
+    tag = "social",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username"), FeedQuery),
+    responses(
+        (status = 200, description = "Scrobbles and loves from friends", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 403, description = "Blocked relationship", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
 pub async fn friend_feed(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
+    Query(q): Query<FeedQuery>,
 ) -> Response {
     let caller = match native_auth(&state, &headers, "read") {
         Ok(u) => u,
@@ -707,7 +1064,7 @@ pub async fn friend_feed(
     {
         return ApiError::Forbidden.into_problem_response();
     }
-    let limit: i64 = q.get("limit").and_then(|l| l.parse().ok()).unwrap_or(50).clamp(1, 200);
+    let limit: i64 = q.limit.unwrap_or(50).clamp(1, 200);
     let friends = social::friends(&db, &user.id).unwrap_or_default();
     let mut items: Vec<serde_json::Value> = Vec::new();
     for fid in &friends {
@@ -735,11 +1092,30 @@ pub async fn friend_feed(
     Json(serde_json::json!({ "items": items })).into_response()
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct NotificationQuery {
+    /// Only unread notifications.
+    pub unread: Option<bool>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/users/{name}/notifications",
+    tag = "social",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username"), NotificationQuery),
+    responses(
+        (status = 200, description = "Notifications, newest first", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 403, description = "Not your account", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
 pub async fn list_notifications(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
+    Query(q): Query<NotificationQuery>,
 ) -> Response {
     let caller = match native_auth(&state, &headers, "read") {
         Ok(u) => u,
@@ -756,7 +1132,7 @@ pub async fn list_notifications(
     if let Err(e) = self_only(&caller, &user.id) {
         return e;
     }
-    let unread_only = q.get("unread").map(|u| u == "true").unwrap_or(false);
+    let unread_only = q.unread.unwrap_or(false);
     let rows = social::notifications(&db, &user.id, 100, unread_only).unwrap_or_default();
     Json(serde_json::json!({ "items": rows.iter().map(|(id, kind, text, read_at, created)| {
         serde_json::json!({ "id": id, "kind": kind, "text": text,
@@ -765,6 +1141,19 @@ pub async fn list_notifications(
     .into_response()
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/users/{name}/notifications",
+    tag = "social",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username")),
+    responses(
+        (status = 200, description = "All notifications marked read", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 403, description = "Not your account", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
 pub async fn read_notifications(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -791,6 +1180,18 @@ pub async fn read_notifications(
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/users/{name}/friends",
+    tag = "social",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username")),
+    responses(
+        (status = 200, description = "Mutual friends", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
 pub async fn list_friends(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -818,11 +1219,29 @@ pub async fn list_friends(
     Json(serde_json::json!({ "items": out })).into_response()
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct RecommendationsQuery {
+    /// Maximum recommendations, 1–100 (default 20).
+    pub limit: Option<usize>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/users/{name}/recommendations",
+    tag = "stats",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username"), RecommendationsQuery),
+    responses(
+        (status = 200, description = "Audra v2 recommendations", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
 pub async fn recommendations(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
+    Query(q): Query<RecommendationsQuery>,
 ) -> Response {
     use resonance_recommender as rec;
     let _ = match native_auth(&state, &headers, "read") {
@@ -837,7 +1256,7 @@ pub async fn recommendations(
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    let limit: usize = q.get("limit").and_then(|l| l.parse().ok()).unwrap_or(20).clamp(1, 100);
+    let limit: usize = q.limit.unwrap_or(20).clamp(1, 100);
     let count = listens::listen_count(&db, &user.id).unwrap_or(0);
     let profile = rec::profile_for(count as u64);
     // Candidate pool: top co-artist tracks the user has not played.
@@ -876,13 +1295,31 @@ pub async fn recommendations(
     .into_response()
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct WrappedQuery {
+    /// day, week, month (default), year or all.
+    pub period: Option<String>,
+}
+
 /// Year-in-review ("Wrapped") for any period (§11.3): totals, tops,
 /// listening clock (hour × weekday), streak, discovery rate.
+#[utoipa::path(
+    get,
+    path = "/api/v1/users/{name}/wrapped",
+    tag = "stats",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username"), WrappedQuery),
+    responses(
+        (status = 200, description = "Listening recap for the period", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
 pub async fn wrapped(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
+    Query(q): Query<WrappedQuery>,
 ) -> Response {
     let _ = match native_auth(&state, &headers, "read") {
         Ok(u) => u,
@@ -896,7 +1333,7 @@ pub async fn wrapped(
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    let period = q.get("period").map(|p| p.as_str()).unwrap_or("month");
+    let period = q.period.as_deref().unwrap_or("month");
     let (days, all_time): (i64, bool) = match period {
         "day" => (1, false),
         "week" => (7, false),
@@ -1032,6 +1469,18 @@ pub async fn wrapped(
 
 /// Public profile header (SPEC §9.1): identity plus a few headline counts.
 /// No self_only: profiles are visible to any authenticated user.
+#[utoipa::path(
+    get,
+    path = "/api/v1/users/{name}/profile",
+    tag = "users",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username")),
+    responses(
+        (status = 200, description = "Profile header", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
 pub async fn user_profile(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1058,13 +1507,95 @@ pub async fn user_profile(
         .unwrap_or(0);
     Json(serde_json::json!({
         "username": user.username, "display_name": user.display_name,
+        "avatar": user.avatar,
         "created_at": created_at, "scrobble_count": user.scrobble_count,
     }))
     .into_response()
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateProfileBody {
+    pub display_name: Option<String>,
+    /// Absent keeps the current picture; an empty string removes it.
+    pub avatar: Option<String>,
+}
+
+/// Self-service profile edit: display name and optional picture.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/users/{name}/profile",
+    tag = "users",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username")),
+    request_body = UpdateProfileBody,
+    responses(
+        (status = 200, description = "Updated profile", body = serde_json::Value),
+        (status = 400, description = "Invalid display name or picture", body = ProblemDetails),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 403, description = "Not your account", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
+pub async fn update_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<UpdateProfileBody>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "scrobble") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    if let Err(e) = self_only(&caller, &user.id) {
+        return e;
+    }
+    let display_name = match body.display_name.as_deref() {
+        Some(raw) => match normalize_display_name(Some(raw), &user.username) {
+            Ok(n) => Some(n),
+            Err(e) => return ApiError::BadRequest(e).into_problem_response(),
+        },
+        None => None,
+    };
+    let avatar = match body.avatar.as_deref() {
+        Some(raw) if raw.trim().is_empty() => Some(None),
+        Some(raw) => match validate_avatar(Some(raw)) {
+            Ok(picture) => Some(picture),
+            Err(e) => return ApiError::BadRequest(e).into_problem_response(),
+        },
+        None => None,
+    };
+    let avatar_ref = avatar.as_ref().map(|picture| picture.as_deref());
+    match users::update_profile(&db, &user.id, display_name.as_deref(), avatar_ref) {
+        Ok(u) => Json(serde_json::json!({
+            "username": u.username, "display_name": u.display_name, "avatar": u.avatar,
+        }))
+        .into_response(),
+        Err(e) => ApiError::from(e).into_problem_response(),
+    }
+}
+
 /// Current obsessions: heavy rotation over the last 7 days with movement
 /// against the prior 7 days (rank_delta, null = new entry).
+#[utoipa::path(
+    get,
+    path = "/api/v1/users/{name}/obsessions",
+    tag = "stats",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username")),
+    responses(
+        (status = 200, description = "Tracks on repeat this week", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
 pub async fn user_obsessions(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1146,13 +1677,33 @@ pub async fn user_obsessions(
         .into_response()
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct CompareQuery {
+    /// Username to compare taste with.
+    pub with: Option<String>,
+}
+
 /// Taste compatibility between two users (SPEC §10.2): Jaccard similarity
 /// over artist sets plus the shared artists ranked by combined plays.
+#[utoipa::path(
+    get,
+    path = "/api/v1/users/{name}/compare",
+    tag = "social",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username"), CompareQuery),
+    responses(
+        (status = 200, description = "Compatibility score and shared artists", body = serde_json::Value),
+        (status = 400, description = "Missing ?with=", body = ProblemDetails),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 403, description = "Not your account", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
 pub async fn compare_taste(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
+    Query(q): Query<CompareQuery>,
 ) -> Response {
     let caller = match native_auth(&state, &headers, "read") {
         Ok(u) => u,
@@ -1169,7 +1720,7 @@ pub async fn compare_taste(
     if let Err(e) = self_only(&caller, &user.id) {
         return e;
     }
-    let Some(other_name) = q.get("with").cloned().filter(|s| !s.trim().is_empty()) else {
+    let Some(other_name) = q.with.clone().filter(|s| !s.trim().is_empty()) else {
         return ApiError::BadRequest("?with=<username> is required".into()).into_problem_response();
     };
     let other = match users::find_user_by_name(&db, &other_name) {
@@ -1236,6 +1787,19 @@ pub async fn compare_taste(
 }
 
 /// List the caller's personal access tokens (prefixes only, §9.2).
+#[utoipa::path(
+    get,
+    path = "/api/v1/users/{name}/tokens",
+    tag = "tokens",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username")),
+    responses(
+        (status = 200, description = "Active token prefixes", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 403, description = "Not your account", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
 pub async fn list_tokens(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1265,6 +1829,22 @@ pub async fn list_tokens(
 }
 
 /// Revoke a token by id prefix (logout everywhere uses this).
+#[utoipa::path(
+    delete,
+    path = "/api/v1/users/{name}/tokens/{id}",
+    tag = "tokens",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(
+        ("name" = String, Path, description = "Username"),
+        ("id" = String, Path, description = "Token hash prefix")
+    ),
+    responses(
+        (status = 200, description = "Token revoked", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 403, description = "Not your account", body = ProblemDetails),
+        (status = 404, description = "Token not found", body = ProblemDetails)
+    )
+)]
 pub async fn revoke_token(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1291,11 +1871,202 @@ pub async fn revoke_token(
     }
 }
 
+fn normalize_scopes(raw: Option<&str>) -> Result<String, String> {
+    let value = raw.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("*");
+    let mut scopes: Vec<&str> = Vec::new();
+    for scope in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if !matches!(scope, "read" | "scrobble" | "social" | "*") {
+            return Err(
+                "scopes must be a comma-separated subset of read, scrobble, social or *".into(),
+            );
+        }
+        if !scopes.contains(&scope) {
+            scopes.push(scope);
+        }
+    }
+    if scopes.is_empty() {
+        return Err("at least one scope is required".into());
+    }
+    Ok(scopes.join(","))
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateApiKeyBody {
+    /// Human-readable label, e.g. "laptop" or "phone scrobbler".
+    pub label: String,
+    /// Comma-separated scopes: read, scrobble, social or * (default).
+    pub scopes: Option<String>,
+}
+
+/// List active API keys for an account. Secrets are never returned again.
+#[utoipa::path(
+    get,
+    path = "/api/v1/users/{name}/api-keys",
+    tag = "api-keys",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username")),
+    responses(
+        (status = 200, description = "Active API keys", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 403, description = "Not your account", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
+pub async fn list_api_keys(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "read") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    if let Err(e) = self_only(&caller, &user.id) {
+        return e;
+    }
+    let keys = api_keys::list_api_keys(&db, &user.id).unwrap_or_default();
+    Json(serde_json::json!({ "items": keys.iter().map(|k| {
+        serde_json::json!({ "id": k.id, "label": k.label, "prefix": k.prefix,
+            "scopes": k.scopes, "created_at": k.created_at,
+            "last_used_at": k.last_used_at })
+    }).collect::<Vec<_>>() }))
+    .into_response()
+}
+
+/// Create a per-account API key. The plaintext key is returned exactly once.
+#[utoipa::path(
+    post,
+    path = "/api/v1/users/{name}/api-keys",
+    tag = "api-keys",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username")),
+    request_body = CreateApiKeyBody,
+    responses(
+        (status = 201, description = "Key created; `key` is shown only in this response", body = serde_json::Value),
+        (status = 400, description = "Invalid label or scopes", body = ProblemDetails),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 403, description = "Not your account", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
+pub async fn create_api_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<CreateApiKeyBody>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "scrobble") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let label = body.label.trim();
+    if label.is_empty() || label.chars().count() > 60 {
+        return ApiError::BadRequest("label must be 1-60 characters".into())
+            .into_problem_response();
+    }
+    let scopes = match normalize_scopes(body.scopes.as_deref()) {
+        Ok(s) => s,
+        Err(e) => return ApiError::BadRequest(e).into_problem_response(),
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    if let Err(e) = self_only(&caller, &user.id) {
+        return e;
+    }
+    match api_keys::mint_api_key(&db, &user.id, label, &scopes) {
+        Ok((key, row)) => (
+            axum::http::StatusCode::CREATED,
+            Json(serde_json::json!({
+                "id": row.id, "key": key, "prefix": row.prefix, "label": row.label,
+                "scopes": row.scopes, "created_at": row.created_at,
+            })),
+        )
+            .into_response(),
+        Err(e) => ApiError::from(e).into_problem_response(),
+    }
+}
+
+/// Revoke one API key. Existing requests using it start failing immediately.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/users/{name}/api-keys/{id}",
+    tag = "api-keys",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(
+        ("name" = String, Path, description = "Username"),
+        ("id" = String, Path, description = "API key id")
+    ),
+    responses(
+        (status = 200, description = "Key revoked", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 403, description = "Not your account", body = ProblemDetails),
+        (status = 404, description = "Key not found", body = ProblemDetails)
+    )
+)]
+pub async fn revoke_api_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((name, id)): Path<(String, String)>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "scrobble") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    if let Err(e) = self_only(&caller, &user.id) {
+        return e;
+    }
+    match api_keys::revoke_api_key(&db, &user.id, &id) {
+        Ok(true) => Json(serde_json::json!({ "status": "ok" })).into_response(),
+        _ => ApiError::NotFound.into_problem_response(),
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RebuildBody {
+    /// Limit the rebuild to one username; omitted asks for the CLI.
+    pub user: Option<String>,
+}
+
 /// Trigger a stats rebuild (admin only, §13).
+#[utoipa::path(
+    post,
+    path = "/api/v1/admin/rebuild-stats",
+    tag = "admin",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    request_body = RebuildBody,
+    responses(
+        (status = 200, description = "Rebuild result", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 403, description = "Admin role required", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
 pub async fn admin_rebuild(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<HashMap<String, String>>,
+    Json(body): Json<RebuildBody>,
 ) -> Response {
     let caller = match native_auth(&state, &headers, "scrobble") {
         Ok(u) => u,
@@ -1314,7 +2085,7 @@ pub async fn admin_rebuild(
         Ok(db) => db,
         Err(e) => return e.into_problem_response(),
     };
-    if let Some(name) = body.get("user") {
+    if let Some(name) = body.user.as_deref() {
         let user = match users::find_user_by_name(&db, name) {
             Ok(u) => u,
             Err(_) => return ApiError::NotFound.into_problem_response(),
@@ -1328,6 +2099,15 @@ pub async fn admin_rebuild(
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/stream",
+    tag = "stream",
+    params(("topic" = Option<String>, Query, description = "Optional topic prefix, e.g. feed:<user-id>")),
+    responses(
+        (status = 200, description = "Server-sent event stream", content_type = "text/event-stream", body = String)
+    )
+)]
 pub async fn sse_stream(
     State(state): State<AppState>,
     Query(q): Query<HashMap<String, String>>,

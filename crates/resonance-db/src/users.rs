@@ -11,6 +11,7 @@ pub struct UserRow {
     pub id: String,
     pub username: String,
     pub display_name: String,
+    pub avatar: Option<String>,
     pub password_hash: String,
     pub role: String,
     pub scrobble_count: i64,
@@ -28,11 +29,22 @@ pub fn create_user(
     password: &str,
     role: &str,
 ) -> Result<UserRow, DbError> {
+    create_user_with_avatar(conn, username, display_name, password, role, None)
+}
+
+pub fn create_user_with_avatar(
+    conn: &Connection,
+    username: &str,
+    display_name: &str,
+    password: &str,
+    role: &str,
+    avatar: Option<&str>,
+) -> Result<UserRow, DbError> {
     let id = Uuid::now_v7().to_string();
     let hash = auth::hash_password(password).map_err(|e| DbError::Auth(e.to_string()))?;
     match conn.execute(
-        "INSERT INTO users (id, username, display_name, password_hash, role, created_at) VALUES (?1,?2,?3,?4,?5,?6)",
-        params![id, username, display_name, hash, role, now()],
+        "INSERT INTO users (id, username, display_name, avatar, password_hash, role, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![id, username, display_name, avatar, hash, role, now()],
     ) {
         Ok(_) => find_user_by_id(conn, &id),
         Err(rusqlite::Error::SqliteFailure(e, _))
@@ -44,9 +56,31 @@ pub fn create_user(
     }
 }
 
+/// Update the self-service profile fields. `avatar` is a patch: `None`
+/// keeps the current picture, `Some(None)` removes it, `Some(Some(url))`
+/// replaces it.
+pub fn update_profile(
+    conn: &Connection,
+    user_id: &str,
+    display_name: Option<&str>,
+    avatar: Option<Option<&str>>,
+) -> Result<UserRow, DbError> {
+    let current = find_user_by_id(conn, user_id)?;
+    let name = display_name.unwrap_or(&current.display_name);
+    let picture = match avatar {
+        Some(next) => next,
+        None => current.avatar.as_deref(),
+    };
+    conn.execute(
+        "UPDATE users SET display_name = ?1, avatar = ?2 WHERE id = ?3",
+        params![name, picture, user_id],
+    )?;
+    find_user_by_id(conn, user_id)
+}
+
 pub fn find_user_by_id(conn: &Connection, id: &str) -> Result<UserRow, DbError> {
     conn.query_row(
-        "SELECT id, username, display_name, password_hash, role, scrobble_count, phase FROM users WHERE id = ?1",
+        "SELECT id, username, display_name, avatar, password_hash, role, scrobble_count, phase FROM users WHERE id = ?1",
         params![id],
         row_user,
     )
@@ -56,7 +90,7 @@ pub fn find_user_by_id(conn: &Connection, id: &str) -> Result<UserRow, DbError> 
 
 pub fn find_user_by_name(conn: &Connection, username: &str) -> Result<UserRow, DbError> {
     conn.query_row(
-        "SELECT id, username, display_name, password_hash, role, scrobble_count, phase FROM users WHERE username = ?1",
+        "SELECT id, username, display_name, avatar, password_hash, role, scrobble_count, phase FROM users WHERE username = ?1",
         params![username],
         row_user,
     )
@@ -69,10 +103,11 @@ fn row_user(r: &rusqlite::Row) -> Result<UserRow, rusqlite::Error> {
         id: r.get(0)?,
         username: r.get(1)?,
         display_name: r.get(2)?,
-        password_hash: r.get(3)?,
-        role: r.get(4)?,
-        scrobble_count: r.get(5)?,
-        phase: r.get(6)?,
+        avatar: r.get(3)?,
+        password_hash: r.get(4)?,
+        role: r.get(5)?,
+        scrobble_count: r.get(6)?,
+        phase: r.get(7)?,
     })
 }
 
@@ -186,7 +221,11 @@ pub fn create_app_password(
 
 /// Find the md5 verifier for an app password by trying all of a user's rows
 /// (token hashes are salted by randomness, so compare hashes).
-pub fn md5_verifier_for(conn: &Connection, user_id: &str, app_password: &str) -> Result<String, DbError> {
+pub fn md5_verifier_for(
+    conn: &Connection,
+    user_id: &str,
+    app_password: &str,
+) -> Result<String, DbError> {
     let hash = auth::token_hash(app_password);
     conn.query_row(
         "SELECT md5_verifier FROM app_passwords WHERE user_id = ?1 AND token_hash = ?2 AND revoked_at IS NULL",
@@ -198,7 +237,12 @@ pub fn md5_verifier_for(conn: &Connection, user_id: &str, app_password: &str) ->
 }
 
 /// Mint a personal access / ListenBrainz token.
-pub fn mint_pat(conn: &Connection, user_id: &str, label: &str, scopes: &str) -> Result<String, DbError> {
+pub fn mint_pat(
+    conn: &Connection,
+    user_id: &str,
+    label: &str,
+    scopes: &str,
+) -> Result<String, DbError> {
     let token = auth::new_token();
     conn.execute(
         "INSERT INTO personal_access_tokens (token_hash, user_id, label, scopes, created_at) VALUES (?1,?2,?3,?4,?5)",
@@ -264,10 +308,25 @@ mod tests {
         let conn = open(":memory:").unwrap();
         let user = create_user(&conn, "adarsh", "Adarsh", "s3cret", "user").unwrap();
         assert!(create_user(&conn, "Adarsh", "Dup", "x", "user").is_err());
+        assert_eq!(user.avatar, None);
+
+        // Optional profile picture round-trips, and avatar is patchable.
+        let pic = "data:image/jpeg;base64,AAAA";
+        let pictured =
+            create_user_with_avatar(&conn, "pico", "Pico", "s3cret", "user", Some(pic)).unwrap();
+        assert_eq!(pictured.avatar.as_deref(), Some(pic));
+        let renamed = update_profile(&conn, &pictured.id, Some("Pico Jr"), None).unwrap();
+        assert_eq!(renamed.display_name, "Pico Jr");
+        assert_eq!(renamed.avatar.as_deref(), Some(pic));
+        let cleared = update_profile(&conn, &pictured.id, None, Some(None)).unwrap();
+        assert_eq!(cleared.avatar, None);
 
         let token = mint_auth_token(&conn, "key").unwrap();
         // Unapproved tokens cannot be consumed (web auth step pending).
-        assert_eq!(consume_auth_token(&conn, &token), Err(TokenState::Unapproved));
+        assert_eq!(
+            consume_auth_token(&conn, &token),
+            Err(TokenState::Unapproved)
+        );
         approve_auth_token(&conn, &token, &user.id).unwrap();
         let (uid, sk) = consume_auth_token(&conn, &token).unwrap();
         assert_eq!(uid, user.id);
@@ -277,7 +336,10 @@ mod tests {
 
         let pat = mint_pat(&conn, &user.id, "lb", "scrobble").unwrap();
         let (puser, scopes) = user_for_pat(&conn, &pat).unwrap();
-        assert_eq!((puser.as_str(), scopes.as_str()), (user.id.as_str(), "scrobble"));
+        assert_eq!(
+            (puser.as_str(), scopes.as_str()),
+            (user.id.as_str(), "scrobble")
+        );
 
         let pw = create_app_password(&conn, &user.id, "vlc").unwrap();
         assert!(md5_verifier_for(&conn, &user.id, &pw).is_ok());

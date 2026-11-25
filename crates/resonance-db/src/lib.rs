@@ -3,11 +3,12 @@
 //! The SQL avoids Postgres-only constructs so the same statements run on
 //! Postgres in the Community/Public profiles.
 
+pub mod api_keys;
 pub mod listens;
 pub mod oauth;
 pub mod schema;
-pub mod stats;
 pub mod social;
+pub mod stats;
 pub mod users;
 
 use rusqlite::Connection;
@@ -30,7 +31,34 @@ pub fn open(path: &str) -> Result<Connection, DbError> {
     let conn = Connection::open(path)?;
     conn.execute_batch("PRAGMA foreign_keys = ON")?;
     conn.execute_batch(schema::SCHEMA_SQL)?;
+    migrate(&conn)?;
     Ok(conn)
+}
+
+/// Additive migrations for databases created before a column existed.
+/// `SCHEMA_SQL` only runs `CREATE TABLE IF NOT EXISTS`, so new columns must
+/// be backfilled here. Every step is idempotent.
+fn migrate(conn: &Connection) -> Result<(), DbError> {
+    add_column_if_missing(conn, "users", "avatar", "TEXT")?;
+    Ok(())
+}
+
+fn add_column_if_missing(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    ty: &str,
+) -> Result<(), DbError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|name| name == column);
+    drop(stmt);
+    if !exists {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

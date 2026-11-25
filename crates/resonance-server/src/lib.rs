@@ -11,6 +11,7 @@ pub mod metadata;
 pub mod ratelimit;
 pub mod native;
 pub mod oauth;
+pub mod openapi;
 pub mod portability;
 pub mod sse;
 pub mod state;
@@ -50,6 +51,9 @@ pub fn router(state: AppState) -> Router {
             post(listenbrainz::feedback),
         )
         // Native v1 (§4.4)
+        .route("/api/v1/setup", get(native::setup))
+        .route("/api/v1/openapi.json", get(openapi::spec))
+        .route("/docs", get(openapi::scalar_docs))
         .route("/api/v1/users", post(native::register))
         .route("/api/v1/session/login", post(native::login))
         .route(
@@ -59,6 +63,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/users/{name}/tokens/{id}",
             delete(native::revoke_token),
+        )
+        .route(
+            "/api/v1/users/{name}/api-keys",
+            get(native::list_api_keys).post(native::create_api_key),
+        )
+        .route(
+            "/api/v1/users/{name}/api-keys/{id}",
+            delete(native::revoke_api_key),
         )
         .route("/api/v1/admin/rebuild-stats", post(native::admin_rebuild))
         .route("/api/v1/auth/approve", post(native::approve_token))
@@ -153,7 +165,10 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/users/{name}/compare",
             get(native::compare_taste),
         )
-        .route("/api/v1/users/{name}/profile", get(native::user_profile))
+        .route(
+            "/api/v1/users/{name}/profile",
+            get(native::user_profile).patch(native::update_profile),
+        )
         .route(
             "/api/v1/users/{name}/obsessions",
             get(native::user_obsessions),

@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS users (
     id            TEXT PRIMARY KEY,
     username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
     display_name  TEXT NOT NULL,
+    avatar        TEXT,
     password_hash TEXT NOT NULL,
     email         TEXT,
     country       TEXT,
@@ -65,6 +66,19 @@ CREATE TABLE IF NOT EXISTS personal_access_tokens (
     created_at INTEGER NOT NULL,
     revoked_at INTEGER
 );
+
+CREATE TABLE IF NOT EXISTS api_keys (
+    id           TEXT PRIMARY KEY,
+    user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    label        TEXT NOT NULL,
+    prefix       TEXT NOT NULL,
+    key_hash     TEXT NOT NULL UNIQUE,
+    scopes       TEXT NOT NULL DEFAULT '*',
+    created_at   INTEGER NOT NULL,
+    last_used_at INTEGER,
+    revoked_at   INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id);
 
 CREATE TABLE IF NOT EXISTS listens (
     id            TEXT PRIMARY KEY,

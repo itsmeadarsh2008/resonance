@@ -10,6 +10,16 @@ use thiserror::Error;
 
 use resonance_core::error::LastFmError;
 
+/// RFC 9457 problem document returned by the native API.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct ProblemDetails {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub title: String,
+    pub status: u16,
+    pub detail: String,
+}
+
 #[derive(Debug, Error)]
 pub enum ApiError {
     #[error("internal error")]

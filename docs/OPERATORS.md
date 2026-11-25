@@ -17,6 +17,22 @@ The first user becomes admin. Point scrobblers at `http://host:4040`:
   client — app-password management endpoints TBD, use PATs meanwhile)
 - ListenBrainz clients → `/1/` with `Authorization: Token <PAT>`
 
+## API keys & docs
+
+The generated OpenAPI document is at `http://host:4040/api/v1/openapi.json`
+and the Swagger UI at `http://host:4040/docs`.
+
+Mint a per-account key (shown once, stored hashed), then use it as
+`Authorization: Bearer` or `X-API-Key`:
+
+```sh
+curl -s /api/v1/users/<u>/api-keys -H "Authorization: Bearer <PAT>" \
+  -d '{"label":"laptop","scopes":"*"}'
+curl -s /api/v1/users/<u>/profile -H "X-API-Key: rk_..."
+curl -s /api/v1/users/<u>/api-keys -H "Authorization: Bearer <PAT>"
+curl -s -X DELETE /api/v1/users/<u>/api-keys/<id> -H "Authorization: Bearer <PAT>"
+```
+
 ## Backups
 
 SQLite file + nothing else:

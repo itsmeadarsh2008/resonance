@@ -28,3 +28,4 @@ tokio-stream = { workspace = true }
 async-trait = { workspace = true }
 time = { workspace = true }
 serde_urlencoded = { workspace = true }
+utoipa = { workspace = true }
