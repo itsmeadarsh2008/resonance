@@ -11,6 +11,7 @@ import { AppearanceProvider, useAppearance } from "@/components/appearance";
 import { AuthProvider, useAuth } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
 import { SiteBackground } from "@/components/site-background";
+import { UserAvatar } from "@/components/user-avatar";
 
 const LINKS = [
   { href: "/dashboard", label: "Dashboard", icon: IconLayoutDashboard },
@@ -77,11 +78,11 @@ function Shell({ children }: { children: ReactNode }) {
                 aria-label="Your profile"
                 title={session.username}
               >
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
-                  src="/avatar.jpg"
-                  alt={`${session.username} profile image`}
-                  className="size-10 rounded-lg object-cover"
+                <UserAvatar
+                  name={session.displayName || session.username}
+                  avatar={session.avatar}
+                  className="size-10 rounded-lg after:rounded-lg"
+                  fallbackClassName="rounded-lg bg-muted text-xs"
                 />
               </Link>
               <Button
@@ -110,21 +111,21 @@ function Shell({ children }: { children: ReactNode }) {
         </div>
       </aside>
 
-      <main className="relative z-10 px-4 py-6 pb-24 md:ml-14 md:pb-6 md:pl-4">
-        <div id="content-column" className={cn("max-w-5xl", alignCls)}>
+      <main className="relative z-10 min-w-0 px-3 py-4 pb-24 sm:px-4 sm:py-6 md:ml-14 md:pb-6 md:pl-4">
+        <div id="content-column" className={cn("mx-auto w-full min-w-0 max-w-5xl", alignCls)}>
           {children}
         </div>
       </main>
 
       {/* Bottom tab bar on small screens */}
-      <nav className="glass-bar fixed inset-x-0 bottom-0 z-40 flex items-center justify-around border-t px-2 py-2 md:hidden">
+      <nav aria-label="Main navigation" className="glass-bar fixed inset-x-0 bottom-0 z-40 flex items-center justify-around gap-0 overflow-x-auto border-t bg-background/95 px-1 py-2 backdrop-blur-xl md:hidden">
         {LINKS.map(({ href, label, icon: Icon }) => (
           <Link
             key={href}
             href={href}
             aria-label={label}
             className={cn(
-              "flex size-10 items-center justify-center rounded-lg",
+              "flex size-9 shrink-0 items-center justify-center rounded-lg",
               pathname === href ? "bg-primary text-primary-foreground" : "text-muted-foreground",
             )}
           >

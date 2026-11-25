@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Obsessions } from "@/components/obsessions";
 import { TrackText } from "@/components/track-text";
+import { UserAvatar } from "@/components/user-avatar";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -139,7 +140,12 @@ function FeatureCard({
     <div className="relative overflow-hidden rounded-lg border bg-muted">
       {image ? (
         // eslint-disable-next-line @next/next/no-img-element
-        <img src={image} alt={title} className="aspect-square w-full object-cover" loading="lazy" />
+        <img
+          src={image}
+          alt={title}
+          className="aspect-square w-full object-cover"
+          fetchPriority="high"
+        />
       ) : (
         <div className="flex aspect-square w-full items-center justify-center font-mono text-4xl font-bold text-muted-foreground">
           {fallback}
@@ -159,6 +165,7 @@ export default function DashboardPage() {
   const { session } = useAuth();
   const router = useRouter();
   const [period, setPeriod] = useState<Period>("month");
+  const [showAllStats, setShowAllStats] = useState(false);
 
   useEffect(() => {
     if (session === null) router.replace("/login");
@@ -219,8 +226,8 @@ export default function DashboardPage() {
       [String(w.total_plays), "Plays"],
       [String(w.minutes), "Minutes"],
       [String(w.total_tracks), "Tracks"],
-      [String(w.total_albums), "Albums"],
       [String(w.total_artists), "Artists"],
+      [String(w.total_albums), "Albums"],
       [String(w.days_active), "Days Active"],
       [String(w.avg_daily_plays), "Avg. Daily Plays"],
       [String(w.longest_streak), "Longest Streak"],
@@ -240,22 +247,46 @@ export default function DashboardPage() {
   const topArtist = wrapped.data?.top_artists[0];
 
   return (
-    <div className="flex flex-col gap-8">
-      <div className="flex items-center gap-4">
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img
-          src="/avatar.jpg"
-          alt={`${session.username} profile image`}
-          className="size-16 shrink-0 rounded-md object-cover"
+    <div className="flex min-w-0 flex-col gap-6 sm:gap-8">
+      <div className="flex min-w-0 items-center gap-3 sm:gap-4">
+        <UserAvatar
+          name={session.displayName || session.username}
+          avatar={session.avatar}
+          className="size-12 shrink-0 sm:size-16"
+          fallbackClassName="text-lg font-bold sm:text-xl"
         />
         <div className="min-w-0">
           <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">
             {period === "all" ? "All time stats" : `This ${period}`}
           </p>
-          <h1 className="truncate font-heading text-2xl font-bold md:text-3xl">
-            Good to see you, {session.username}
+          <h1 className="truncate font-heading text-xl font-bold sm:text-2xl md:text-3xl">
+            Good to see you, {session.displayName || session.username}
           </h1>
         </div>
+      </div>
+
+      <div className="w-full overflow-x-auto">
+        <ToggleGroup
+          className="mx-auto"
+          size="sm"
+          spacing={1}
+          value={[period]}
+          onValueChange={(v) => {
+            if (v[0]) setPeriod(v[0] as Period);
+          }}
+          aria-label="Stats period"
+        >
+          {PERIODS.map((p) => (
+            <ToggleGroupItem
+              key={p.value}
+              value={p.value}
+              aria-label={p.label}
+              className="px-1"
+            >
+              {p.label.toUpperCase()}
+            </ToggleGroupItem>
+          ))}
+        </ToggleGroup>
       </div>
 
       {np && (
@@ -271,6 +302,7 @@ export default function DashboardPage() {
                 src={art[artKey(np.artist, np.track, np.album)]!.cover!.url}
                 alt={`${np.album ?? np.track} cover`}
                 className="size-16 shrink-0 rounded-md object-cover"
+                fetchPriority="high"
               />
             ) : (
               <span className="size-16 shrink-0 rounded-md bg-muted" />
@@ -295,8 +327,8 @@ export default function DashboardPage() {
         </Card>
       )}
 
-      <div className="grid gap-8 lg:grid-cols-2">
-        <div>
+      <div className="contents lg:grid lg:min-w-0 lg:grid-cols-2 lg:gap-8">
+        <div className="order-1 min-w-0 lg:order-none">
           <h2 className="mb-4 text-xs font-medium uppercase tracking-widest text-muted-foreground">
             Stats
           </h2>
@@ -307,17 +339,31 @@ export default function DashboardPage() {
               <Skeleton className="h-6 w-2/3" />
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-x-10 gap-y-3 sm:grid-cols-2">
-              {stats.map(([value, label]) => (
-                <div key={label} className="flex items-baseline gap-2">
-                  <span className="font-mono text-xl font-bold tabular-nums">{value}</span>
-                  <span className="text-sm text-muted-foreground">{label}</span>
+            <div className="grid grid-cols-2 gap-x-4 gap-y-4 sm:gap-x-10">
+              {stats.map(([value, label], index) => (
+                <div
+                  key={label}
+                  className={`${index >= 4 && !showAllStats ? "hidden sm:flex" : "flex"} min-w-0 flex-col gap-0.5`}
+                >
+                  <span className="font-mono text-xl font-bold tabular-nums sm:text-2xl">{value}</span>
+                  <span className="text-xs text-muted-foreground sm:text-sm">{label}</span>
                 </div>
               ))}
             </div>
           )}
+          {stats.length > 4 && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="mt-2 px-0 sm:hidden"
+              aria-expanded={showAllStats}
+              onClick={() => setShowAllStats((shown) => !shown)}
+            >
+              {showAllStats ? "Show fewer stats" : "Show all stats"}
+            </Button>
+          )}
         </div>
-        <div>
+        <div className="order-3 min-w-0 lg:order-none">
           <h2 className="mb-4 text-xs font-medium uppercase tracking-widest text-muted-foreground">
             Activity
           </h2>
@@ -333,24 +379,8 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      <div className="flex justify-center">
-        <ToggleGroup
-          value={[period]}
-          onValueChange={(v) => {
-            if (v[0]) setPeriod(v[0] as Period);
-          }}
-          aria-label="Stats period"
-        >
-          {PERIODS.map((p) => (
-            <ToggleGroupItem key={p.value} value={p.value} aria-label={p.label}>
-              {p.label.toUpperCase()}
-            </ToggleGroupItem>
-          ))}
-        </ToggleGroup>
-      </div>
-
-      <div className="grid gap-8 md:grid-cols-2 xl:grid-cols-3">
-        <div>
+      <div className="order-2 grid min-w-0 grid-cols-2 gap-x-4 gap-y-7 sm:gap-6 md:grid-cols-2 xl:grid-cols-3 xl:gap-8 lg:order-none">
+        <div className="min-w-0">
           <h2 className="mb-4 text-xs font-medium uppercase tracking-widest text-muted-foreground">
             Top artists
           </h2>
@@ -385,7 +415,7 @@ export default function DashboardPage() {
           </ol>
         </div>
 
-        <div>
+        <div className="min-w-0">
           <h2 className="mb-4 text-xs font-medium uppercase tracking-widest text-muted-foreground">
             Top albums
           </h2>
@@ -428,7 +458,7 @@ export default function DashboardPage() {
           </ol>
         </div>
 
-        <div className="md:col-span-2 xl:col-span-1">
+        <div className="col-span-2 min-w-0 md:col-span-2 xl:col-span-1">
           <h2 className="mb-4 text-xs font-medium uppercase tracking-widest text-muted-foreground">
             Top tracks
           </h2>
@@ -467,7 +497,7 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      <div>
+      <div className="order-4 lg:order-none">
         <h2 className="mb-4 text-xs font-medium uppercase tracking-widest text-muted-foreground">
           Current obsessions
         </h2>
@@ -482,7 +512,7 @@ export default function DashboardPage() {
         </Card>
       </div>
 
-      <Card>
+      <Card className="order-5 lg:order-none">
         <CardHeader>
           <CardTitle>Listening clock</CardTitle>
           <CardDescription>Plays by hour and weekday</CardDescription>
@@ -496,7 +526,7 @@ export default function DashboardPage() {
         </CardContent>
       </Card>
 
-      <Card>
+      <Card className="order-6 lg:order-none">
         <CardHeader>
           <CardTitle>
             <Link className="underline-offset-4 hover:underline" href="/history">

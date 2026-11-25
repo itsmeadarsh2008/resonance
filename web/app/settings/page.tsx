@@ -1,16 +1,18 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
-import { api } from "@/lib/api";
+import { API_BASE, api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { fileToAvatarDataUrl } from "@/lib/avatar";
 import { useApi } from "@/lib/use-api";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { UserAvatar } from "@/components/user-avatar";
 import { useAppearance, type Align, type FontProvider } from "@/components/appearance";
 
 interface Rule {
@@ -23,8 +25,17 @@ interface Rule {
   enabled: boolean;
 }
 
+interface ApiKey {
+  id: string;
+  label: string;
+  prefix: string;
+  scopes: string;
+  created_at: number;
+  last_used_at: number | null;
+}
+
 export default function SettingsPage() {
-  const { session } = useAuth();
+  const { session, updateSession } = useAuth();
   const router = useRouter();
   const [ruleName, setRuleName] = useState("strip-remaster");
   const [pattern, setPattern] = useState("(?i)\\s*remaster.*$");
@@ -38,6 +49,24 @@ export default function SettingsPage() {
   const [bgDraft, setBgDraft] = useState("");
   const [bgNote, setBgNote] = useState<string | null>(null);
   const [bgBusy, setBgBusy] = useState(false);
+  const [displayDraft, setDisplayDraft] = useState("");
+  const [avatarDraft, setAvatarDraft] = useState<string | null>(null);
+  const [avatarError, setAvatarError] = useState<string | null>(null);
+  const [avatarBusy, setAvatarBusy] = useState(false);
+  const [profileNote, setProfileNote] = useState<string | null>(null);
+  const [profileBusy, setProfileBusy] = useState(false);
+  const [apiKeyLabel, setApiKeyLabel] = useState("");
+  const [newApiKey, setNewApiKey] = useState<string | null>(null);
+  const [apiKeyNote, setApiKeyNote] = useState<string | null>(null);
+  const avatarInput = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (session?.displayName != null) setDisplayDraft(session.displayName);
+  }, [session?.displayName]);
+
+  useEffect(() => {
+    setAvatarDraft(session?.avatar ?? null);
+  }, [session?.avatar]);
 
   useEffect(() => {
     if (session === null) router.replace("/login");
@@ -51,6 +80,7 @@ export default function SettingsPage() {
   const tokens = useApi<{ items: { id: string; label: string; scopes: string }[] }>(
     session ? `${base}/tokens` : null,
   );
+  const apiKeys = useApi<{ items: ApiKey[] }>(session ? `${base}/api-keys` : null);
 
   if (!session) return null;
 
@@ -88,6 +118,43 @@ export default function SettingsPage() {
   async function revokeToken(id: string) {
     await api(`${base}/tokens/${id}`, session!.token, { method: "DELETE" });
     tokens.reload();
+  }
+
+  async function createApiKey() {
+    if (!session || !apiKeyLabel.trim()) return;
+    setApiKeyNote(null);
+    try {
+      const res = await api<{ key: string }>(`${base}/api-keys`, session.token, {
+        method: "POST",
+        body: JSON.stringify({ label: apiKeyLabel.trim(), scopes: "*" }),
+      });
+      setNewApiKey(res.key);
+      setApiKeyLabel("");
+      apiKeys.reload();
+    } catch (err) {
+      setApiKeyNote(err instanceof Error ? err.message : "Could not create API key.");
+    }
+  }
+
+  async function revokeApiKey(id: string) {
+    if (!session) return;
+    setApiKeyNote(null);
+    try {
+      await api(`${base}/api-keys/${id}`, session.token, { method: "DELETE" });
+      apiKeys.reload();
+    } catch (err) {
+      setApiKeyNote(err instanceof Error ? err.message : "Could not revoke API key.");
+    }
+  }
+
+  async function copyApiKey() {
+    if (!newApiKey) return;
+    try {
+      await navigator.clipboard.writeText(newApiKey);
+      setApiKeyNote("Copied to clipboard.");
+    } catch {
+      setApiKeyNote("Copy failed — select the key manually.");
+    }
   }
 
   async function submitFont() {
@@ -144,6 +211,44 @@ export default function SettingsPage() {
     }
   }
 
+  async function pickProfileAvatar(file: File | undefined) {
+    if (!file) return;
+    setAvatarBusy(true);
+    setAvatarError(null);
+    setProfileNote(null);
+    try {
+      setAvatarDraft(await fileToAvatarDataUrl(file));
+    } catch (err) {
+      setAvatarError(err instanceof Error ? err.message : "Could not read that image.");
+    } finally {
+      setAvatarBusy(false);
+    }
+  }
+
+  async function saveProfile() {
+    if (!session) return;
+    setProfileBusy(true);
+    setProfileNote(null);
+    try {
+      const body: { display_name: string; avatar?: string } = {
+        display_name: displayDraft.trim(),
+      };
+      // Only send the picture when it changed (data URLs are sizeable).
+      if (avatarDraft !== session.avatar) body.avatar = avatarDraft ?? "";
+      const updated = await api<{ display_name: string; avatar: string | null }>(
+        `/api/v1/users/${session.username}/profile`,
+        session.token,
+        { method: "PATCH", body: JSON.stringify(body) },
+      );
+      updateSession({ displayName: updated.display_name, avatar: updated.avatar });
+      setProfileNote("Profile updated.");
+    } catch (err) {
+      setProfileNote(err instanceof Error ? err.message : "Could not update profile.");
+    } finally {
+      setProfileBusy(false);
+    }
+  }
+
   const hasBackdrop =
     appearance.settings.backgroundUrl != null ||
     appearance.settings.backgroundVideoId != null;
@@ -154,6 +259,82 @@ export default function SettingsPage() {
         <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">Customize</p>
         <h1 className="font-heading text-2xl font-bold">Settings</h1>
       </div>
+      <Card>
+        <CardHeader>
+          <CardTitle>Profile</CardTitle>
+          <CardDescription>
+            How you appear in the rail, on your dashboard and to friends.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-4">
+          <div className="flex items-center gap-4">
+            <UserAvatar
+              name={displayDraft.trim() || session.username}
+              avatar={avatarDraft}
+              className="size-16"
+              fallbackClassName="text-xl font-bold"
+            />
+            <div className="flex min-w-0 flex-col gap-1">
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={avatarBusy}
+                  onClick={() => avatarInput.current?.click()}
+                >
+                  {avatarBusy ? "Reading…" : avatarDraft ? "Change picture" : "Add picture"}
+                </Button>
+                {avatarDraft && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      setAvatarDraft(null);
+                      setAvatarError(null);
+                      setProfileNote(null);
+                    }}
+                  >
+                    Remove
+                  </Button>
+                )}
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Optional. Cropped square and shrunk before it leaves this browser.
+              </p>
+              {avatarError && <p className="text-xs text-destructive">{avatarError}</p>}
+            </div>
+            <input
+              ref={avatarInput}
+              type="file"
+              accept="image/*"
+              className="sr-only"
+              onChange={(e) => {
+                pickProfileAvatar(e.target.files?.[0]);
+                e.target.value = "";
+              }}
+            />
+          </div>
+          <Field>
+            <FieldLabel htmlFor="profile-display-name">Display name</FieldLabel>
+            <Input
+              id="profile-display-name"
+              value={displayDraft}
+              maxLength={60}
+              placeholder={session.username}
+              onChange={(e) => {
+                setDisplayDraft(e.target.value);
+                setProfileNote(null);
+              }}
+            />
+          </Field>
+          <div className="flex flex-wrap items-center gap-3">
+            <Button onClick={saveProfile} disabled={profileBusy || avatarBusy}>
+              {profileBusy ? "Saving…" : "Save profile"}
+            </Button>
+            {profileNote && <p className="text-sm text-muted-foreground">{profileNote}</p>}
+          </div>
+        </CardContent>
+      </Card>
       <Card>
         <CardHeader>
           <CardTitle>Appearance</CardTitle>
@@ -390,6 +571,64 @@ export default function SettingsPage() {
               </Button>
             </div>
           ))}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>API keys</CardTitle>
+          <CardDescription>
+            Per-account credentials for scripts and API clients. Send them as{" "}
+            <code className="font-mono text-xs">Authorization: Bearer …</code> or{" "}
+            <code className="font-mono text-xs">X-API-Key: …</code>.{" "}
+            <a className="underline" href={`${API_BASE}/docs`} target="_blank" rel="noreferrer">
+              Open API reference
+            </a>
+            .
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-3 text-sm">
+          {apiKeys.data?.items.length ? (
+            <div className="flex flex-col gap-1">
+              {apiKeys.data.items.map((k) => (
+                <div key={k.id} className="flex items-center justify-between gap-3">
+                  <span className="min-w-0 truncate font-mono text-xs">
+                    {k.label} · {k.prefix}… · {k.scopes}
+                  </span>
+                  <Button variant="ghost" size="sm" onClick={() => revokeApiKey(k.id)}>
+                    Revoke
+                  </Button>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="text-muted-foreground">No API keys yet.</p>
+          )}
+          <Field orientation="horizontal">
+            <Input
+              placeholder="Label, e.g. laptop"
+              value={apiKeyLabel}
+              onChange={(e) => setApiKeyLabel(e.target.value)}
+              aria-label="API key label"
+            />
+            <Button onClick={createApiKey} disabled={!apiKeyLabel.trim()}>
+              Create
+            </Button>
+          </Field>
+          {newApiKey && (
+            <div className="flex flex-col gap-2 rounded-md border border-border p-3">
+              <p className="text-xs text-muted-foreground">
+                Copy this key now — it is shown only once.
+              </p>
+              <div className="flex items-center gap-2">
+                <code className="min-w-0 flex-1 truncate font-mono text-xs">{newApiKey}</code>
+                <Button variant="outline" size="sm" onClick={copyApiKey}>
+                  Copy
+                </Button>
+              </div>
+            </div>
+          )}
+          {apiKeyNote && <p className="text-xs text-muted-foreground">{apiKeyNote}</p>}
         </CardContent>
       </Card>
     </div>

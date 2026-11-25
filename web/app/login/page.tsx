@@ -15,25 +15,32 @@ export default function LoginPage() {
   const router = useRouter();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
-  const [invalid, setInvalid] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
-    setInvalid(false);
+    setError(null);
     try {
       await login(username.trim(), password);
       router.replace("/dashboard");
-    } catch {
-      setInvalid(true);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "";
+      setError(
+        message === "unauthorized" || message === "invalid username or password"
+          ? "Wrong username or password."
+          : message && message !== "Failed to fetch"
+            ? message
+            : "Could not reach the server. Is it running?",
+      );
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <div className="mx-auto max-w-sm py-16">
+    <div className="mx-auto w-full max-w-sm px-3 py-8 sm:px-4 sm:py-16">
       <Card>
         <CardHeader>
           <CardTitle>Sign in</CardTitle>
@@ -42,18 +49,19 @@ export default function LoginPage() {
         <CardContent>
           <form onSubmit={submit}>
             <FieldGroup>
-              <Field data-invalid={invalid || undefined}>
+              <Field data-invalid={!!error || undefined}>
                 <FieldLabel htmlFor="username">Username</FieldLabel>
                 <Input
                   id="username"
                   autoComplete="username"
+                  autoFocus
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   required
-                  aria-invalid={invalid}
+                  aria-invalid={!!error}
                 />
               </Field>
-              <Field data-invalid={invalid || undefined}>
+              <Field data-invalid={!!error || undefined}>
                 <FieldLabel htmlFor="password">Password</FieldLabel>
                 <Input
                   id="password"
@@ -62,12 +70,12 @@ export default function LoginPage() {
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   required
-                  aria-invalid={invalid}
+                  aria-invalid={!!error}
                 />
-                {invalid && <FieldError>Wrong username or password.</FieldError>}
+                {error && <FieldError>{error}</FieldError>}
               </Field>
               <Field>
-                <Button type="submit" disabled={busy}>
+                <Button type="submit" disabled={busy || !username.trim() || !password}>
                   {busy ? "Signing in…" : "Sign in"}
                 </Button>
                 <FieldDescription>

@@ -12,12 +12,14 @@ import { useApi } from "@/lib/use-api";
 import { useArtworks } from "@/lib/use-artwork";
 import { Obsessions } from "@/components/obsessions";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { UserAvatar } from "@/components/user-avatar";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 
 interface Profile {
   username: string;
   display_name: string;
+  avatar: string | null;
   created_at: number;
   scrobble_count: number;
 }
@@ -87,20 +89,12 @@ export default function ProfilePage() {
   return (
     <div className="flex flex-col gap-8">
       <div className="flex items-center gap-4">
-        {isSelf ? (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img
-            src="/avatar.jpg"
-            alt={`${username} profile image`}
-            className="size-16 shrink-0 rounded-md object-cover"
-          />
-        ) : (
-          <Avatar className="size-16 rounded-md">
-            <AvatarFallback className="rounded-md text-xl font-bold">
-              {initials(username)}
-            </AvatarFallback>
-          </Avatar>
-        )}
+        <UserAvatar
+          name={p?.display_name ?? username}
+          avatar={p?.avatar}
+          className="size-16"
+          fallbackClassName="text-xl font-bold"
+        />
         <div className="min-w-0">
           <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">
             Profile
