@@ -89,42 +89,63 @@ async fn deezer_artist_picture(artist: &str) -> Option<Artwork> {
 }
 
 async fn track_cover(artist: &str, track: &str, album: Option<&str>) -> Option<Artwork> {
+    // Deezer first with the full credit, then the headliner alone
+    // (verbatim multi-artist credits match nothing on most providers),
+    // finally the headliner with the tag-stripped title.
+    let primary = primary_artist(artist);
+    let short = short_title(track);
     let dz = Deezer;
-    if let Ok(hits) = dz
-        .search(&SearchQuery {
-            artist: artist.into(),
-            track: track.into(),
-            album: album.map(|s| s.into()),
-            limit: 5,
-        })
-        .await
-    {
-        let al = artist.to_lowercase();
-        let hit = hits.into_iter().find(|c| {
-            c.artist.to_lowercase().contains(&al) || al.contains(&c.artist.to_lowercase())
-        });
-        if let Some(c) = hit {
-            if let Some(url) = c.cover_url {
-                return Some(Artwork {
-                    url,
-                    source: "deezer".into(),
-                    attribution: c.attribution,
-                });
+    let mut queries = vec![
+        (artist.to_string(), track.to_string()),
+        (primary.clone(), track.to_string()),
+    ];
+    if short != track {
+        queries.push((primary.clone(), short.clone()));
+    }
+    queries.dedup();
+    for (who, what) in queries {
+        if let Ok(hits) = dz
+            .search(&SearchQuery {
+                artist: who,
+                track: what,
+                album: album.map(|s| s.into()),
+                limit: 5,
+            })
+            .await
+        {
+            let hit = hits
+                .into_iter()
+                .find(|c| same_artist(artist, &c.artist));
+            if let Some(c) = hit {
+                if let Some(url) = c.cover_url {
+                    return Some(Artwork {
+                        url,
+                        source: "deezer".into(),
+                        attribution: c.attribution,
+                    });
+                }
             }
         }
     }
-    // iTunes search is fuzzy: try the full title first, then once more with
-    // a trailing "(...)" / "[...]" suffix stripped ("Silver (2001 Remaster)"
-    // otherwise matches everyone else's remasters and fails the artist check).
-    let mut attempts = vec![track.to_string()];
-    if let Some(stripped) = strip_trailing_suffix(track) {
-        attempts.push(stripped);
+    // iTunes search is fuzzy: full credit first, then progressively
+    // shorter title/headliner combinations. The artist-match guard below
+    // still rejects wrong-artist hits, so extra attempts only add recall.
+    let mut attempts = vec![(artist.to_string(), track.to_string())];
+    if short != track {
+        attempts.push((artist.to_string(), short.clone()));
     }
+    if primary != artist {
+        attempts.push((primary.clone(), track.to_string()));
+        if short != track {
+            attempts.push((primary, short.clone()));
+        }
+    }
+    attempts.dedup();
     let it = Itunes;
-    for attempt in attempts {
+    for (who, attempt) in attempts {
         if let Ok(hits) = it
             .search(&SearchQuery {
-                artist: artist.into(),
+                artist: who,
                 track: attempt,
                 album: album.map(|s| s.into()),
                 limit: 5,
@@ -134,10 +155,7 @@ async fn track_cover(artist: &str, track: &str, album: Option<&str>) -> Option<A
             // Same artist-match rule as the Deezer branch: a cover from the
             // wrong artist is worse than no cover (iTunes search is fuzzy and
             // the first hit is often unrelated, e.g. "Ride Silver" -> Morcheeba).
-            let al = artist.to_lowercase();
-            let hit = hits.into_iter().find(|c| {
-                c.artist.to_lowercase().contains(&al) || al.contains(&c.artist.to_lowercase())
-            });
+            let hit = hits.into_iter().find(|c| same_artist(artist, &c.artist));
             if let Some(c) = hit {
                 if let Some(url) = c.cover_url {
                     return Some(Artwork {
@@ -153,6 +171,85 @@ async fn track_cover(artist: &str, track: &str, album: Option<&str>) -> Option<A
     // the regional and ranking gaps iTunes leaves (e.g. Indian catalog,
     // short generic titles drowned by other artists).
     caa_cover(artist, Some(track), album).await
+}
+
+/// Lowercase + diacritic-folded, for comparing provider spellings against
+/// scrobbled ones ("Elley Duhé" vs "elley duhe"). Hand-rolled Latin map so
+/// this crate gains no new dependency for one comparison.
+fn norm(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
+            'ç' | 'ć' | 'č' | 'ĉ' | 'ċ' => 'c',
+            'ď' | 'đ' => 'd',
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+            'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+            'ĥ' | 'ħ' => 'h',
+            'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+            'ĵ' => 'j',
+            'ķ' => 'k',
+            'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => 'l',
+            'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
+            'ŕ' | 'ŗ' | 'ř' => 'r',
+            'ś' | 'ŝ' | 'ş' | 'š' | 'ș' | 'ß' => 's',
+            'ţ' | 'ť' | 'ŧ' | 'ț' => 't',
+            'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+            'ŵ' => 'w',
+            'ý' | 'ÿ' | 'ŷ' => 'y',
+            'ź' | 'ż' | 'ž' => 'z',
+            'æ' => 'a',
+            'œ' => 'o',
+            c => c,
+        })
+        .collect()
+}
+
+/// Same-artist check with normalization: a cover from the wrong artist is
+/// worse than no cover, but "Elley Duhé" and "elley duhe" are the same.
+fn same_artist(credit: &str, candidate: &str) -> bool {
+    let a = norm(credit);
+    let b = norm(candidate);
+    b.contains(&*a) || a.contains(&*b)
+}
+
+/// First/primary artist of a multi-artist credit ("A, B & C" -> "A").
+/// Providers match the headliner far better than the full credit string.
+fn primary_artist(artist: &str) -> String {
+    let lower = artist.to_lowercase();
+    let mut cut = artist.len();
+    for sep in [",", "&", "/", ";"] {
+        if let Some(i) = artist.find(sep) {
+            cut = cut.min(i);
+        }
+    }
+    for word in [" feat", " ft ", " vs ", " with ", " pres"] {
+        if let Some(i) = lower.find(word) {
+            cut = cut.min(i);
+        }
+    }
+    let head = artist[..cut].trim();
+    if head.is_empty() {
+        artist.trim().to_string()
+    } else {
+        head.to_string()
+    }
+}
+
+/// Strip a trailing " - ..." version tag ("Song - GTA Online Tape" ->
+/// "Song"). Only used as a last-resort query variant; the guard still
+/// rejects wrong-artist hits.
+fn strip_hyphen_suffix(track: &str) -> Option<String> {
+    let (head, _) = track.split_once(" - ")?;
+    let head = head.trim_end();
+    if head.is_empty() { None } else { Some(head.to_string()) }
+}
+
+/// Shortest query-safe form: paren/bracket suffix off, then " - ..." tag.
+fn short_title(track: &str) -> String {
+    let t = strip_trailing_suffix(track).unwrap_or_else(|| track.to_string());
+    strip_hyphen_suffix(&t).unwrap_or(t)
 }
 
 /// Strip one trailing " (...)" or " [...]" suffix, if present.
@@ -282,16 +379,18 @@ async fn caa_cover(artist: &str, track: Option<&str>, album: Option<&str>) -> Op
         .map(|a| strip_trailing_suffix(a).unwrap_or_else(|| a.to_string()))
         .filter(|a| !a.is_empty());
     // Prefer the album-scoped release lookup; fall back to the recording's
-    // first release. Suffixes are stripped: MB titles rarely carry them.
+    // first release. Suffixes are stripped and the headliner is used: MB
+    // titles rarely carry remaster tags or full multi-artist credits.
+    let headliner = primary_artist(artist);
     let release_id = if let Some(al) = clean_album.as_deref() {
-        let q = urlencode(format!("release:\"{al}\" AND artist:\"{artist}\""));
+        let q = urlencode(format!("release:\"{al}\" AND artist:\"{headliner}\""));
         mb_release_from_search(&format!(
             "https://musicbrainz.org/ws/2/release?query={q}&fmt=json&limit=5"
         ))
         .await
     } else if let Some(t) = track {
-        let title = strip_trailing_suffix(t).unwrap_or_else(|| t.to_string());
-        let q = urlencode(format!("recording:\"{title}\" AND artist:\"{artist}\""));
+        let title = short_title(t);
+        let q = urlencode(format!("recording:\"{title}\" AND artist:\"{headliner}\""));
         mb_release_from_search(&format!(
             "https://musicbrainz.org/ws/2/recording?query={q}&fmt=json&limit=5&inc=releases"
         ))
@@ -396,6 +495,41 @@ pub async fn artwork_for(artist: &str, track: Option<&str>, album: Option<&str>)
 #[cfg(test)]
 mod artwork_tests {
     use super::strip_trailing_suffix;
+
+    #[test]
+    fn headliner_splits_credits() {
+        use super::primary_artist;
+        assert_eq!(
+            primary_artist("The Independeners, S. Janaki & Ilaiyaraaja"),
+            "The Independeners"
+        );
+        assert_eq!(primary_artist("milet & MAN WITH A MISSION"), "milet");
+        assert_eq!(primary_artist("Ride"), "Ride");
+        assert_eq!(primary_artist("Artist feat. Someone"), "Artist");
+    }
+
+    #[test]
+    fn short_title_strips_tags() {
+        use super::short_title;
+        assert_eq!(
+            short_title("MIDDLE OF THE NIGHT - GTA Online: Arena War Tape"),
+            "MIDDLE OF THE NIGHT"
+        );
+        assert_eq!(
+            short_title("REACH OUT (From \"eFootball\")"),
+            "REACH OUT"
+        );
+        assert_eq!(short_title("Alison"), "Alison");
+    }
+
+    #[test]
+    fn artist_match_ignores_diacritics() {
+        use super::same_artist;
+        assert!(same_artist("Elley Duhe, Whethan", "Elley Duhé"));
+        assert!(same_artist("Beyonce", "Beyoncé"));
+        assert!(!same_artist("Ride", "Morcheeba"));
+        assert!(!same_artist("Top Dawg Entertainment", "FLIXTERR"));
+    }
 
     #[test]
     fn strips_remaster_suffix() {
