@@ -6,6 +6,7 @@ import { IconHeart, IconHistory, IconTrash } from "@tabler/icons-react";
 
 import { api, type ListenItem } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { TrackText } from "@/components/track-text";
 import { useApi } from "@/lib/use-api";
 import { useArtworks } from "@/lib/use-artwork";
 import { Button } from "@/components/ui/button";
@@ -179,14 +180,13 @@ export default function HistoryPage() {
                           <span className="size-11 shrink-0 rounded-md bg-muted" />
                         )}
                         <div className="min-w-0 flex-1">
-                          <div className="truncate text-sm font-medium">
-                            {l.artist} — {l.track}
-                          </div>
-                          <div className="truncate text-xs text-muted-foreground">
-                            {[l.album, relativeTime(l.listened_at)]
+                          <TrackText
+                            track={l.track}
+                            artist={l.artist}
+                            detail={[l.album, relativeTime(l.listened_at)]
                               .filter(Boolean)
                               .join(" · ")}
-                          </div>
+                          />
                         </div>
                         <span
                           className="hidden shrink-0 text-xs text-muted-foreground sm:inline"

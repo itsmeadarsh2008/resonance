@@ -6,6 +6,7 @@ import { IconSearch } from "@tabler/icons-react";
 
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { TrackText } from "@/components/track-text";
 import { useArtworks } from "@/lib/use-artwork";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -206,14 +207,13 @@ export default function SearchPage() {
                       <span className="size-10 shrink-0 rounded-md bg-muted" />
                     )}
                     <div className="min-w-0 flex-1">
-                      <div className="truncate font-medium">
-                        {r.artist} — {r.track}
-                      </div>
-                      <div className="truncate text-xs text-muted-foreground">
-                        {[r.album, r.plays === 1 ? "1 play" : `${r.plays} plays`]
+                      <TrackText
+                        track={r.track}
+                        artist={r.artist}
+                        detail={[r.album, r.plays === 1 ? "1 play" : `${r.plays} plays`]
                           .filter(Boolean)
                           .join(" · ")}
-                      </div>
+                      />
                     </div>
                     <span className="shrink-0 text-xs text-muted-foreground">
                       {new Date(r.last_played * 1000).toLocaleDateString()}

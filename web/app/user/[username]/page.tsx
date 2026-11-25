@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { TrackText } from "@/components/track-text";
 import { useApi } from "@/lib/use-api";
 import { useArtworks } from "@/lib/use-artwork";
 import { Obsessions } from "@/components/obsessions";
@@ -208,9 +209,7 @@ export default function ProfilePage() {
                     <span className="size-11 shrink-0 rounded-md bg-muted" />
                   )}
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-sm font-medium">
-                      {t.artist} — {t.track}
-                    </div>
+                    <TrackText track={t.track} artist={t.artist} />
                   </div>
                   <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
                     {t.plays} plays
@@ -231,9 +230,9 @@ export default function ProfilePage() {
           <ol className="flex flex-col gap-1 text-sm">
             {recent.data?.items.map((l) => (
               <li key={l.id} className="flex justify-between gap-2">
-                <span className="truncate">
-                  {l.artist} — {l.track}
-                </span>
+                <div className="min-w-0">
+                  <TrackText track={l.track} artist={l.artist} />
+                </div>
                 <span className="shrink-0 text-muted-foreground">
                   {new Date(l.listened_at).toLocaleString()}
                 </span>

@@ -13,6 +13,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Obsessions } from "@/components/obsessions";
+import { TrackText } from "@/components/track-text";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -268,12 +269,11 @@ export default function DashboardPage() {
               <span className="size-16 shrink-0 rounded-md bg-muted" />
             )}
             <div className="min-w-0 flex-1">
-              <div className="truncate text-lg font-semibold">
-                {np.artist} — {np.track}
+              <div className="truncate text-lg font-semibold">{np.track}</div>
+              <div className="truncate text-sm text-muted-foreground">
+                {np.artist}
+                {np.album ? ` · ${np.album}` : ""}
               </div>
-              {np.album && (
-                <div className="truncate text-sm text-muted-foreground">{np.album}</div>
-              )}
             </div>
             <Button
               variant={isLoved ? "secondary" : "outline"}
@@ -502,9 +502,9 @@ export default function DashboardPage() {
           <ol className="flex flex-col gap-1 text-sm">
             {recent.data?.items.map((l) => (
               <li key={l.id} className="flex justify-between gap-2">
-                <span className="truncate">
-                  {l.artist} — {l.track}
-                </span>
+                <div className="min-w-0">
+                  <TrackText track={l.track} artist={l.artist} />
+                </div>
                 <span className="shrink-0 text-muted-foreground">
                   {new Date(l.listened_at).toLocaleString()}
                 </span>

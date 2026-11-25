@@ -7,6 +7,7 @@ import { useEffect } from "react";
 import { IconSparkles } from "@tabler/icons-react";
 
 import { useAuth } from "@/lib/auth";
+import { TrackText } from "@/components/track-text";
 import { useApi } from "@/lib/use-api";
 import { useArtworks } from "@/lib/use-artwork";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -87,9 +88,7 @@ export default function RecommendationsPage() {
                     <span className="size-10 shrink-0 rounded-md bg-muted" />
                   )}
                   <div className="min-w-0 flex-1">
-                    <div className="truncate font-medium">
-                      {r.artist} — {r.track}
-                    </div>
+                    <TrackText track={r.track} artist={r.artist} />
                     <div
                       className="mt-1 h-1 overflow-hidden rounded-full bg-muted"
                       role="img"

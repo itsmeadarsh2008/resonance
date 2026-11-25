@@ -4,6 +4,7 @@ import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/use-api";
 import { useArtworks } from "@/lib/use-artwork";
 import { Badge } from "@/components/ui/badge";
+import { TrackText } from "@/components/track-text";
 import { Skeleton } from "@/components/ui/skeleton";
 
 export interface Obsession {
@@ -78,13 +79,11 @@ export function Obsessions({ username }: { username: string }) {
             <span className="size-11 shrink-0 rounded-md bg-muted" />
           )}
           <div className="min-w-0 flex-1">
-            <div className="truncate text-sm font-medium">
-              {o.artist} — {o.track}
-            </div>
-            <div className="text-xs text-muted-foreground">
-              {o.plays} plays this week
-              {o.prev_plays > 0 && ` · ${o.prev_plays} before`}
-            </div>
+            <TrackText
+              track={o.track}
+              artist={o.artist}
+              detail={`${o.plays} plays this week${o.prev_plays > 0 ? ` · ${o.prev_plays} before` : ""}`}
+            />
           </div>
           <Trend delta={o.rank_delta} isNew={o.is_new} />
         </li>

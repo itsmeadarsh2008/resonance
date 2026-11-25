@@ -175,11 +175,13 @@ export default function FriendsPage() {
                     </Link>
                     {f.type === "love" ? (
                       <span className="truncate">
-                        loved {f.artist} — {f.track}
+                        loved <span className="font-medium">{f.track}</span>
+                        <span className="text-muted-foreground"> — {f.artist}</span>
                       </span>
                     ) : (
                       <span className="truncate">
-                        scrobbled {f.artist} — {f.track}
+                        scrobbled <span className="font-medium">{f.track}</span>
+                        <span className="text-muted-foreground"> — {f.artist}</span>
                       </span>
                     )}
                   </div>
