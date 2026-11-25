@@ -6,21 +6,30 @@ import { useEffect, useState } from "react";
 import { api, API_BASE } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/use-api";
+import { ServiceLogo, serviceLabel } from "@/components/service-logo";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Field, FieldLabel } from "@/components/ui/field";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+
+const IMPORT_SOURCES = ["csv", "listenbrainz", "spotify", "lastfm"] as const;
+const DEST_KINDS = ["webhook", "lastfm", "listenbrainz"] as const;
+const EXPORT_FORMATS = ["jsonl", "csv", "listenbrainz", "lastfm"] as const;
 
 export default function ImportPage() {
   const { session } = useAuth();
   const router = useRouter();
-  const [source, setSource] = useState("csv");
+  const [source, setSource] = useState<string>("csv");
   const [data, setData] = useState("");
   const [report, setReport] = useState<unknown>(null);
-  const [destKind, setDestKind] = useState("webhook");
+  const [destKind, setDestKind] = useState<string>("webhook");
   const [destUrl, setDestUrl] = useState("");
+  const [destToken, setDestToken] = useState("");
+  const [destKey, setDestKey] = useState("");
+  const [destSecret, setDestSecret] = useState("");
+  const [destSk, setDestSk] = useState("");
 
   useEffect(() => {
     if (session === null) router.replace("/login");
@@ -42,12 +51,28 @@ export default function ImportPage() {
   }
 
   async function addDestination() {
+    const config: Record<string, string> =
+      destKind === "lastfm"
+        ? { api_key: destKey, secret: destSecret, sk: destSk }
+        : destKind === "listenbrainz"
+          ? { token: destToken }
+          : { url: destUrl };
     await api(`${base}/destinations`, session!.token, {
       method: "POST",
-      body: JSON.stringify({ kind: destKind, config: { url: destUrl } }),
+      body: JSON.stringify({ kind: destKind, config }),
     });
     setDestUrl("");
+    setDestToken("");
+    setDestKey("");
+    setDestSecret("");
+    setDestSk("");
     dests.reload();
+  }
+
+  function canAddDestination() {
+    if (destKind === "lastfm") return destKey.trim() && destSecret.trim() && destSk.trim();
+    if (destKind === "listenbrainz") return destToken.trim() !== "";
+    return destUrl.trim() !== "";
   }
 
   async function backfill(id: string) {
@@ -90,9 +115,10 @@ export default function ImportPage() {
             }}
             aria-label="Import source"
           >
-            {(["csv", "listenbrainz", "spotify", "lastfm"] as const).map((s) => (
-              <ToggleGroupItem key={s} value={s} aria-label={s}>
-                {s}
+            {IMPORT_SOURCES.map((s) => (
+              <ToggleGroupItem key={s} value={s} aria-label={serviceLabel(s)}>
+                <ServiceLogo service={s} size={16} />
+                {serviceLabel(s)}
               </ToggleGroupItem>
             ))}
           </ToggleGroup>
@@ -130,25 +156,96 @@ export default function ImportPage() {
         <CardContent className="flex flex-col gap-2">
           {dests.data?.items.map((d) => (
             <div key={d.id} className="flex items-center justify-between text-sm">
-              <span>
-                {d.kind} · {d.enabled ? "enabled" : "disabled"}
+              <span className="flex items-center gap-2">
+                <ServiceLogo service={d.kind} size={18} />
+                {serviceLabel(d.kind)}
+                <span className="text-muted-foreground">
+                  · {d.enabled ? "enabled" : "disabled"}
+                </span>
               </span>
               <Button variant="outline" size="sm" onClick={() => backfill(d.id)}>
                 Backfill
               </Button>
             </div>
           ))}
-          <Field orientation="horizontal">
-            <Input
-              placeholder="https://example.com/hook"
-              value={destUrl}
-              onChange={(e) => setDestUrl(e.target.value)}
-              aria-label="Webhook URL"
-            />
-            <Button onClick={addDestination} disabled={!destUrl}>
-              Add webhook
+          <ToggleGroup
+            value={[destKind]}
+            onValueChange={(v) => {
+              if (v[0]) setDestKind(v[0]);
+            }}
+            aria-label="Destination kind"
+          >
+            {DEST_KINDS.map((k) => (
+              <ToggleGroupItem key={k} value={k} aria-label={serviceLabel(k)}>
+                <ServiceLogo service={k} size={16} />
+                {serviceLabel(k)}
+              </ToggleGroupItem>
+            ))}
+          </ToggleGroup>
+          <FieldGroup>
+            {destKind === "webhook" && (
+              <Field>
+                <FieldLabel htmlFor="dest-url">Webhook URL</FieldLabel>
+                <Input
+                  id="dest-url"
+                  placeholder="https://example.com/hook"
+                  value={destUrl}
+                  onChange={(e) => setDestUrl(e.target.value)}
+                />
+              </Field>
+            )}
+            {destKind === "listenbrainz" && (
+              <Field>
+                <FieldLabel htmlFor="dest-token">ListenBrainz user token</FieldLabel>
+                <Input
+                  id="dest-token"
+                  type="password"
+                  placeholder="Token from your ListenBrainz settings"
+                  value={destToken}
+                  onChange={(e) => setDestToken(e.target.value)}
+                />
+              </Field>
+            )}
+            {destKind === "lastfm" && (
+              <>
+                <Field>
+                  <FieldLabel htmlFor="dest-key">API key</FieldLabel>
+                  <Input
+                    id="dest-key"
+                    value={destKey}
+                    onChange={(e) => setDestKey(e.target.value)}
+                  />
+                </Field>
+                <Field orientation="horizontal">
+                  <Field>
+                    <FieldLabel htmlFor="dest-secret">Shared secret</FieldLabel>
+                    <Input
+                      id="dest-secret"
+                      type="password"
+                      value={destSecret}
+                      onChange={(e) => setDestSecret(e.target.value)}
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="dest-sk">Session key</FieldLabel>
+                    <Input
+                      id="dest-sk"
+                      type="password"
+                      value={destSk}
+                      onChange={(e) => setDestSk(e.target.value)}
+                    />
+                  </Field>
+                </Field>
+              </>
+            )}
+            <Button
+              className="w-fit"
+              onClick={addDestination}
+              disabled={!canAddDestination()}
+            >
+              Add {serviceLabel(destKind)}
             </Button>
-          </Field>
+          </FieldGroup>
         </CardContent>
       </Card>
 
@@ -158,10 +255,11 @@ export default function ImportPage() {
           <CardDescription>Downloads use your signed-in session.</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-2">
-          <div className="flex gap-2">
-            {(["jsonl", "csv", "listenbrainz", "lastfm"] as const).map((f) => (
+          <div className="flex flex-wrap gap-2">
+            {EXPORT_FORMATS.map((f) => (
               <Button key={f} variant="outline" size="sm" onClick={() => download(f)}>
-                {f}
+                <ServiceLogo service={f} size={16} />
+                {serviceLabel(f)}
               </Button>
             ))}
           </div>
