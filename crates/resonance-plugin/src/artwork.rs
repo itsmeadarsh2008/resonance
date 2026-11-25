@@ -149,7 +149,10 @@ async fn track_cover(artist: &str, track: &str, album: Option<&str>) -> Option<A
             }
         }
     }
-    None
+    // Last resort: MusicBrainz identity + Cover Art Archive pixels. Covers
+    // the regional and ranking gaps iTunes leaves (e.g. Indian catalog,
+    // short generic titles drowned by other artists).
+    caa_cover(artist, Some(track), album).await
 }
 
 /// Strip one trailing " (...)" or " [...]" suffix, if present.
@@ -231,12 +234,117 @@ async fn album_cover(artist: &str, album: &str) -> Option<Artwork> {
     // Fallback: generic search, artist match required.
     let term = urlencode(format!("{artist} {album}"));
     let url = format!("https://itunes.apple.com/search?term={term}&entity=album&limit=5");
-    let body = fetch(&url).await?;
-    let hit = body.results.iter().find(|r| artist_hit(r) && title_hit(r))?;
-    hit.art.clone().map(|url| Artwork {
-        url: url.replace("100x100", "600x600"),
-        source: "itunes".into(),
-        attribution: None,
+    if let Some(body) = fetch(&url).await {
+        if let Some(hit) = body.results.iter().find(|r| artist_hit(r) && title_hit(r)) {
+            if let Some(url) = hit.art.clone() {
+                return Some(Artwork {
+                    url: url.replace("100x100", "600x600"),
+                    source: "itunes".into(),
+                    attribution: None,
+                });
+            }
+        }
+    }
+    // Last resort: MusicBrainz identity + Cover Art Archive pixels.
+    caa_cover(artist, None, Some(album)).await
+}
+
+static MB_GATE: OnceLock<tokio::sync::Mutex<std::time::Instant>> = OnceLock::new();
+
+/// MusicBrainz courtesy gate: at most one search per ~1.1s per process.
+async fn mb_search(url: &str) -> Option<serde_json::Value> {
+    let gate = MB_GATE.get_or_init(|| {
+        tokio::sync::Mutex::new(std::time::Instant::now() - Duration::from_secs(2))
+    });
+    {
+        let mut last = gate.lock().await;
+        if let Some(wait) = Duration::from_millis(1100).checked_sub(last.elapsed()) {
+            tokio::time::sleep(wait).await;
+        }
+        *last = std::time::Instant::now();
+    }
+    super::provider::http_client()
+        .get(url)
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()
+}
+
+/// Cover Art Archive front image for a MusicBrainz release, verified live.
+/// Identity comes from MB (recording → release, or release directly when the
+/// album is known); only a 200 image/* response yields a URL, so the UI
+/// never renders a broken tile.
+async fn caa_cover(artist: &str, track: Option<&str>, album: Option<&str>) -> Option<Artwork> {
+    let clean_album = album
+        .map(|a| strip_trailing_suffix(a).unwrap_or_else(|| a.to_string()))
+        .filter(|a| !a.is_empty());
+    // Prefer the album-scoped release lookup; fall back to the recording's
+    // first release. Suffixes are stripped: MB titles rarely carry them.
+    let release_id = if let Some(al) = clean_album.as_deref() {
+        let q = urlencode(format!("release:\"{al}\" AND artist:\"{artist}\""));
+        mb_release_from_search(&format!(
+            "https://musicbrainz.org/ws/2/release?query={q}&fmt=json&limit=5"
+        ))
+        .await
+    } else if let Some(t) = track {
+        let title = strip_trailing_suffix(t).unwrap_or_else(|| t.to_string());
+        let q = urlencode(format!("recording:\"{title}\" AND artist:\"{artist}\""));
+        mb_release_from_search(&format!(
+            "https://musicbrainz.org/ws/2/recording?query={q}&fmt=json&limit=5&inc=releases"
+        ))
+        .await
+    } else {
+        None
+    };
+    let mbid = release_id?;
+    let url = format!("https://coverartarchive.org/release/{mbid}/front-500");
+    let ok = super::provider::http_client()
+        .get(&url)
+        .send()
+        .await
+        .ok()
+        .filter(|r| r.status().is_success())
+        .map(|r| {
+            r.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .starts_with("image/")
+        })
+        .unwrap_or(false);
+    if !ok {
+        return None;
+    }
+    Some(Artwork {
+        url,
+        source: "coverartarchive".into(),
+        attribution: Some("Cover art from the Cover Art Archive".into()),
+    })
+}
+
+/// First release MBID in a release- or recording-search response.
+async fn mb_release_from_search(url: &str) -> Option<String> {
+    let body = mb_search(url).await?;
+    // Release search: data.releases[]. Recording search: data.recordings[].releases[].
+    if let Some(id) = body
+        .get("releases")
+        .and_then(|r| r.as_array())
+        .and_then(|a| a.first())
+        .and_then(|r| r.get("id"))
+        .and_then(|i| i.as_str())
+    {
+        return Some(id.to_string());
+    }
+    body.get("recordings")?.as_array()?.iter().find_map(|rec| {
+        rec.get("releases")?
+            .as_array()?
+            .first()?
+            .get("id")?
+            .as_str()
+            .map(|s| s.to_string())
     })
 }
 
@@ -276,7 +384,12 @@ pub async fn artwork_for(artist: &str, track: Option<&str>, album: Option<&str>)
         deezer_artist_picture(artist),
     );
     let result = ArtworkResult { cover_url, artist_image };
-    cache_put(&key, &result);
+    // Don't cache cover misses: a slow provider or a transient MB 503 must
+    // not pin a null for 24h. Artist-only lookups always cache.
+    let cover_requested = track.is_some() || album.is_some();
+    if result.cover_url.is_some() || !cover_requested {
+        cache_put(&key, &result);
+    }
     result
 }
 
