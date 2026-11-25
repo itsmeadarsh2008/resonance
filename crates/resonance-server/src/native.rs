@@ -13,8 +13,9 @@ use axum::{
 };
 use chrono::{TimeZone, Utc};
 use resonance_db::{api_keys, listens, social, users};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::errors::{ApiError, ProblemDetails};
@@ -1248,29 +1249,63 @@ pub async fn recommendations(
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
-        Ok(u) => u,
-        Err(_) => return ApiError::NotFound.into_problem_response(),
-    };
     let limit: usize = q.limit.unwrap_or(20).clamp(1, 100);
-    let count = listens::listen_count(&db, &user.id).unwrap_or(0);
-    let profile = rec::profile_for(count as u64);
-    // Candidate pool: top co-artist tracks the user has not played.
-    let mut stmt = db.prepare(
-        "SELECT DISTINCT raw_artist, raw_track FROM listens WHERE user_id != ?1 LIMIT 2000",
-    ).unwrap();
-    let mut candidates: Vec<(String, String)> = Vec::new();
-    if let Ok(rows) = stmt.query_map(rusqlite::params![user.id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    }) {
-        for row in rows.flatten().take(500) {
-            candidates.push(row);
+    let (count, profile, candidates, seed_artist, played) = {
+        let db = match state.lock_db() {
+            Ok(db) => db,
+            Err(e) => return e.into_problem_response(),
+        };
+        let user = match users::find_user_by_name(&db, &name) {
+            Ok(u) => u,
+            Err(_) => return ApiError::NotFound.into_problem_response(),
+        };
+        let count = listens::listen_count(&db, &user.id).unwrap_or(0);
+        let profile = rec::profile_for(count as u64);
+        // Candidate pool from other listeners on this instance.
+        let mut stmt = db.prepare(
+            "SELECT DISTINCT raw_artist, raw_track FROM listens WHERE user_id != ?1 LIMIT 2000",
+        ).unwrap();
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        if let Ok(rows) = stmt.query_map(rusqlite::params![user.id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for row in rows.flatten().take(500) {
+                candidates.push(row);
+            }
         }
-    }
+        drop(stmt);
+        let seed_artist = db
+            .query_row(
+                "SELECT raw_artist FROM listens WHERE user_id = ?1
+                 GROUP BY raw_artist ORDER BY COUNT(*) DESC, raw_artist COLLATE NOCASE LIMIT 1",
+                rusqlite::params![user.id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let played = db
+            .prepare("SELECT DISTINCT raw_artist, raw_track FROM listens WHERE user_id = ?1")
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map(rusqlite::params![user.id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .ok()
+                .map(|rows| rows.flatten().collect::<Vec<_>>())
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(artist, track)| {
+                format!(
+                    "{}\u{1f}{}",
+                    artist.trim().to_lowercase(),
+                    track.trim().to_lowercase()
+                )
+            })
+            .collect::<HashSet<_>>();
+        (count, profile, candidates, seed_artist, played)
+    };
     let mut scored: Vec<rec::ScoredTrack> = Vec::new();
     for (i, (artist, track)) in candidates.iter().enumerate() {
         let familiarity = (i % 3 == 0, i % 2 == 0);
@@ -1278,16 +1313,58 @@ pub async fn recommendations(
             + profile.exploration_factor * rec::exploration_base_score(familiarity.0, familiarity.1)
             + profile.recency_freshness * (1.0 - i as f64 / candidates.len().max(1) as f64);
         scored.push(rec::ScoredTrack {
-            track_id: format!("{artist} - {track}"),
+            track_id: track.clone(),
             artist_id: artist.clone(),
             genres: vec![],
             score,
             global_plays: 0,
         });
     }
+    // A solo self-hosted instance has no other listeners to form a local
+    // candidate pool. Fall back to Deezer artist radio, seeded by the user's
+    // most-played artist, and filter out tracks already in their history.
+    let mut source = "community";
+    if scored.is_empty() {
+        if let Some(artist) = seed_artist {
+            let radio = tokio::time::timeout(
+                std::time::Duration::from_secs(12),
+                resonance_plugin::providers_public::Deezer.artist_radio(&artist, 50),
+            )
+            .await;
+            if let Ok(Ok(tracks)) = radio {
+                source = "deezer";
+                let fresh: Vec<_> = tracks
+                    .into_iter()
+                    .filter(|track| {
+                        let key = format!(
+                            "{}\u{1f}{}",
+                            track.artist.trim().to_lowercase(),
+                            track.title.trim().to_lowercase()
+                        );
+                        !played.contains(&key)
+                    })
+                    .collect();
+                let total = fresh.len().max(1);
+                scored.extend(fresh.into_iter().enumerate().map(|(i, track)| {
+                    rec::ScoredTrack {
+                        track_id: track.title,
+                        artist_id: track.artist,
+                        genres: vec![],
+                        score: 1.0 - i as f64 / total as f64,
+                        global_plays: 0,
+                    }
+                }));
+            } else {
+                source = "unavailable";
+            }
+        } else {
+            source = "needs_listens";
+        }
+    }
     let ranked = rec::apply_diversity_gate(&scored, limit);
     Json(serde_json::json!({
         "engine": "audra-v2",
+        "source": source,
         "phase": format!("{:?}", rec::detect_phase(count as u64)).to_lowercase(),
         "items": ranked.iter().map(|t| serde_json::json!({
             "track": t.track_id, "artist": t.artist_id, "score": t.score })).collect::<Vec<_>>(),

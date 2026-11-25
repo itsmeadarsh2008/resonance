@@ -15,6 +15,50 @@ fn str_field(v: &serde_json::Value, key: &str) -> String {
     v.get(key).and_then(|x| x.as_str()).unwrap_or("").to_string()
 }
 
+fn parse_artist_radio(value: &serde_json::Value) -> Vec<Candidate> {
+    value
+        .get("data")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|track| {
+            let title = str_field(track, "title");
+            let artist = track
+                .get("artist")
+                .map(|a| str_field(a, "name"))
+                .unwrap_or_default();
+            if title.is_empty() || artist.is_empty() {
+                return None;
+            }
+            let mut ids = HashMap::new();
+            if let Some(id) = track.get("id").and_then(|v| v.as_u64()) {
+                ids.insert("deezer".to_string(), id.to_string());
+            }
+            Some(Candidate {
+                provider: "deezer".into(),
+                title,
+                artist,
+                album: track
+                    .get("album")
+                    .map(|a| str_field(a, "title"))
+                    .filter(|s| !s.is_empty()),
+                duration_ms: track
+                    .get("duration")
+                    .and_then(|v| v.as_u64())
+                    .map(|seconds| seconds * 1000),
+                ids,
+                cover_url: track
+                    .get("album")
+                    .and_then(|a| a.get("cover_xl"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                attribution: Some("Data from Deezer".into()),
+                ..Default::default()
+            })
+        })
+        .collect()
+}
+
 pub struct Itunes;
 
 #[async_trait]
@@ -68,6 +112,54 @@ impl MetadataProvider for Itunes {
 }
 
 pub struct Deezer;
+
+impl Deezer {
+    /// Fetch Deezer's artist radio. This gives solo self-hosted instances a
+    /// recommendation source even when no other local users have scrobbled.
+    pub async fn artist_radio(
+        &self,
+        artist: &str,
+        limit: u8,
+    ) -> Result<Vec<Candidate>, ProviderError> {
+        let search_url = format!(
+            "https://api.deezer.com/search/artist?q={}&limit=1",
+            urlencoding(artist.to_string())
+        );
+        let body = http_client()
+            .get(&search_url)
+            .send()
+            .await
+            .map_err(|e| ProviderError::Http(self.id().into(), e.to_string()))?
+            .bytes()
+            .await
+            .map_err(|e| ProviderError::Http(self.id().into(), e.to_string()))?;
+        let value = bounded(body).map_err(|_| ProviderError::Parse(self.id().into()))?;
+        let Some(artist_id) = value
+            .get("data")
+            .and_then(|v| v.as_array())
+            .and_then(|v| v.first())
+            .and_then(|v| v.get("id"))
+            .and_then(|v| v.as_u64())
+        else {
+            return Ok(Vec::new());
+        };
+
+        let radio_url = format!(
+            "https://api.deezer.com/artist/{artist_id}/radio?limit={}",
+            limit.clamp(1, 50)
+        );
+        let body = http_client()
+            .get(&radio_url)
+            .send()
+            .await
+            .map_err(|e| ProviderError::Http(self.id().into(), e.to_string()))?
+            .bytes()
+            .await
+            .map_err(|e| ProviderError::Http(self.id().into(), e.to_string()))?;
+        let value = bounded(body).map_err(|_| ProviderError::Parse(self.id().into()))?;
+        Ok(parse_artist_radio(&value))
+    }
+}
 
 #[async_trait]
 impl MetadataProvider for Deezer {
@@ -178,6 +270,8 @@ fn urlencoding(s: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::parse_artist_radio;
+
     #[test]
     fn deezer_maps_isrc_and_cover() {
         let v: serde_json::Value = serde_json::from_str(
@@ -189,5 +283,23 @@ mod tests {
         let items = v["data"].as_array().unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["isrc"], "USABC0000001");
+    }
+
+    #[test]
+    fn deezer_radio_maps_recommendation_tracks() {
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{"data":[{"id":42,"title":"Alison","duration":200,
+                "artist":{"id":7,"name":"Slowdive"},
+                "album":{"title":"Souvlaki","cover_xl":"https://img/xl"}},
+                {"id":43,"title":"","artist":{"name":"Missing title"}}]}"#,
+        )
+        .unwrap();
+        let items = parse_artist_radio(&value);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].artist, "Slowdive");
+        assert_eq!(items[0].title, "Alison");
+        assert_eq!(items[0].duration_ms, Some(200_000));
+        assert_eq!(items[0].cover_url.as_deref(), Some("https://img/xl"));
+        assert_eq!(items[0].ids["deezer"], "42");
     }
 }

@@ -18,6 +18,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 
 interface Recs {
   engine: string;
+  source?: "community" | "deezer" | "unavailable" | "needs_listens";
   phase: string;
   items: { artist: string; track: string; score: number }[];
 }
@@ -55,6 +56,7 @@ export default function RecommendationsPage() {
           {data && (
             <CardDescription>
               {data.engine} · {data.phase} phase ·{" "}
+              {data.source === "deezer" && <>Deezer artist-radio picks · </>}
               <Link className="underline underline-offset-4" href="/friends">
                 compare taste with a friend
               </Link>
@@ -128,9 +130,19 @@ export default function RecommendationsPage() {
                   <EmptyMedia variant="icon">
                     <IconSparkles />
                   </EmptyMedia>
-                  <EmptyTitle>Nothing to suggest yet</EmptyTitle>
+                  <EmptyTitle>
+                    {data?.source === "needs_listens"
+                      ? "Build your listening history"
+                      : data?.source === "unavailable"
+                      ? "Recommendations unavailable"
+                      : "Nothing new to suggest"}
+                  </EmptyTitle>
                   <EmptyDescription>
-                    Listen and scrobble a few tracks, then come back for personalized picks.
+                    {data?.source === "needs_listens"
+                      ? "Scrobble a few tracks to get recommendations based on your listening."
+                      : data?.source === "unavailable"
+                        ? "The recommendation catalog could not be reached. Try again later."
+                        : "No new tracks were found for your listening history yet."}
                   </EmptyDescription>
                 </EmptyHeader>
               </Empty>
