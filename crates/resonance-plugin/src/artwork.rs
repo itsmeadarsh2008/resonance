@@ -363,11 +363,20 @@ async fn album_cover(artist: &str, album: &str) -> Option<Artwork> {
     // title match: generic search ranks badly on short titles and the first
     // hit is often another artist entirely.
     let al = artist.to_lowercase();
-    let want = album.to_lowercase();
+    let want = strip_edition_suffix(album).to_lowercase();
     let title_hit = |r: &AlbumHit| {
         r.title.as_deref().is_some_and(|t| {
             let t = t.to_lowercase();
             t.contains(&want) || want.contains(&t)
+        })
+    };
+    // Exact title (minus iTunes' own edition tag) plus one shared credit
+    // member also identifies the album: the scrobbled credit and the store
+    // credit often list the same collaborators in different orders.
+    let exact_hit = |r: &AlbumHit| {
+        r.title.as_deref().is_some_and(|t| {
+            norm(&strip_edition_suffix(t)) == norm(&want)
+                && r.artist.as_deref().is_some_and(|a| shares_member(artist, a))
         })
     };
     let artist_hit = |r: &AlbumHit| {
@@ -380,7 +389,11 @@ async fn album_cover(artist: &str, album: &str) -> Option<Artwork> {
         urlencode(artist.to_string())
     );
     if let Some(body) = fetch(&scoped).await {
-        if let Some(hit) = body.results.iter().find(|r| artist_hit(r) && title_hit(r)) {
+        if let Some(hit) = body
+            .results
+            .iter()
+            .find(|r| (artist_hit(r) && title_hit(r)) || exact_hit(r))
+        {
             if let Some(url) = hit.art.clone() {
                 return Some(Artwork {
                     url: url.replace("100x100", "600x600"),
@@ -394,7 +407,11 @@ async fn album_cover(artist: &str, album: &str) -> Option<Artwork> {
     let term = urlencode(format!("{artist} {album}"));
     let url = format!("https://itunes.apple.com/search?term={term}&entity=album&limit=5");
     if let Some(body) = fetch(&url).await {
-        if let Some(hit) = body.results.iter().find(|r| artist_hit(r) && title_hit(r)) {
+        if let Some(hit) = body
+            .results
+            .iter()
+            .find(|r| (artist_hit(r) && title_hit(r)) || exact_hit(r))
+        {
             if let Some(url) = hit.art.clone() {
                 return Some(Artwork {
                     url: url.replace("100x100", "600x600"),
@@ -449,46 +466,113 @@ async fn caa_cover(artist: &str, track: Option<&str>, album: Option<&str>) -> Op
     // first release. Suffixes are stripped and the headliner is used: MB
     // titles rarely carry remaster tags or full multi-artist credits.
     let headliner = primary_artist(artist);
-    let release_id = if let Some(al) = clean_album.as_deref() {
+    // Candidate releases in rank order: exact phrase first, then the
+    // word-group fallback (translation/store-shaped variants), then the
+    // recording's own release.
+    let mut release_ids: Vec<String> = Vec::new();
+    if let Some(al) = clean_album.as_deref() {
         let q = urlencode(format!("release:\"{al}\" AND artist:\"{headliner}\""));
-        mb_release_from_search(&format!(
-            "https://musicbrainz.org/ws/2/release?query={q}&fmt=json&limit=5"
-        ))
-        .await
+        release_ids.extend(
+            mb_release_from_search(&format!(
+                "https://musicbrainz.org/ws/2/release?query={q}&fmt=json&limit=5"
+            ))
+            .await,
+        );
+        // The scrobbled title is often a translation or a store-shaped
+        // variant of the catalog title (English vs Japanese, quotes,
+        // "Original Soundtrack" padding): a word-group query over the
+        // distinctive terms, verified against each release's own artist
+        // credit.
+        let words = album_keywords(al);
+        if !words.is_empty() {
+            let q = urlencode(format!(
+                "release:({}) AND artist:\"{headliner}\"",
+                words.join(" ")
+            ));
+            release_ids.extend(
+                mb_releases_verified(
+                    &format!(
+                        "https://musicbrainz.org/ws/2/release?query={q}&fmt=json&limit=5"
+                    ),
+                    &headliner,
+                )
+                .await,
+            );
+        }
     } else if let Some(t) = track {
         let title = short_title(t);
         let q = urlencode(format!("recording:\"{title}\" AND artist:\"{headliner}\""));
-        mb_release_from_search(&format!(
-            "https://musicbrainz.org/ws/2/recording?query={q}&fmt=json&limit=5&inc=releases"
-        ))
-        .await
-    } else {
-        None
-    };
-    let mbid = release_id?;
-    let url = format!("https://coverartarchive.org/release/{mbid}/front-500");
-    let ok = super::provider::http_client()
-        .get(&url)
-        .send()
-        .await
-        .ok()
-        .filter(|r| r.status().is_success())
-        .map(|r| {
-            r.headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .starts_with("image/")
-        })
-        .unwrap_or(false);
-    if !ok {
-        return None;
+        release_ids.extend(
+            mb_release_from_search(&format!(
+                "https://musicbrainz.org/ws/2/recording?query={q}&fmt=json&limit=5&inc=releases"
+            ))
+            .await,
+        );
     }
-    Some(Artwork {
-        url,
-        source: "coverartarchive".into(),
-        attribution: Some("Cover art from the Cover Art Archive".into()),
-    })
+    // First candidate with live Cover Art Archive pixels wins. Later
+    // candidates are verified same-artist releases, so a fan-made tag with
+    // no exact release still lands on sibling art, never a gray tile and
+    // never another artist's cover. Each CAA fetch is seconds slow, so
+    // duplicates from the two queries are skipped.
+    {
+        let mut seen = std::collections::HashSet::new();
+        release_ids.retain(|id| seen.insert(id.clone()));
+    }
+    for mbid in release_ids {
+        let url = format!("https://coverartarchive.org/release/{mbid}/front-500");
+        let ok = super::provider::http_client()
+            .get(&url)
+            .send()
+            .await
+            .ok()
+            .filter(|r| r.status().is_success())
+            .map(|r| {
+                r.headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .starts_with("image/")
+            })
+            .unwrap_or(false);
+        if ok {
+            return Some(Artwork {
+                url,
+                source: "coverartarchive".into(),
+                attribution: Some("Cover art from the Cover Art Archive".into()),
+            });
+        }
+    }
+    None
+}
+
+/// Ranked release IDs whose artist credit names the queried artist: the
+/// word-group query is deliberately broad, so each release's own credit is
+/// the precision guard (same-artist covers only, never a namesake). The
+/// caller tries them in order until one has Cover Art Archive pixels: the
+/// scrobbled tag is sometimes a fan-made variant with no exact release
+/// (e.g. a translated anime OST title), and a sibling release by the same
+/// artist still beats a gray tile.
+async fn mb_releases_verified(url: &str, headliner: &str) -> Vec<String> {
+    let Some(body) = mb_search(url).await else {
+        return Vec::new();
+    };
+    body.get("releases")
+        .and_then(|r| r.as_array())
+        .map(|rs| {
+            rs.iter()
+                .filter(|r| {
+                    r.get("artist-credit")
+                        .and_then(|c| c.as_array())
+                        .is_some_and(|credit| {
+                            credit.iter().filter_map(|a| a.get("name")).filter_map(|n| n.as_str()).any(
+                                |name| same_artist(headliner, name),
+                            )
+                        })
+                })
+                .filter_map(|r| r.get("id")?.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// First release MBID in a release- or recording-search response.
@@ -679,6 +763,83 @@ async fn innertube_cover(artist: &str, title: &str) -> Option<Artwork> {
             attribution: Some("Thumbnail from YouTube".into()),
         })
     })
+}
+
+/// Member names of a credit ("A, B & C" -> ["A", "B", "C"]).
+/// Used only alongside an exact title match, so one shared member is
+/// strong identity evidence, not a loose guess.
+fn credit_members(credit: &str) -> Vec<String> {
+    credit
+        .split([',', '&', '/', ';'])
+        .map(|m| m.trim())
+        .filter(|m| norm(m).len() >= 3)
+        .map(norm)
+        .collect()
+}
+
+/// True when both credits name at least one member identically
+/// ("The Independeners, S. Janaki & Ilaiyaraaja" vs the iTunes credit
+/// "S. Janaki, Ilaiyaraaja & Poovachal Khader").
+fn shares_member(a: &str, b: &str) -> bool {
+    let ma = credit_members(a);
+    ma.into_iter().any(|m| credit_members(b).contains(&m))
+}
+
+/// Strip an iTunes edition tag ("Album - Single" -> "Album"). The tag is
+/// store copy, not part of the title, and it defeats exact comparison.
+fn strip_edition_suffix(title: &str) -> String {
+    let t = title.trim_end();
+    let lower = t.to_lowercase();
+    for suffix in [" - single", " - ep"] {
+        if let Some(head) = lower.strip_suffix(suffix) {
+            let head = t[..head.len()].trim_end();
+            if !head.is_empty() {
+                return head.to_string();
+            }
+        }
+    }
+    t.to_string()
+}
+
+/// Words that describe the packaging, not the work. Dropped from the
+/// word-group MusicBrainz fallback so distinctive terms decide ranking.
+fn soundtrack_stoplist(w: &str) -> bool {
+    matches!(
+        w,
+        "original" | "soundtrack" | "motion" | "picture" | "ost" | "score" | "film" | "version"
+            | "music" | "the" | "and" | "arc" | "anime"
+    )
+}
+
+/// Significant query words of an album title: lowercased, punctuation
+/// stripped (a literal `"` would break the Lucene syntax), short and
+/// packaging words dropped. Falls back to all words when that leaves
+/// nothing (an album literally called "OST" still queries something).
+fn album_keywords(album: &str) -> Vec<String> {
+    let cleaned: String = album
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c.is_whitespace() {
+                c.to_lowercase().next().unwrap_or(c)
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let words: Vec<String> = cleaned
+        .split_whitespace()
+        .filter(|w| w.len() > 2 && !soundtrack_stoplist(w))
+        .map(|w| w.to_string())
+        .collect();
+    if words.is_empty() {
+        cleaned
+            .split_whitespace()
+            .filter(|w| w.len() > 2)
+            .map(|w| w.to_string())
+            .collect()
+    } else {
+        words
+    }
 }
 
 fn urlencode(s: String) -> String {
@@ -887,6 +1048,39 @@ mod artwork_tests {
         assert_eq!(hits[0].thumb, "https://i.ytimg.com/vi/abc123/maxresdefault.jpg");
         // Missing thumbnails fall back to the canonical hqdefault URL.
         assert_eq!(hits[1].thumb, "https://i.ytimg.com/vi/nothumb1/hqdefault.jpg");
+    }
+
+    #[test]
+    fn credits_share_members_across_orders() {
+        use super::shares_member;
+        assert!(shares_member(
+            "The Independeners, S. Janaki & Ilaiyaraaja",
+            "S. Janaki, Ilaiyaraaja & Poovachal Khader"
+        ));
+        assert!(!shares_member("Ride", "Morcheeba"));
+        assert!(!shares_member("Top Dawg Entertainment", "FLIXTERR"));
+        // Short tokens ("II", "DJ") must not bridge two credits.
+        assert!(!shares_member("Artist II", "Other II"));
+    }
+
+    #[test]
+    fn edition_suffix_strips_store_copy() {
+        use super::strip_edition_suffix;
+        assert_eq!(
+            strip_edition_suffix("Kiliye Kiliye (Afrobeat Mix) - Single"),
+            "Kiliye Kiliye (Afrobeat Mix)"
+        );
+        assert_eq!(strip_edition_suffix("Souvlaki"), "Souvlaki");
+    }
+
+    #[test]
+    fn album_keywords_keep_distinctive_terms() {
+        use super::album_keywords;
+        assert_eq!(
+            album_keywords("Anime \"Kimetsu no Yaiba\" Swordsmith Village Arc Original Soundtrack"),
+            vec!["kimetsu", "yaiba", "swordsmith", "village"]
+        );
+        assert_eq!(album_keywords("OST"), vec!["ost"]);
     }
 
     #[test]
