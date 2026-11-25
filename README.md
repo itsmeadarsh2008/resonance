@@ -28,6 +28,8 @@ cargo run -p resonance -- all-in-one --db resonance.sqlite
 Point clients at the host: Last.fm 2.0 → `/2.0/`, AS 1.2 → `/scrobbler/`,
 ListenBrainz → `/1/`, native REST+JSON → `/api/v1/*`, web login → `/web/*`.
 See [docs/OPERATORS.md](docs/OPERATORS.md) for clients, backups, and jobs.
+Self-hosters: see the [self-hosting guide](resonance-docs/self-hosting.md).
+Extension contributors: see the [Resonance developer docs](resonance-docs/README.md).
 
 ## Layout
 
