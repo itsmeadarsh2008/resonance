@@ -131,9 +131,9 @@ function FeatureCard({
     <div className="relative overflow-hidden rounded-lg border bg-muted">
       {image ? (
         // eslint-disable-next-line @next/next/no-img-element
-        <img src={image} alt={title} className="h-auto w-full" loading="lazy" />
+        <img src={image} alt={title} className="aspect-square w-full object-cover" loading="lazy" />
       ) : (
-        <div className="flex min-h-40 w-full items-center justify-center font-mono text-4xl font-bold text-muted-foreground">
+        <div className="flex aspect-square w-full items-center justify-center font-mono text-4xl font-bold text-muted-foreground">
           {fallback}
         </div>
       )}
@@ -205,14 +205,14 @@ export default function DashboardPage() {
           <img
             src={art[artKey(np.artist, np.track, np.album)]!.cover!.url}
             alt={`${np.album ?? np.track} cover`}
-            className="size-16 shrink-0 rounded-md bg-muted object-contain"
+            className="size-16 shrink-0 rounded-md object-cover"
           />
         ) : (
           // eslint-disable-next-line @next/next/no-img-element
           <img
             src="/avatar.jpg"
             alt={`${session.username} profile image`}
-            className="size-16 shrink-0 rounded-md bg-muted object-contain"
+            className="size-16 shrink-0 rounded-md object-cover"
           />
         )}
         <div className="min-w-0">
@@ -341,7 +341,7 @@ export default function DashboardPage() {
                   <img
                     src={art[artKey(a.artist, undefined, a.album)]!.cover!.url}
                     alt=""
-                    className="size-10 shrink-0 rounded-md bg-muted object-contain"
+                    className="size-10 shrink-0 rounded-md object-cover"
                     loading="lazy"
                   />
                 ) : (
@@ -383,7 +383,7 @@ export default function DashboardPage() {
                   <img
                     src={art[artKey(t.artist, t.track)]!.cover!.url}
                     alt=""
-                    className="size-11 shrink-0 rounded-md bg-muted object-contain"
+                    className="size-11 shrink-0 rounded-md object-cover"
                     loading="lazy"
                   />
                 ) : (

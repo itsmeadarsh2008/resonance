@@ -199,7 +199,7 @@ export default function SearchPage() {
                       <img
                         src={art[artKey(r.artist, r.track, r.album)]!.cover!.url}
                         alt=""
-                        className="size-10 shrink-0 rounded-md bg-muted object-contain"
+                        className="size-10 shrink-0 rounded-md object-cover"
                         loading="lazy"
                       />
                     ) : (
@@ -264,7 +264,7 @@ export default function SearchPage() {
                       <img
                         src={c.cover_url}
                         alt=""
-                        className="size-12 shrink-0 rounded-md bg-muted object-contain"
+                        className="size-12 shrink-0 rounded-md object-cover"
                         loading="lazy"
                       />
                     ) : (

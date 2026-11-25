@@ -166,8 +166,8 @@ export default function FriendsPage() {
               {feed.data?.items.length ? (
                 feed.data.items.map((f, i) => (
                   <div key={i} className="flex items-center gap-2">
-                    <Avatar className="size-6">
-                      <AvatarFallback className="text-[10px]">{initials(f.user)}</AvatarFallback>
+                    <Avatar className="size-6 rounded-md">
+                      <AvatarFallback className="rounded-md text-[10px]">{initials(f.user)}</AvatarFallback>
                     </Avatar>
                     <span className="font-medium">{f.user}</span>
                     {f.type === "love" ? (
@@ -202,8 +202,8 @@ export default function FriendsPage() {
                 friends.data.items.map((f) => (
                   <div key={f.username} className="flex items-center justify-between">
                     <span className="flex items-center gap-2">
-                      <Avatar className="size-6">
-                        <AvatarFallback className="text-[10px]">{initials(f.username)}</AvatarFallback>
+                      <Avatar className="size-6 rounded-md">
+                        <AvatarFallback className="rounded-md text-[10px]">{initials(f.username)}</AvatarFallback>
                       </Avatar>
                       {f.username}
                     </span>
@@ -243,8 +243,8 @@ export default function FriendsPage() {
             <CardContent className="flex flex-col gap-1 pt-4 text-sm">
               {followers.data?.items.map((f) => (
                 <div key={f.username} className="flex items-center gap-2">
-                  <Avatar className="size-6">
-                    <AvatarFallback className="text-[10px]">{initials(f.username)}</AvatarFallback>
+                  <Avatar className="size-6 rounded-md">
+                    <AvatarFallback className="rounded-md text-[10px]">{initials(f.username)}</AvatarFallback>
                   </Avatar>
                   {f.username}
                 </div>
