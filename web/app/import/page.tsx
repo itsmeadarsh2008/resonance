@@ -132,7 +132,7 @@ export default function ImportPage() {
               placeholder="CSV / JSON / JSONL depending on source"
             />
           </Field>
-          <div className="flex gap-2">
+          <div className="flex flex-col gap-2 sm:flex-row">
             <Button variant="outline" onClick={() => runImport(true)}>
               Dry run
             </Button>

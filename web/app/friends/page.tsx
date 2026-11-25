@@ -102,7 +102,7 @@ export default function FriendsPage() {
         <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">Social</p>
         <h1 className="font-heading text-2xl font-bold">Friends</h1>
       </div>
-      <div className="flex gap-2">
+      <div className="flex flex-col gap-2 sm:flex-row">
         <Input
           placeholder="Follow by username…"
           value={name}
@@ -205,8 +205,8 @@ export default function FriendsPage() {
             <CardContent className="flex flex-col gap-1 pt-4 text-sm">
               {friends.data?.items.length ? (
                 friends.data.items.map((f) => (
-                  <div key={f.username} className="flex items-center justify-between">
-                    <span className="flex items-center gap-2">
+                  <div key={f.username} className="flex flex-wrap items-center justify-between gap-2 py-1">
+                    <span className="flex min-w-0 items-center gap-2">
                       <Avatar className="size-6 rounded-md">
                         <AvatarFallback className="rounded-md text-[10px]">{initials(f.username)}</AvatarFallback>
                       </Avatar>
@@ -214,7 +214,7 @@ export default function FriendsPage() {
                         {f.username}
                       </Link>
                     </span>
-                    <span className="flex gap-1">
+                    <span className="flex shrink-0 gap-1">
                       <Button
                         variant="ghost"
                         size="sm"

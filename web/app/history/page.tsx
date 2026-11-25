@@ -134,7 +134,13 @@ export default function HistoryPage() {
         <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">Library</p>
         <h1 className="font-heading text-2xl font-bold">Listening history</h1>
       </div>
-      <Card>
+      {/* History floats directly on the backdrop: no glass fill, blur, ring
+          or lift shadow. The inline filter overrides beat the global
+          [data-slot="card"] glass rule in globals.css. */}
+      <Card
+        className="bg-transparent ring-0"
+        style={{ backdropFilter: "none", WebkitBackdropFilter: "none", filter: "none" }}
+      >
         <CardContent className="pt-4">
           {loading && items.length === 0 ? (
             <div className="flex flex-col gap-2">

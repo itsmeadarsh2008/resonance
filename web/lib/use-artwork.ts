@@ -30,6 +30,10 @@ function hasArt(e: ArtworkEntry) {
  * that went gray during a provider outage recover on their own.
  */
 const MISS_TTL_MS = 2 * 60 * 1000;
+// Artwork resolution can fan out to several external catalogs. Fetch the
+// first few (currently playing + featured tiles) before the below-the-fold
+// grid so those assets don't queue behind slow fallbacks.
+const PRIORITY_LOOKUPS = 4;
 const clientCache = new Map<string, { at: number; entry: ArtworkEntry }>();
 /** In-flight dedupe: one request per key no matter how many tiles ask. */
 const inflight = new Map<string, Promise<ArtworkEntry>>();
@@ -93,20 +97,37 @@ export function useArtworks(items: ArtworkKey[]) {
       if (hit) base[k] = hit;
       else missing.push({ key: k, item });
     }
-    if (Object.keys(base).length > 0) setArt(base);
+    setArt(base);
     if (missing.length === 0) return;
-    (async () => {
-      const out: Record<string, ArtworkEntry> = {};
-      await Promise.all(
-        missing.map(async ({ key, item }) => {
-          try {
-            out[key] = await fetchEntry(key, session.token, item);
-          } catch {
-            /* art is decorative; the row renders without it */
+    const load = async ({ key, item }: { key: string; item: ArtworkKey }) => {
+      try {
+        const entry = await fetchEntry(key, session.token, item);
+        if (live) {
+          setArt((current) => ({ ...current, [key]: entry }));
+        }
+      } catch {
+        /* art is decorative; the row renders without it */
+      }
+    };
+    void (async () => {
+      // Prioritize the now-playing tile and the first featured/list assets.
+      await Promise.all(missing.slice(0, PRIORITY_LOOKUPS).map(load));
+      if (!live) return;
+      // Start lower-priority lookups after the featured assets have had a
+      // head start. Results are applied individually as soon as they arrive.
+      if (missing.length > PRIORITY_LOOKUPS) {
+        await new Promise<void>((resolve) => {
+          if ("requestIdleCallback" in window) {
+            window.requestIdleCallback(() => resolve(), { timeout: 1500 });
+          } else {
+            globalThis.setTimeout(resolve, 0);
           }
-        }),
-      );
-      if (live) setArt({ ...base, ...out });
+        });
+      }
+      const rest = missing.slice(PRIORITY_LOOKUPS);
+      for (let i = 0; live && i < rest.length; i += PRIORITY_LOOKUPS) {
+        await Promise.all(rest.slice(i, i + PRIORITY_LOOKUPS).map(load));
+      }
     })();
     return () => {
       live = false;

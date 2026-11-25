@@ -58,7 +58,7 @@ const FONT_HOSTS: Record<FontProvider, string> = {
 const VIDEO_IDB_ID = "video";
 /** Input guard only: big photos are downscaled before storage (see below). */
 const MAX_IMAGE_INPUT_BYTES = 25 * 1024 * 1024;
-const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 200 * 1024 * 1024;
 /** Photos are downscaled to fit this box (longest edge, aspect kept). */
 const MAX_PHOTO_EDGE = 1920;
 
