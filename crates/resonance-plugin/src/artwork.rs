@@ -1,9 +1,15 @@
 //! Artwork enrichment: album covers + artist profile images.
 //!
-//! Keyless sources only: Deezer (cover_xl, artist picture_xl) with iTunes
-//! Search as the fallback (artworkUrl100 upgraded to 600px). Results are
-//! cached in-process for a day; failures degrade to `None` so pages render
-//! without art instead of erroring.
+//! Keyless sources only: Deezer (cover_xl, artist picture_xl), iTunes
+//! Search (artworkUrl100 upgraded to 600px), MusicBrainz identity + Cover
+//! Art Archive pixels, and YouTube video thumbnails via the InnerTube
+//! search API as the final fallback (title + channel guards still apply,
+//! so an unrelated viral video can never become a cover).
+//!
+//! Results are cached in-process: hits for a day, misses for 30 minutes
+//! (a slow provider or transient MB 503 must not pin a null for 24h, but
+//! re-hammering MusicBrainz on every page load is worse). Failures degrade
+//! to `None` so pages render without art instead of erroring.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -27,26 +33,76 @@ pub struct ArtworkResult {
     pub artist_image: Option<Artwork>,
 }
 
-static CACHE: OnceLock<Mutex<HashMap<String, (Instant, ArtworkResult)>>> = OnceLock::new();
-const TTL: Duration = Duration::from_secs(24 * 3600);
+static CACHE: OnceLock<Mutex<HashMap<String, CacheEntry>>> = OnceLock::new();
+/// Hit TTL: covers change rarely.
+const HIT_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Miss TTL: long enough to survive a page of tiles, short enough that a
+/// transient provider outage or a fresh catalog entry recovers quickly.
+const MISS_TTL: Duration = Duration::from_secs(30 * 60);
+const CACHE_CAP: usize = 2000;
+
+#[derive(Debug, Clone)]
+struct CacheEntry {
+    at: Instant,
+    ttl: Duration,
+    value: ArtworkResult,
+}
+
+/// Normalized cache key: case, padding and inner-whitespace insensitive so
+/// "Slowdive / Alison" and "slowdive / alison" share one entry.
+fn cache_key(artist: &str, track: Option<&str>, album: Option<&str>) -> String {
+    fn part(s: &str) -> String {
+        s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    }
+    format!(
+        "{}|{}|{}",
+        part(artist),
+        track.map(part).unwrap_or_default(),
+        album.map(part).unwrap_or_default()
+    )
+}
 
 fn cache_get(key: &str) -> Option<ArtworkResult> {
     let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let guard = map.lock().ok()?;
-    let (at, val) = guard.get(key)?;
-    if at.elapsed() > TTL {
+    let mut guard = map.lock().ok()?;
+    let entry = guard.get(key)?;
+    if entry.at.elapsed() > entry.ttl {
+        guard.remove(key);
         return None;
     }
-    Some(val.clone())
+    Some(entry.value.clone())
 }
 
-fn cache_put(key: &str, val: &ArtworkResult) {
+/// Drop expired entries, then the oldest, down to 3/4 cap. Split out so
+/// tests can exercise eviction on a local map without touching the global
+/// cache other tests share.
+fn evict_if_needed(guard: &mut HashMap<String, CacheEntry>) {
+    if guard.len() <= CACHE_CAP {
+        return;
+    }
+    guard.retain(|_, e| e.at.elapsed() <= e.ttl);
+    if guard.len() > CACHE_CAP {
+        let mut oldest: Vec<(String, Instant)> =
+            guard.iter().map(|(k, e)| (k.clone(), e.at)).collect();
+        oldest.sort_by_key(|(_, at)| *at);
+        for (k, _) in oldest.into_iter().take(guard.len() - CACHE_CAP * 3 / 4) {
+            guard.remove(&k);
+        }
+    }
+}
+
+fn cache_put(key: &str, val: &ArtworkResult, ttl: Duration) {
     let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut guard) = map.lock() {
-        if guard.len() > 2000 {
-            guard.clear();
-        }
-        guard.insert(key.to_string(), (Instant::now(), val.clone()));
+        guard.insert(
+            key.to_string(),
+            CacheEntry {
+                at: Instant::now(),
+                ttl,
+                value: val.clone(),
+            },
+        );
+        evict_if_needed(&mut guard);
     }
 }
 
@@ -167,10 +223,16 @@ async fn track_cover(artist: &str, track: &str, album: Option<&str>) -> Option<A
             }
         }
     }
-    // Last resort: MusicBrainz identity + Cover Art Archive pixels. Covers
-    // the regional and ranking gaps iTunes leaves (e.g. Indian catalog,
-    // short generic titles drowned by other artists).
-    caa_cover(artist, Some(track), album).await
+    // Then MusicBrainz identity + Cover Art Archive pixels: covers the
+    // regional and ranking gaps iTunes leaves (e.g. Indian catalog, short
+    // generic titles drowned by other artists).
+    if let Some(cover) = caa_cover(artist, Some(track), album).await {
+        return Some(cover);
+    }
+    // Final fallback: YouTube video thumbnail. The channel + title guards
+    // below still reject wrong-artist hits, so an unrelated viral video
+    // can never become a cover.
+    innertube_cover(artist, &short).await
 }
 
 /// Lowercase + diacritic-folded, for comparing provider spellings against
@@ -342,8 +404,13 @@ async fn album_cover(artist: &str, album: &str) -> Option<Artwork> {
             }
         }
     }
-    // Last resort: MusicBrainz identity + Cover Art Archive pixels.
-    caa_cover(artist, None, Some(album)).await
+    // Then MusicBrainz identity + Cover Art Archive pixels.
+    if let Some(cover) = caa_cover(artist, None, Some(album)).await {
+        return Some(cover);
+    }
+    // Final fallback: YouTube thumbnail for "artist + album".
+    let query = strip_trailing_suffix(album).unwrap_or_else(|| album.to_string());
+    innertube_cover(artist, &query).await
 }
 
 static MB_GATE: OnceLock<tokio::sync::Mutex<std::time::Instant>> = OnceLock::new();
@@ -447,6 +514,173 @@ async fn mb_release_from_search(url: &str) -> Option<String> {
     })
 }
 
+/// Public YouTube WEB-client key (the same one the YouTube website embeds
+/// in its own requests). Override with `RESONANCE_INNERTUBE_KEY` if it
+/// ever rotates.
+const INNERTUBE_KEY: &str = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
+
+fn innertube_key() -> String {
+    std::env::var("RESONANCE_INNERTUBE_KEY")
+        .ok()
+        .filter(|k| !k.trim().is_empty())
+        .unwrap_or_else(|| INNERTUBE_KEY.to_string())
+}
+
+/// InnerTube query: headliner + short title. Providers match the headliner
+/// far better than a full multi-artist credit.
+fn innertube_query(artist: &str, title: &str) -> String {
+    format!("{} {}", primary_artist(artist), title)
+}
+
+#[derive(Debug, PartialEq)]
+struct TubeHit {
+    video_id: String,
+    title: String,
+    channel: String,
+    thumb: String,
+}
+
+/// `"runs": [{"text": ...}]` collapsed to plain text.
+fn runs_text(v: &serde_json::Value) -> String {
+    v.get("runs")
+        .and_then(|r| r.as_array())
+        .map(|runs| {
+            runs.iter()
+                .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
+                .collect::<String>()
+        })
+        .unwrap_or_default()
+}
+
+fn tube_hit(vr: &serde_json::Value) -> Option<TubeHit> {
+    let video_id = vr.get("videoId")?.as_str()?.to_string();
+    if video_id.is_empty() {
+        return None;
+    }
+    let title = vr.get("title").map(runs_text).unwrap_or_default();
+    let channel = ["longBylineText", "ownerText", "shortBylineText"]
+        .into_iter()
+        .filter_map(|k| {
+            let t = runs_text(vr.get(k)?);
+            (!t.is_empty()).then_some(t)
+        })
+        .next()
+        .unwrap_or_default();
+    // Largest thumbnail wins; fall back to the canonical hqdefault URL so
+    // a result without thumbnail metadata still yields a working image.
+    let thumb = vr
+        .get("thumbnail")
+        .and_then(|t| t.get("thumbnails"))
+        .and_then(|t| t.as_array())
+        .and_then(|ts| {
+            ts.iter()
+                .filter_map(|t| Some((t.get("width")?.as_u64()?, t.get("url")?.as_str()?)))
+                .max_by_key(|(w, _)| *w)
+                .map(|(_, u)| u.to_string())
+        })
+        .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
+    Some(TubeHit {
+        video_id,
+        title,
+        channel,
+        thumb,
+    })
+}
+
+/// Every `videoRenderer` anywhere in an InnerTube search response.
+/// Recursive walk: the exact nesting (twoColumn..., sectionList...,
+/// continuationItems) changes often and carries no signal we need.
+fn tube_hits(body: &serde_json::Value) -> Vec<TubeHit> {
+    fn walk(v: &serde_json::Value, out: &mut Vec<TubeHit>) {
+        match v {
+            serde_json::Value::Object(map) => {
+                if let Some(vr) = map.get("videoRenderer") {
+                    if let Some(hit) = tube_hit(vr) {
+                        out.push(hit);
+                    }
+                }
+                for x in map.values() {
+                    walk(x, out);
+                }
+            }
+            serde_json::Value::Array(xs) => {
+                for x in xs {
+                    walk(x, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(body, &mut out);
+    out
+}
+
+/// Does the video title plausibly name the queried track? Exact containment
+/// first, then every significant word — so "Elley Duhé - Middle Of The
+/// Night (Official Video)" matches "MIDDLE OF THE NIGHT" while "PSYCHO
+/// (Official Video)" never matches "Predator".
+fn title_matches(query_title: &str, video_title: &str) -> bool {
+    let q = norm(query_title);
+    let v = norm(video_title);
+    if q.is_empty() {
+        return false;
+    }
+    if v.contains(&q) {
+        return true;
+    }
+    let words: Vec<&str> = q.split_whitespace().filter(|w| w.len() > 2).collect();
+    !words.is_empty() && words.iter().all(|w| v.contains(w))
+}
+
+/// YouTube thumbnail for one entity: first search hit whose channel matches
+/// the headliner and whose title matches the queried title.
+async fn innertube_cover(artist: &str, title: &str) -> Option<Artwork> {
+    if title.trim().is_empty() {
+        return None;
+    }
+    let url = format!(
+        "https://www.youtube.com/youtubei/v1/search?key={}&prettyPrint=false",
+        innertube_key()
+    );
+    let body = serde_json::json!({
+        "context": {"client": {"clientName": "WEB", "clientVersion": "2.20240101.00.00"}},
+        "query": innertube_query(artist, title),
+    });
+    let bytes = super::provider::http_client()
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .bytes()
+        .await
+        .ok()?;
+    // InnerTube search payloads are large; cap well above `bounded()`'s
+    // 256 KiB so legitimate responses are never rejected.
+    const MAX: usize = 2 * 1024 * 1024;
+    if bytes.len() > MAX {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let headliner = primary_artist(artist);
+    tube_hits(&json).into_iter().find_map(|hit| {
+        if !same_artist(&headliner, &hit.channel) {
+            return None;
+        }
+        if !title_matches(title, &hit.title) {
+            return None;
+        }
+        Some(Artwork {
+            url: hit.thumb,
+            source: "youtube".into(),
+            attribution: Some("Thumbnail from YouTube".into()),
+        })
+    })
+}
+
 fn urlencode(s: String) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -463,12 +697,7 @@ fn urlencode(s: String) -> String {
 
 /// Covers + artist image for one entity, cached. Never errors.
 pub async fn artwork_for(artist: &str, track: Option<&str>, album: Option<&str>) -> ArtworkResult {
-    let key = format!(
-        "{}|{}|{}",
-        artist.to_lowercase(),
-        track.unwrap_or("").to_lowercase(),
-        album.unwrap_or("").to_lowercase()
-    );
+    let key = cache_key(artist, track, album);
     if let Some(hit) = cache_get(&key) {
         return hit;
     }
@@ -483,12 +712,16 @@ pub async fn artwork_for(artist: &str, track: Option<&str>, album: Option<&str>)
         deezer_artist_picture(artist),
     );
     let result = ArtworkResult { cover_url, artist_image };
-    // Don't cache cover misses: a slow provider or a transient MB 503 must
-    // not pin a null for 24h. Artist-only lookups always cache.
+    // Hits cache for a day; misses cache briefly so one slow provider or
+    // transient MB 503 neither pins a null for 24h nor re-hammers the
+    // chain on every page load. Artist-only lookups always cache.
     let cover_requested = track.is_some() || album.is_some();
-    if result.cover_url.is_some() || !cover_requested {
-        cache_put(&key, &result);
-    }
+    let ttl = if result.cover_url.is_some() || !cover_requested {
+        HIT_TTL
+    } else {
+        MISS_TTL
+    };
+    cache_put(&key, &result, ttl);
     result
 }
 
@@ -529,6 +762,131 @@ mod artwork_tests {
         assert!(same_artist("Beyonce", "Beyoncé"));
         assert!(!same_artist("Ride", "Morcheeba"));
         assert!(!same_artist("Top Dawg Entertainment", "FLIXTERR"));
+    }
+
+    #[test]
+    fn cache_key_normalizes_case_and_whitespace() {
+        use super::cache_key;
+        let a = cache_key("  Slowdive ", Some("Alison"), None);
+        let b = cache_key("slowdive", Some("  ALISON  "), None);
+        assert_eq!(a, b);
+        assert_ne!(a, cache_key("Slowdive", Some("Alison "), Some("X")));
+    }
+
+    #[test]
+    fn cache_honors_per_entry_ttl() {
+        use super::{cache_get, cache_key, cache_put, ArtworkResult};
+        use std::time::Duration;
+        let val = ArtworkResult::default();
+        let hit_key = cache_key("ttl-hit-artist-xyz", Some("ttl-hit-track-xyz"), None);
+        cache_put(&hit_key, &val, Duration::from_secs(3600));
+        assert!(cache_get(&hit_key).is_some());
+        let miss_key = cache_key("ttl-miss-artist-xyz", Some("ttl-miss-track-xyz"), None);
+        cache_put(&miss_key, &val, Duration::ZERO);
+        assert!(cache_get(&miss_key).is_none());
+    }
+
+    #[test]
+    fn cache_evicts_oldest_past_cap() {
+        use super::{evict_if_needed, CacheEntry, CACHE_CAP};
+        use std::collections::HashMap;
+        use std::time::{Duration, Instant};
+        // Local map: no interference with the global cache other tests use.
+        let mut map: HashMap<String, CacheEntry> = HashMap::new();
+        for i in 0..(CACHE_CAP + 50) {
+            map.insert(
+                format!("k{i}"),
+                CacheEntry {
+                    at: Instant::now(),
+                    ttl: Duration::from_secs(3600),
+                    value: super::ArtworkResult::default(),
+                },
+            );
+        }
+        evict_if_needed(&mut map);
+        assert!(map.len() <= CACHE_CAP, "len = {}", map.len());
+        // Expired entries go first once the cap is hit again.
+        map.insert(
+            "stale".to_string(),
+            CacheEntry {
+                at: Instant::now() - Duration::from_secs(7200),
+                ttl: Duration::from_secs(60),
+                value: super::ArtworkResult::default(),
+            },
+        );
+        for i in 0..600 {
+            map.insert(
+                format!("fresh{i}"),
+                CacheEntry {
+                    at: Instant::now(),
+                    ttl: Duration::from_secs(3600),
+                    value: super::ArtworkResult::default(),
+                },
+            );
+        }
+        evict_if_needed(&mut map);
+        assert!(!map.contains_key("stale"));
+        assert!(map.len() <= CACHE_CAP, "len = {}", map.len());
+    }
+
+    #[test]
+    fn innertube_query_uses_headliner_and_title() {
+        use super::innertube_query;
+        assert_eq!(
+            innertube_query("milet & MAN WITH A MISSION", "REACH OUT"),
+            "milet REACH OUT"
+        );
+    }
+
+    #[test]
+    fn video_title_guard_accepts_and_rejects() {
+        use super::title_matches;
+        assert!(title_matches(
+            "MIDDLE OF THE NIGHT",
+            "Elley Duhé - Middle Of The Night (Official Video)"
+        ));
+        assert!(!title_matches("Predator", "Anne-Marie x Aitch - PSYCHO (Official Video)"));
+        assert!(!title_matches("REACH OUT", "milet「One Touch」MUSIC VIDEO"));
+        assert!(!title_matches("", "Anything"));
+    }
+
+    #[test]
+    fn tube_hits_parses_renderers_and_picks_largest_thumb() {
+        use super::tube_hits;
+        let body = serde_json::json!({
+            "contents": {
+                "sectionListRenderer": {
+                    "contents": [{
+                        "itemSectionRenderer": {
+                            "contents": [
+                                {"videoRenderer": {
+                                    "videoId": "abc123",
+                                    "title": {"runs": [{"text": "Slowdive - Alison"}]},
+                                    "longBylineText": {"runs": [{"text": "Slowdive - Topic"}]},
+                                    "thumbnail": {"thumbnails": [
+                                        {"url": "https://i.ytimg.com/vi/abc123/hqdefault.jpg", "width": 480},
+                                        {"url": "https://i.ytimg.com/vi/abc123/maxresdefault.jpg", "width": 1280},
+                                    ]},
+                                }},
+                                {"videoRenderer": {
+                                    "videoId": "nothumb1",
+                                    "title": {"runs": [{"text": "Other"}]},
+                                    "ownerText": {"runs": [{"text": "Someone"}]},
+                                }},
+                                {"adRenderer": {}},
+                            ]
+                        }
+                    }]
+                }
+            }
+        });
+        let hits = tube_hits(&body);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].video_id, "abc123");
+        assert_eq!(hits[0].channel, "Slowdive - Topic");
+        assert_eq!(hits[0].thumb, "https://i.ytimg.com/vi/abc123/maxresdefault.jpg");
+        // Missing thumbnails fall back to the canonical hqdefault URL.
+        assert_eq!(hits[1].thumb, "https://i.ytimg.com/vi/nothumb1/hqdefault.jpg");
     }
 
     #[test]

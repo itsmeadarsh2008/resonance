@@ -20,7 +20,43 @@ function keyOf(k: ArtworkKey) {
   return `${k.artist}|||${k.track ?? ""}|||${k.album ?? ""}`;
 }
 
-/** Batch-fetch artwork for a set of entities (parallel, cached server-side). */
+/** Session memory: tiles remount on every tab switch, the network should not. */
+const clientCache = new Map<string, ArtworkEntry>();
+/** In-flight dedupe: one request per key no matter how many tiles ask. */
+const inflight = new Map<string, Promise<ArtworkEntry>>();
+
+function fetchEntry(
+  key: string,
+  token: string,
+  item: ArtworkKey,
+): Promise<ArtworkEntry> {
+  const cached = clientCache.get(key);
+  if (cached) return Promise.resolve(cached);
+  let p = inflight.get(key);
+  if (!p) {
+    const params = new URLSearchParams({ artist: item.artist });
+    if (item.track) params.set("track", item.track);
+    if (item.album) params.set("album", item.album);
+    p = api<ArtworkEntry>(
+      `/api/v1/metadata/artwork?${params.toString()}`,
+      token,
+    ).then(
+      (entry) => {
+        inflight.delete(key);
+        clientCache.set(key, entry);
+        return entry;
+      },
+      (err) => {
+        inflight.delete(key);
+        throw err;
+      },
+    );
+    inflight.set(key, p);
+  }
+  return p;
+}
+
+/** Batch-fetch artwork for a set of entities (cached client- and server-side). */
 export function useArtworks(items: ArtworkKey[]) {
   const { session } = useAuth();
   const [art, setArt] = useState<Record<string, ArtworkEntry>>({});
@@ -29,24 +65,29 @@ export function useArtworks(items: ArtworkKey[]) {
   useEffect(() => {
     if (!session || items.length === 0) return;
     let live = true;
+    // Serve what the session already knows immediately; fetch the rest once.
+    const base: Record<string, ArtworkEntry> = {};
+    const missing: { key: string; item: ArtworkKey }[] = [];
+    for (const item of items) {
+      const k = keyOf(item);
+      const hit = clientCache.get(k);
+      if (hit) base[k] = hit;
+      else missing.push({ key: k, item });
+    }
+    if (Object.keys(base).length > 0) setArt(base);
+    if (missing.length === 0) return;
     (async () => {
       const out: Record<string, ArtworkEntry> = {};
       await Promise.all(
-        items.map(async (item) => {
+        missing.map(async ({ key, item }) => {
           try {
-            const params = new URLSearchParams({ artist: item.artist });
-            if (item.track) params.set("track", item.track);
-            if (item.album) params.set("album", item.album);
-            out[keyOf(item)] = await api<ArtworkEntry>(
-              `/api/v1/metadata/artwork?${params.toString()}`,
-              session.token,
-            );
+            out[key] = await fetchEntry(key, session.token, item);
           } catch {
             /* art is decorative; the row renders without it */
           }
         }),
       );
-      if (live) setArt(out);
+      if (live) setArt({ ...base, ...out });
     })();
     return () => {
       live = false;
