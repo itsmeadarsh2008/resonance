@@ -60,6 +60,7 @@ check("clock rendered", (await page.locator("[title*='plays']").count()) > 0);
 // History
 await page.goto(`${WEB}/history`, { waitUntil: "networkidle" });
 await page.getByText("Listening history").waitFor({ timeout: 10000 }).catch(() => {});
+await page.locator("text=Alison").first().waitFor({ timeout: 10000 }).catch(() => {});
 check("history shows scrobble", (await page.locator("text=Alison").count()) > 0);
 
 // Now-playing card reflects the live scrobble state (back on the dashboard)

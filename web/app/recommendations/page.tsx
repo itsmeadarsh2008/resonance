@@ -80,7 +80,7 @@ export default function RecommendationsPage() {
                     <img
                       src={art[artKey(r.artist, r.track)]!.cover!.url}
                       alt=""
-                      className="size-10 shrink-0 rounded-md object-cover"
+                      className="size-10 shrink-0 rounded-md bg-muted object-contain"
                       loading="lazy"
                     />
                   ) : (

@@ -128,12 +128,12 @@ function FeatureCard({
   fallback: string;
 }) {
   return (
-    <div className="relative overflow-hidden rounded-xl border">
+    <div className="relative overflow-hidden rounded-lg border bg-muted">
       {image ? (
         // eslint-disable-next-line @next/next/no-img-element
-        <img src={image} alt={title} className="aspect-[4/5] w-full object-cover" loading="lazy" />
+        <img src={image} alt={title} className="h-auto w-full" loading="lazy" />
       ) : (
-        <div className="flex aspect-[4/5] w-full items-center justify-center bg-muted font-mono text-4xl font-bold text-muted-foreground">
+        <div className="flex min-h-40 w-full items-center justify-center font-mono text-4xl font-bold text-muted-foreground">
           {fallback}
         </div>
       )}
@@ -205,14 +205,14 @@ export default function DashboardPage() {
           <img
             src={art[artKey(np.artist, np.track, np.album)]!.cover!.url}
             alt={`${np.album ?? np.track} cover`}
-            className="size-16 shrink-0 rounded-md object-cover"
+            className="size-16 shrink-0 rounded-md bg-muted object-contain"
           />
         ) : (
           // eslint-disable-next-line @next/next/no-img-element
           <img
             src="/avatar.jpg"
             alt={`${session.username} profile image`}
-            className="size-16 shrink-0 rounded-md object-cover"
+            className="size-16 shrink-0 rounded-md bg-muted object-contain"
           />
         )}
         <div className="min-w-0">
@@ -334,14 +334,14 @@ export default function DashboardPage() {
             />
           )}
           <ol className="mt-3 flex flex-col gap-3">
-            {wrapped.data?.top_albums.slice(1).map((a) => (
+            {wrapped.data?.top_albums.slice(1).map((a, i) => (
               <li key={`${a.artist}-${a.album}`} className="flex items-center gap-3">
                 {art[artKey(a.artist, undefined, a.album)]?.cover ? (
                   // eslint-disable-next-line @next/next/no-img-element
                   <img
                     src={art[artKey(a.artist, undefined, a.album)]!.cover!.url}
                     alt=""
-                    className="size-10 shrink-0 rounded-md object-cover"
+                    className="size-10 shrink-0 rounded-md bg-muted object-contain"
                     loading="lazy"
                   />
                 ) : (
@@ -355,6 +355,9 @@ export default function DashboardPage() {
                     {a.artist} · {a.plays} plays
                   </div>
                 </div>
+                <span className="shrink-0 font-mono text-xs text-muted-foreground">
+                  {String(i + 2).padStart(2, "0")}
+                </span>
               </li>
             ))}
           </ol>
@@ -380,7 +383,7 @@ export default function DashboardPage() {
                   <img
                     src={art[artKey(t.artist, t.track)]!.cover!.url}
                     alt=""
-                    className="size-11 shrink-0 rounded-md object-cover"
+                    className="size-11 shrink-0 rounded-md bg-muted object-contain"
                     loading="lazy"
                   />
                 ) : (
