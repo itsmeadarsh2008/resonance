@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/use-api";
+import Link from "next/link";
 import { IconRss, IconUser } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -169,7 +170,9 @@ export default function FriendsPage() {
                     <Avatar className="size-6 rounded-md">
                       <AvatarFallback className="rounded-md text-[10px]">{initials(f.user)}</AvatarFallback>
                     </Avatar>
-                    <span className="font-medium">{f.user}</span>
+                    <Link className="font-medium underline-offset-4 hover:underline" href={`/user/${f.user}`}>
+                      {f.user}
+                    </Link>
                     {f.type === "love" ? (
                       <span className="truncate">
                         loved {f.artist} — {f.track}
@@ -205,7 +208,9 @@ export default function FriendsPage() {
                       <Avatar className="size-6 rounded-md">
                         <AvatarFallback className="rounded-md text-[10px]">{initials(f.username)}</AvatarFallback>
                       </Avatar>
-                      {f.username}
+                      <Link className="underline-offset-4 hover:underline" href={`/user/${f.username}`}>
+                        {f.username}
+                      </Link>
                     </span>
                     <span className="flex gap-1">
                       <Button
@@ -246,7 +251,9 @@ export default function FriendsPage() {
                   <Avatar className="size-6 rounded-md">
                     <AvatarFallback className="rounded-md text-[10px]">{initials(f.username)}</AvatarFallback>
                   </Avatar>
-                  {f.username}
+                  <Link className="underline-offset-4 hover:underline" href={`/user/${f.username}`}>
+                    {f.username}
+                  </Link>
                 </div>
               ))}
             </CardContent>

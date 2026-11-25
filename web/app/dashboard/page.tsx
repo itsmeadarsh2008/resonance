@@ -4,9 +4,15 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 
+import { IconHeart } from "@tabler/icons-react";
+
+import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/use-api";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Obsessions } from "@/components/obsessions";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -167,6 +173,34 @@ export default function DashboardPage() {
   );
 
   const np = nowPlaying.data?.now_playing ?? null;
+  const loves = useApi<{ items: { artist: string; track: string }[] }>(
+    session ? `/api/v1/users/${session.username}/loves` : null,
+  );
+  const [lovedOverride, setLovedOverride] = useState<boolean | null>(null);
+  useEffect(() => {
+    setLovedOverride(null);
+  }, [np?.artist, np?.track]);
+  const isLoved =
+    lovedOverride ??
+    (np
+      ? (loves.data?.items.some((l) => l.artist === np.artist && l.track === np.track) ?? false)
+      : false);
+
+  async function toggleLove() {
+    if (!np || !session) return;
+    const next = !isLoved;
+    setLovedOverride(next);
+    try {
+      await api(`/api/v1/users/${session.username}/loves`, session.token, {
+        method: "POST",
+        body: JSON.stringify({ artist: np.artist, track: np.track, loved: next }),
+      });
+      loves.reload();
+    } catch {
+      setLovedOverride(!next);
+    }
+  }
+
   const art = useArtworks([
     ...(np ? [{ artist: np.artist, track: np.track, album: np.album }] : []),
     ...(wrapped.data?.top_artists.map((a) => ({ artist: a.artist })) ?? []),
@@ -200,21 +234,12 @@ export default function DashboardPage() {
   return (
     <div className="flex flex-col gap-8">
       <div className="flex items-center gap-4">
-        {np && art[artKey(np.artist, np.track, np.album)]?.cover ? (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img
-            src={art[artKey(np.artist, np.track, np.album)]!.cover!.url}
-            alt={`${np.album ?? np.track} cover`}
-            className="size-16 shrink-0 rounded-md object-cover"
-          />
-        ) : (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img
-            src="/avatar.jpg"
-            alt={`${session.username} profile image`}
-            className="size-16 shrink-0 rounded-md object-cover"
-          />
-        )}
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img
+          src="/avatar.jpg"
+          alt={`${session.username} profile image`}
+          className="size-16 shrink-0 rounded-md object-cover"
+        />
         <div className="min-w-0">
           <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">
             {period === "all" ? "All time stats" : `This ${period}`}
@@ -222,13 +247,46 @@ export default function DashboardPage() {
           <h1 className="truncate font-heading text-2xl font-bold md:text-3xl">
             Good to see you, {session.username}
           </h1>
-          {np && (
-            <p className="mt-1 truncate text-sm text-muted-foreground">
-              Now playing — {np.artist} — {np.track}
-            </p>
-          )}
         </div>
       </div>
+
+      {np && (
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between pb-2">
+            <CardTitle className="text-sm font-medium">Now playing</CardTitle>
+            <Badge>Live</Badge>
+          </CardHeader>
+          <CardContent className="flex items-center gap-4">
+            {art[artKey(np.artist, np.track, np.album)]?.cover ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={art[artKey(np.artist, np.track, np.album)]!.cover!.url}
+                alt={`${np.album ?? np.track} cover`}
+                className="size-16 shrink-0 rounded-md object-cover"
+              />
+            ) : (
+              <span className="size-16 shrink-0 rounded-md bg-muted" />
+            )}
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-lg font-semibold">
+                {np.artist} — {np.track}
+              </div>
+              {np.album && (
+                <div className="truncate text-sm text-muted-foreground">{np.album}</div>
+              )}
+            </div>
+            <Button
+              variant={isLoved ? "secondary" : "outline"}
+              size="icon"
+              onClick={toggleLove}
+              aria-label={isLoved ? "Unlove this track" : "Love this track"}
+              title={isLoved ? "Loved" : "Love"}
+            >
+              <IconHeart data-icon="inline-start" fill={isLoved ? "currentColor" : "none"} />
+            </Button>
+          </CardContent>
+        </Card>
+      )}
 
       <div className="grid gap-8 lg:grid-cols-2">
         <div>
@@ -400,6 +458,21 @@ export default function DashboardPage() {
             ))}
           </ol>
         </div>
+      </div>
+
+      <div>
+        <h2 className="mb-4 text-xs font-medium uppercase tracking-widest text-muted-foreground">
+          Current obsessions
+        </h2>
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">On repeat</CardTitle>
+            <CardDescription>Heavy rotation · last 7 days vs the week before</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <Obsessions username={session.username} />
+          </CardContent>
+        </Card>
       </div>
 
       <Card>

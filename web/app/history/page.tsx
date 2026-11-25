@@ -1,23 +1,43 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { IconHeart, IconHistory, IconTrash } from "@tabler/icons-react";
 
 import { api, type ListenItem } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { useApi } from "@/lib/use-api";
+import { useArtworks } from "@/lib/use-artwork";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
+
+function relativeTime(iso: string) {
+  const diff = Date.now() - new Date(iso).getTime();
+  const m = Math.floor(diff / 60000);
+  if (m < 1) return "just now";
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  const d = Math.floor(h / 24);
+  if (d < 7) return `${d}d ago`;
+  return new Date(iso).toLocaleDateString();
+}
+
+function dayLabel(iso: string) {
+  const date = new Date(iso);
+  const today = new Date();
+  const yesterday = new Date();
+  yesterday.setDate(today.getDate() - 1);
+  const sameDay = (a: Date, b: Date) =>
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate();
+  if (sameDay(date, today)) return "Today";
+  if (sameDay(date, yesterday)) return "Yesterday";
+  return date.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
+}
 
 export default function HistoryPage() {
   const { session } = useAuth();
@@ -55,12 +75,44 @@ export default function HistoryPage() {
     load(null);
   }, [load]);
 
-  async function love(item: ListenItem, loved: boolean) {
+  const loves = useApi<{ items: { artist: string; track: string }[] }>(
+    session ? `/api/v1/users/${session.username}/loves` : null,
+  );
+  const lovedSet = useMemo(
+    () => new Set((loves.data?.items ?? []).map((l) => `${l.artist}\n${l.track}`)),
+    [loves.data],
+  );
+
+  const art = useArtworks(
+    items.map((l) => ({ artist: l.artist, track: l.track, album: l.album })),
+  );
+  const artKey = (artist: string, track?: string | null, album?: string | null) =>
+    `${artist}|||${track ?? ""}|||${album ?? ""}`;
+
+  const groups = useMemo(() => {
+    const out: { label: string; rows: ListenItem[] }[] = [];
+    for (const item of items) {
+      const label = dayLabel(item.listened_at);
+      const last = out[out.length - 1];
+      if (last && last.label === label) last.rows.push(item);
+      else out.push({ label, rows: [item] });
+    }
+    return out;
+  }, [items]);
+
+  async function toggleLove(item: ListenItem) {
     if (!session) return;
-    await api(`/api/v1/users/${session.username}/loves`, session.token, {
-      method: "POST",
-      body: JSON.stringify({ artist: item.artist, track: item.track, loved }),
-    });
+    const key = `${item.artist}\n${item.track}`;
+    const next = !lovedSet.has(key);
+    try {
+      await api(`/api/v1/users/${session.username}/loves`, session.token, {
+        method: "POST",
+        body: JSON.stringify({ artist: item.artist, track: item.track, loved: next }),
+      });
+      loves.reload();
+    } catch {
+      /* the row keeps its previous state */
+    }
   }
 
   async function remove(item: ListenItem) {
@@ -81,69 +133,108 @@ export default function HistoryPage() {
         <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">Library</p>
         <h1 className="font-heading text-2xl font-bold">Listening history</h1>
       </div>
-    <Card>
-      <CardHeader>
-        <CardTitle className="text-base">Latest first</CardTitle>
-        <CardDescription>Deleting here is permanent.</CardDescription>
-      </CardHeader>
-      <CardContent>
-        {loading && items.length === 0 ? (
-          <div className="flex flex-col gap-2">
-            <Skeleton className="h-8 w-full" />
-            <Skeleton className="h-8 w-full" />
-            <Skeleton className="h-8 w-full" />
-          </div>
-        ) : items.length === 0 ? (
-          <Empty>
-            <EmptyHeader>
-              <EmptyMedia variant="icon">
-                <IconHistory />
-              </EmptyMedia>
-              <EmptyTitle>No scrobbles yet</EmptyTitle>
-              <EmptyDescription>
-                Point a client at this server and your history lands here.
-              </EmptyDescription>
-            </EmptyHeader>
-          </Empty>
-        ) : (
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Track</TableHead>
-                <TableHead>Played</TableHead>
-                <TableHead className="w-24 text-right">Actions</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {items.map((l) => (
-                <TableRow key={l.id}>
-                  <TableCell>
-                    {l.artist} — {l.track}
-                    {l.album && <span className="text-muted-foreground"> · {l.album}</span>}
-                  </TableCell>
-                  <TableCell className="whitespace-nowrap text-muted-foreground">
-                    {new Date(l.listened_at).toLocaleString()}
-                  </TableCell>
-                  <TableCell className="text-right">
-                    <Button variant="ghost" size="icon" title="Love" onClick={() => love(l, true)}>
-                      <IconHeart data-icon="inline-start" />
-                    </Button>
-                    <Button variant="ghost" size="icon" title="Delete" onClick={() => remove(l)}>
-                      <IconTrash data-icon="inline-start" />
-                    </Button>
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        )}
-        {!done && items.length > 0 && (
-          <Button variant="outline" className="mt-2" onClick={() => load(cursor)}>
-            Load more
-          </Button>
-        )}
-      </CardContent>
-    </Card>
+      <Card>
+        <CardContent className="pt-4">
+          {loading && items.length === 0 ? (
+            <div className="flex flex-col gap-2">
+              <Skeleton className="h-12 w-full" />
+              <Skeleton className="h-12 w-full" />
+              <Skeleton className="h-12 w-full" />
+            </div>
+          ) : items.length === 0 ? (
+            <Empty>
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  <IconHistory />
+                </EmptyMedia>
+                <EmptyTitle>No scrobbles yet</EmptyTitle>
+                <EmptyDescription>
+                  Point a client at this server and your history lands here.
+                </EmptyDescription>
+              </EmptyHeader>
+            </Empty>
+          ) : (
+            groups.map((g) => (
+              <div key={g.label} className="mb-4 last:mb-0">
+                <p className="mb-1 text-xs font-medium uppercase tracking-widest text-muted-foreground">
+                  {g.label}
+                </p>
+                <ol className="flex flex-col">
+                  {g.rows.map((l) => {
+                    const loved = lovedSet.has(`${l.artist}\n${l.track}`);
+                    return (
+                      <li
+                        key={l.id}
+                        className="flex items-center gap-3 border-b py-2.5 last:border-0"
+                      >
+                        {art[artKey(l.artist, l.track, l.album)]?.cover ? (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img
+                            src={art[artKey(l.artist, l.track, l.album)]!.cover!.url}
+                            alt=""
+                            className="size-11 shrink-0 rounded-md object-cover"
+                            loading="lazy"
+                          />
+                        ) : (
+                          <span className="size-11 shrink-0 rounded-md bg-muted" />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-sm font-medium">
+                            {l.artist} — {l.track}
+                          </div>
+                          <div className="truncate text-xs text-muted-foreground">
+                            {[l.album, relativeTime(l.listened_at)]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </div>
+                        </div>
+                        <span
+                          className="hidden shrink-0 text-xs text-muted-foreground sm:inline"
+                          title={new Date(l.listened_at).toLocaleString()}
+                        >
+                          {new Date(l.listened_at).toLocaleTimeString([], {
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}
+                        </span>
+                        <span className="flex shrink-0">
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            title={loved ? "Loved" : "Love"}
+                            aria-label={loved ? `Unlove ${l.track}` : `Love ${l.track}`}
+                            onClick={() => toggleLove(l)}
+                          >
+                            <IconHeart
+                              data-icon="inline-start"
+                              fill={loved ? "currentColor" : "none"}
+                              className={loved ? "text-primary" : undefined}
+                            />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            title="Delete (permanent)"
+                            onClick={() => remove(l)}
+                          >
+                            <IconTrash data-icon="inline-start" />
+                          </Button>
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ol>
+              </div>
+            ))
+          )}
+          {!done && items.length > 0 && (
+            <Button variant="outline" className="mt-2" onClick={() => load(cursor)}>
+              Load more
+            </Button>
+          )}
+        </CardContent>
+      </Card>
+      <p className="text-xs text-muted-foreground">Deleting here is permanent.</p>
     </div>
   );
 }

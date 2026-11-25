@@ -383,6 +383,34 @@ pub async fn set_love_native(
     }
 }
 
+/// Loved tracks for the love-toggle state (§4.1 love/unlove).
+pub async fn list_loves_native(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "read") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    if let Err(e) = self_only(&caller, &user.id) {
+        return e;
+    }
+    let items = listens::loved_tracks(&db, &user.id, i64::MAX).unwrap_or_default();
+    Json(serde_json::json!({ "items": items.iter().map(|(a, t)| {
+        serde_json::json!({ "artist": a, "track": t })
+    }).collect::<Vec<_>>() }))
+    .into_response()
+}
+
 pub async fn now_playing_native(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1000,6 +1028,122 @@ pub async fn wrapped(
         "activity": {"start": activity_start.format("%Y-%m-%d").to_string(), "weeks": activity_weeks},
     }))
     .into_response()
+}
+
+/// Public profile header (SPEC §9.1): identity plus a few headline counts.
+/// No self_only: profiles are visible to any authenticated user.
+pub async fn user_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let _ = match native_auth(&state, &headers, "read") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    let created_at: i64 = db
+        .query_row(
+            "SELECT created_at FROM users WHERE id = ?1",
+            rusqlite::params![user.id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    Json(serde_json::json!({
+        "username": user.username, "display_name": user.display_name,
+        "created_at": created_at, "scrobble_count": user.scrobble_count,
+    }))
+    .into_response()
+}
+
+/// Current obsessions: heavy rotation over the last 7 days with movement
+/// against the prior 7 days (rank_delta, null = new entry).
+pub async fn user_obsessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let _ = match native_auth(&state, &headers, "read") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    let now_ts = chrono::Utc::now().timestamp();
+    let week_ago = now_ts - 7 * 86400;
+    let two_weeks_ago = now_ts - 14 * 86400;
+    // Previous-window ranks over ALL tracks (not just current top 10).
+    let mut prev_rank: HashMap<(String, String), i64> = HashMap::new();
+    if let Ok(mut stmt) = db.prepare(
+        "SELECT raw_artist, raw_track, COUNT(*) FROM listens
+         WHERE user_id = ?1 AND listened_at >= ?2 AND listened_at < ?3
+         GROUP BY raw_artist, raw_track ORDER BY COUNT(*) DESC",
+    ) {
+        if let Ok(rows) = stmt.query_map(
+            rusqlite::params![user.id, two_weeks_ago, week_ago],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        ) {
+            for (rank, row) in rows.flatten().enumerate() {
+                prev_rank.entry((row.0, row.1)).or_insert(rank as i64 + 1);
+            }
+        }
+    }
+    let mut items: Vec<serde_json::Value> = Vec::new();
+    if let Ok(mut stmt) = db.prepare(
+        "SELECT raw_artist, raw_track, MAX(raw_album),
+                SUM(CASE WHEN listened_at >= ?2 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN listened_at < ?2 THEN 1 ELSE 0 END)
+         FROM listens WHERE user_id = ?1 AND listened_at >= ?3
+         GROUP BY raw_artist, raw_track
+         ORDER BY SUM(CASE WHEN listened_at >= ?2 THEN 1 ELSE 0 END) DESC LIMIT 10",
+    ) {
+        if let Ok(rows) = stmt.query_map(
+            rusqlite::params![user.id, week_ago, two_weeks_ago],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            },
+        ) {
+            for (i, row) in rows.flatten().enumerate() {
+                let rank = i as i64 + 1;
+                let delta = prev_rank
+                    .get(&(row.0.clone(), row.1.clone()))
+                    .map(|prev| prev - rank);
+                items.push(serde_json::json!({
+                    "artist": row.0, "track": row.1, "album": row.2,
+                    "plays": row.3, "prev_plays": row.4,
+                    "rank": rank, "rank_delta": delta,
+                    "is_new": delta.is_none(),
+                }));
+            }
+        }
+    }
+    Json(serde_json::json!({ "user": user.username, "window_days": 7, "items": items }))
+        .into_response()
 }
 
 /// Taste compatibility between two users (SPEC §10.2): Jaccard similarity

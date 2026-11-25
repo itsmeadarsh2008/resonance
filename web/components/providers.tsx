@@ -61,13 +61,18 @@ function Shell({ children }: { children: ReactNode }) {
         <div className="mt-auto flex flex-col items-center gap-1">
           {session ? (
             <>
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src="/avatar.jpg"
-                alt={`${session.username} profile image`}
+              <Link
+                href={`/user/${session.username}`}
+                aria-label="Your profile"
                 title={session.username}
-                className="size-10 rounded-lg object-cover"
-              />
+              >
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src="/avatar.jpg"
+                  alt={`${session.username} profile image`}
+                  className="size-10 rounded-lg object-cover"
+                />
+              </Link>
               <Button
                 variant="ghost"
                 size="icon"

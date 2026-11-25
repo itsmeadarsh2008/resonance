@@ -70,7 +70,10 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/users/{name}/listens/{id}",
             delete(native::delete_listen_native),
         )
-        .route("/api/v1/users/{name}/loves", post(native::set_love_native))
+        .route(
+            "/api/v1/users/{name}/loves",
+            post(native::set_love_native).get(native::list_loves_native),
+        )
         .route(
             "/api/v1/users/{name}/nowplaying",
             get(native::now_playing_native),
@@ -149,6 +152,11 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/users/{name}/compare",
             get(native::compare_taste),
+        )
+        .route("/api/v1/users/{name}/profile", get(native::user_profile))
+        .route(
+            "/api/v1/users/{name}/obsessions",
+            get(native::user_obsessions),
         )
         .route("/api/v1/stream", get(native::sse_stream))
         // Portability (§12)
