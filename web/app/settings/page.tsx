@@ -10,6 +10,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { MAX_UPLOAD_BYTES, useAppearance, type Align } from "@/components/appearance";
 
 interface Rule {
   id: string;
@@ -29,6 +31,11 @@ export default function SettingsPage() {
   const [replacement, setReplacement] = useState("");
   const [appLabel, setAppLabel] = useState("");
   const [newSecret, setNewSecret] = useState<string | null>(null);
+  const appearance = useAppearance();
+  const [fontDraft, setFontDraft] = useState(appearance.settings.font);
+  const [fontNote, setFontNote] = useState<string | null>(null);
+  const [bgDraft, setBgDraft] = useState("");
+  const [bgNote, setBgNote] = useState<string | null>(null);
 
   useEffect(() => {
     if (session === null) router.replace("/login");
@@ -81,12 +88,165 @@ export default function SettingsPage() {
     tokens.reload();
   }
 
+  function applyFont() {
+    const err = appearance.setFont(fontDraft);
+    setFontNote(err ?? `“${appearance.settings.font || fontDraft.trim()}” applied.`);
+  }
+
+  function applyBackgroundUrl() {
+    const err = appearance.setBackgroundUrl(bgDraft);
+    setBgNote(err ?? "Backdrop updated.");
+    if (!err) setBgDraft("");
+  }
+
+  function uploadBackground(file: File | undefined) {
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      setBgNote("That file is not an image.");
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setBgNote(`Image is too large for browser storage (max ${(MAX_UPLOAD_BYTES / 1024 / 1024).toFixed(1)} MB).`);
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const err = appearance.setBackgroundUrl(String(reader.result ?? ""));
+      setBgNote(err ?? "Backdrop updated.");
+    };
+    reader.onerror = () => setBgNote("Could not read that file.");
+    reader.readAsDataURL(file);
+  }
+
   return (
     <div className="flex flex-col gap-6">
       <div>
         <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">Customize</p>
         <h1 className="font-heading text-2xl font-bold">Settings</h1>
       </div>
+      <Card>
+        <CardHeader>
+          <CardTitle>Appearance</CardTitle>
+          <CardDescription>
+            Layout, typeface and backdrop. Stored in this browser only.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-6">
+          <Field>
+            <FieldLabel id="align-label">Content position on large screens</FieldLabel>
+            <ToggleGroup
+              value={[appearance.settings.align]}
+              onValueChange={(v) => {
+                if (v[0]) appearance.setAlign(v[0] as Align);
+              }}
+              aria-labelledby="align-label"
+            >
+              {(["left", "center", "right"] as const).map((a) => (
+                <ToggleGroupItem key={a} value={a} aria-label={`Align ${a}`}>
+                  {a[0].toUpperCase() + a.slice(1)}
+                </ToggleGroupItem>
+              ))}
+            </ToggleGroup>
+          </Field>
+
+          <Field>
+            <FieldLabel htmlFor="font-name">Typeface (Google Fonts via coollabs proxy)</FieldLabel>
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <Input
+                id="font-name"
+                placeholder="e.g. Fraunces, Inter, JetBrains Mono"
+                value={fontDraft}
+                onChange={(e) => {
+                  setFontDraft(e.target.value);
+                  setFontNote(null);
+                }}
+                onKeyDown={(e) => e.key === "Enter" && applyFont()}
+              />
+              <div className="flex gap-2">
+                <Button onClick={applyFont}>Apply</Button>
+                <Button
+                  variant="outline"
+                  onClick={() => {
+                    appearance.clearFont();
+                    setFontDraft("");
+                    setFontNote("Back to the theme default.");
+                  }}
+                >
+                  Default
+                </Button>
+              </div>
+            </div>
+            {appearance.settings.font && (
+              <p className="text-2xl" style={{ fontFamily: `"${appearance.settings.font}", sans-serif` }}>
+                {appearance.settings.font} — the quick brown fox
+              </p>
+            )}
+            {fontNote && <p className="text-sm text-muted-foreground">{fontNote}</p>}
+          </Field>
+
+          <Field>
+            <FieldLabel htmlFor="bg-url">Backdrop image</FieldLabel>
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <Input
+                id="bg-url"
+                placeholder="https://… or pick a file below"
+                value={bgDraft}
+                onChange={(e) => {
+                  setBgDraft(e.target.value);
+                  setBgNote(null);
+                }}
+                onKeyDown={(e) => e.key === "Enter" && applyBackgroundUrl()}
+              />
+              <div className="flex gap-2">
+                <Button onClick={applyBackgroundUrl}>Set URL</Button>
+                <Button
+                  variant="outline"
+                  onClick={() => document.getElementById("bg-upload")?.click()}
+                >
+                  Upload
+                </Button>
+                <input
+                  id="bg-upload"
+                  type="file"
+                  accept="image/*"
+                  className="sr-only"
+                  onChange={(e) => {
+                    uploadBackground(e.target.files?.[0]);
+                    e.target.value = "";
+                  }}
+                />
+                {appearance.settings.backgroundUrl && (
+                  <Button variant="ghost" onClick={() => {
+                    appearance.clearBackground();
+                    setBgNote("Backdrop removed.");
+                  }}>
+                    Clear
+                  </Button>
+                )}
+              </div>
+            </div>
+            <div className="flex items-center gap-3">
+              <label htmlFor="bg-dim" className="text-sm text-muted-foreground">
+                Dim
+              </label>
+              <input
+                id="bg-dim"
+                type="range"
+                min={0}
+                max={90}
+                step={5}
+                value={appearance.settings.backgroundDim}
+                onChange={(e) => appearance.setBackgroundDim(Number(e.target.value))}
+                className="w-full max-w-xs accent-primary"
+              />
+              <span className="font-mono text-sm tabular-nums">
+                {appearance.settings.backgroundDim}%
+              </span>
+            </div>
+            {bgNote && <p className="text-sm text-muted-foreground">{bgNote}</p>}
+          </Field>
+        </CardContent>
+      </Card>
       <Card>
         <CardHeader>
           <CardTitle>Normalization rules</CardTitle>

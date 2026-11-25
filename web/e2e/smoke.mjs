@@ -81,6 +81,50 @@ check("import toggle group", (await page.getByRole("group", { name: /import sour
 await page.goto(`${WEB}/settings`, { waitUntil: "networkidle" });
 check("settings fields", (await page.getByText("Normalization rules").count()) > 0);
 
+// Appearance controls
+check("appearance card present", (await page.getByText("Content position on large screens").count()) > 0);
+await page.getByRole("button", { name: "Align right" }).click();
+check(
+  "alignment setting applies",
+  await page.evaluate(() => document.documentElement.dataset.align === "right"),
+);
+await page.getByRole("button", { name: "Align center" }).click();
+await page.getByLabel("Typeface (Google Fonts via coollabs proxy)").fill("!!!bad???");
+await page.getByRole("button", { name: "Apply" }).first().click();
+check("invalid font rejected", (await page.getByText(/letters, numbers and spaces only/i).count()) > 0);
+await page.getByLabel("Typeface (Google Fonts via coollabs proxy)").fill("Inter");
+await page.getByRole("button", { name: "Apply" }).first().click();
+check(
+  "font loads via coollabs proxy",
+  await page.evaluate(() => {
+    const el = document.getElementById("resonance-custom-font");
+    return !!el && el.href.includes("fonts.coollabs.io");
+  }),
+);
+await page.getByRole("button", { name: "Default" }).click();
+await page.getByLabel("Backdrop image").fill("notaurl");
+await page.getByRole("button", { name: "Set URL" }).click();
+check("invalid backdrop rejected", (await page.getByText(/https:\/\/ image URL/i).count()) > 0);
+
+// Mobile viewport: no horizontal overflow, bottom tab bar reachable
+await page.setViewportSize({ width: 375, height: 812 });
+for (const route of ["/dashboard", "/history", "/settings"]) {
+  await page.goto(`${WEB}${route}`, { waitUntil: "networkidle" });
+  check(
+    `mobile no overflow ${route}`,
+    await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+  );
+}
+check(
+  "mobile bottom tab bar visible",
+  await page.evaluate(() => {
+    const nav = document.querySelector("nav.fixed.bottom-0");
+    if (!nav) return false;
+    const r = nav.getBoundingClientRect();
+    return r.width > 0 && r.bottom <= window.innerHeight + 1 && r.bottom > 0;
+  }),
+);
+
 console.log(`console errors: ${errors.length}`);
 errors.slice(0, 10).forEach((e) => console.log("  !", e.slice(0, 200)));
 await browser.close();

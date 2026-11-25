@@ -2,6 +2,7 @@
 
 import GradientASCII from "@/components/GradientASCII";
 import { useAsciiRamp } from "@/components/accent";
+import { useAppearance } from "@/components/appearance";
 
 /**
  * Ambient page background: a slow glow rising from the bottom, pinned
@@ -11,8 +12,22 @@ import { useAsciiRamp } from "@/components/accent";
  */
 export function SiteBackground() {
   const colors = useAsciiRamp();
+  const {
+    settings: { backgroundUrl, backgroundDim },
+  } = useAppearance();
   return (
     <div aria-hidden="true" className="pointer-events-none fixed inset-0 z-0">
+      {backgroundUrl && (
+        <>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={backgroundUrl}
+            alt=""
+            className="absolute inset-0 h-full w-full object-cover"
+          />
+          <div className="absolute inset-0 bg-black" style={{ opacity: backgroundDim / 100 }} />
+        </>
+      )}
       <GradientASCII
         colors={colors}
         shape="rise"

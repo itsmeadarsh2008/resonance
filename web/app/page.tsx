@@ -37,7 +37,7 @@ export default function Home() {
       </div>
 
       <div className="mt-16 flex max-w-xl flex-col gap-6 md:mt-24">
-        <h1 className="font-heading text-5xl font-bold leading-[1.05] tracking-tight md:text-6xl">
+        <h1 className="font-heading text-4xl font-bold leading-[1.05] tracking-tight sm:text-5xl md:text-6xl">
           Your last music scrobbler.
         </h1>
         <p className="max-w-md text-lg text-muted-foreground">
