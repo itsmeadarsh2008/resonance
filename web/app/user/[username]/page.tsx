@@ -5,6 +5,7 @@ import { useParams, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
 import { api } from "@/lib/api";
+import { useAlbumAccent } from "@/components/accent";
 import { useAuth } from "@/lib/auth";
 import { TrackText } from "@/components/track-text";
 import { useApi } from "@/lib/use-api";
@@ -72,6 +73,13 @@ export default function ProfilePage() {
     ...(wrapped.data?.top_tracks.map((t) => ({ artist: t.artist, track: t.track })) ?? []),
   ]);
   const artKey = (artist: string, track?: string | null) => `${artist}|||${track ?? ""}|||`;
+
+  // Accent follows the #1 track's art; falls back to the static theme.
+  const topTrack = wrapped.data?.top_tracks[0];
+  const topTrackCover = topTrack
+    ? (art[artKey(topTrack.artist, topTrack.track)]?.cover?.url ?? null)
+    : null;
+  useAlbumAccent(topTrackCover);
 
   if (!session) return null;
   const p = profile.data;

@@ -7,6 +7,7 @@ import { useEffect, useMemo, useState } from "react";
 import { IconHeart } from "@tabler/icons-react";
 
 import { api } from "@/lib/api";
+import { useAlbumAccent } from "@/components/accent";
 import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/use-api";
 import { Badge } from "@/components/ui/badge";
@@ -228,9 +229,15 @@ export default function DashboardPage() {
     ];
   }, [wrapped.data]);
 
+  // Accent follows the #1 album's art; falls back to the static theme.
+  const topAlbum = wrapped.data?.top_albums[0];
+  const topAlbumCover = topAlbum
+    ? (art[artKey(topAlbum.artist, undefined, topAlbum.album)]?.cover?.url ?? null)
+    : null;
+  useAlbumAccent(topAlbumCover);
+
   if (!session) return null;
   const topArtist = wrapped.data?.top_artists[0];
-  const topAlbum = wrapped.data?.top_albums[0];
 
   return (
     <div className="flex flex-col gap-8">

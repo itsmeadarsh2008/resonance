@@ -6,6 +6,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { IconDisc, IconHistory, IconLayoutDashboard, IconSearch, IconSettings, IconSparkles, IconUsers, IconDownload, IconShieldCheck, IconLogout, IconArrowRight } from "@tabler/icons-react";
 
 import { cn } from "@/lib/utils";
+import { AccentProvider } from "@/components/accent";
 import { AuthProvider, useAuth } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
 import { SiteBackground } from "@/components/site-background";
@@ -124,7 +125,9 @@ function Shell({ children }: { children: ReactNode }) {
 export function Providers({ children }: { children: ReactNode }) {
   return (
     <AuthProvider>
-      <Shell>{children}</Shell>
+      <AccentProvider>
+        <Shell>{children}</Shell>
+      </AccentProvider>
     </AuthProvider>
   );
 }
