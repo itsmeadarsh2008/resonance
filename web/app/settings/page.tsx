@@ -193,7 +193,7 @@ export default function SettingsPage() {
             <FieldLabel htmlFor="bg-url">Backdrop image or video</FieldLabel>
             {appearance.settings.backgroundKind === "video" && hasBackdrop && (
               <p className="text-sm text-muted-foreground">
-                Video backdrop active — it plays muted on loop behind the glow.
+                Video backdrop active — it crossfades seamlessly on loop behind the glow.
               </p>
             )}
             <div className="flex flex-col gap-2 sm:flex-row">

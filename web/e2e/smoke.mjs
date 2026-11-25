@@ -132,8 +132,14 @@ check("invalid backdrop rejected", (await page.getByText(/https:\/\/ image or vi
 await page.getByLabel("Backdrop image or video").fill("https://example.com/bg.mp4");
 await page.getByRole("button", { name: "Set URL" }).click();
 check(
-  "video backdrop renders a video element",
-  await page.evaluate(() => !!document.querySelector('div[aria-hidden="true"] video')),
+  "video backdrop renders seamless loop pair",
+  await page.evaluate(
+    () =>
+      document.querySelectorAll('div[aria-hidden="true"] video').length === 2 &&
+      ![...document.querySelectorAll('div[aria-hidden="true"] video')].some((v) =>
+        v.hasAttribute("loop"),
+      ),
+  ),
 );
 await page.getByLabel("Backdrop image or video").fill("https://example.com/bg.jpg");
 await page.getByRole("button", { name: "Set URL" }).click();
