@@ -14,12 +14,16 @@ import { clearBackdropVideo, getBackdropVideo, putBackdropVideo } from "@/lib/id
 
 export type Align = "left" | "center" | "right";
 
+export type FontProvider = "coollabs" | "google";
+
 export type BackdropKind = "image" | "video";
 
 export interface AppearanceSettings {
   align: Align;
-  /** Custom typeface name (Google Fonts via coollabs proxy); "" = theme default. */
+  /** Custom typeface name; "" = theme default. */
   font: string;
+  /** Where the typeface CSS comes from; coollabs is the privacy-friendly default. */
+  fontProvider: FontProvider;
   /** Custom backdrop: https URL or data: URL; null = none. */
   backgroundUrl: string | null;
   /** What the backdrop is; uploads and pasted URLs are classified on save. */
@@ -33,6 +37,7 @@ export interface AppearanceSettings {
 const DEFAULTS: AppearanceSettings = {
   align: "center",
   font: "",
+  fontProvider: "coollabs",
   backgroundUrl: null,
   backgroundKind: "image",
   backgroundVideoId: null,
@@ -41,7 +46,15 @@ const DEFAULTS: AppearanceSettings = {
 
 const KEY = "resonance.appearance.v1";
 const FONT_LINK_ID = "resonance-custom-font";
-const FONT_CSS_HOST = "https://fonts.coollabs.io";
+/**
+ * Stylesheet hosts. NOTE: `fonts.coollabs.io/css2` serves the Coollabs
+ * website as HTML, not CSS — the working endpoint is `api.fonts.coollabs.io`.
+ * Verified 2026-11-25: returns text/css with real @font-face rules.
+ */
+const FONT_HOSTS: Record<FontProvider, string> = {
+  coollabs: "https://api.fonts.coollabs.io",
+  google: "https://fonts.googleapis.com",
+};
 const VIDEO_IDB_ID = "video";
 /** Input guard only: big photos are downscaled before storage (see below). */
 const MAX_IMAGE_INPUT_BYTES = 25 * 1024 * 1024;
@@ -100,15 +113,16 @@ async function fileToBackdropDataUrl(file: File): Promise<string> {
   }
 }
 
-function fontHref(name: string) {
+function fontHref(name: string, provider: FontProvider) {
   const family = name.replace(/ /g, "+");
-  return `${FONT_CSS_HOST}/css2?family=${family}:wght@400;500;600;700&display=swap`;
+  return `${FONT_HOSTS[provider]}/css2?family=${family}:wght@400;500;600;700&display=swap`;
 }
 
 function load(data: Partial<AppearanceSettings>): AppearanceSettings {
   return {
     align: data.align === "left" || data.align === "right" ? data.align : "center",
     font: typeof data.font === "string" ? data.font : "",
+    fontProvider: data.fontProvider === "google" ? "google" : "coollabs",
     backgroundUrl: typeof data.backgroundUrl === "string" ? data.backgroundUrl : null,
     backgroundKind: data.backgroundKind === "video" ? "video" : "image",
     backgroundVideoId:
@@ -125,8 +139,14 @@ interface AppearanceCtx {
   /** Object URL for an IndexedDB-stored video upload; null when unused. */
   backgroundVideoUrl: string | null;
   setAlign: (a: Align) => void;
-  /** Returns an error message, or null on success. */
-  setFont: (name: string) => string | null;
+  /**
+   * Validate (spelling, then a real load through the given provider) and
+   * apply a typeface. Resolves null on success, an error message otherwise;
+   * nothing is committed on failure.
+   */
+  applyFontName: (name: string, provider: FontProvider) => Promise<string | null>;
+  /** Switch the stylesheet host without changing the typeface. */
+  setFontProvider: (p: FontProvider) => void;
   clearFont: () => void;
   setBackgroundUrl: (url: string) => string | null;
   clearBackground: () => void;
@@ -137,28 +157,95 @@ interface AppearanceCtx {
 
 const Ctx = createContext<AppearanceCtx | null>(null);
 
-function applyFont(font: string) {
+function ensureFontLink(): HTMLLinkElement {
+  let link = document.getElementById(FONT_LINK_ID) as HTMLLinkElement | null;
+  if (!link) {
+    link = document.createElement("link");
+    link.id = FONT_LINK_ID;
+    link.rel = "stylesheet";
+    document.head.appendChild(link);
+  }
+  return link;
+}
+
+function applyFont(font: string, provider: FontProvider) {
   const root = document.documentElement;
-  const link = document.getElementById(FONT_LINK_ID) as HTMLLinkElement | null;
   if (!font) {
-    link?.remove();
+    document.getElementById(FONT_LINK_ID)?.remove();
     root.style.removeProperty("--font-sans");
     root.style.removeProperty("--font-heading");
     return;
   }
-  const href = fontHref(font);
-  if (link) {
-    if (link.href !== href) link.href = href;
-  } else {
-    const el = document.createElement("link");
-    el.id = FONT_LINK_ID;
-    el.rel = "stylesheet";
-    el.href = href;
-    document.head.appendChild(el);
-  }
+  ensureFontLink().href = fontHref(font, provider);
   const stack = `"${font}", ui-sans-serif, system-ui, sans-serif`;
   root.style.setProperty("--font-sans", stack);
   root.style.setProperty("--font-heading", stack);
+}
+
+function waitForStylesheet(link: HTMLLinkElement, timeoutMs = 12000): Promise<void> {
+  // link.sheet is non-null once this exact href has parsed (e.g. cache hit).
+  try {
+    if (link.sheet) return Promise.resolve();
+  } catch {
+    /* cross-origin sheet: fall through to events */
+  }
+  return new Promise<void>((resolve, reject) => {
+    const done = () => {
+      clearTimeout(timer);
+      link.onload = null;
+      link.onerror = null;
+    };
+    const timer = setTimeout(() => {
+      done();
+      reject(new Error("timeout"));
+    }, timeoutMs);
+    link.onload = () => {
+      done();
+      resolve();
+    };
+    link.onerror = () => {
+      done();
+      reject(new Error("stylesheet failed to load"));
+    };
+  });
+}
+
+/**
+ * True when the browser can actually render the family. document.fonts.load
+ * alone is not proof (it resolves with nothing to do for unknown families),
+ * so the deciding vote is canvas measurement: render a probe string with
+ * the candidate stacked over a generic family and compare against the
+ * generic alone. Equal widths mean the candidate never materialized.
+ */
+async function isFontAvailable(family: string): Promise<boolean> {
+  try {
+    await Promise.race([
+      (async () => {
+        try {
+          await document.fonts.load(`400 40px "${family}"`, "abcdefghijklmnopqrstuvwxyz");
+        } catch {
+          /* keep going: the canvas comparison is the real test */
+        }
+        try {
+          await document.fonts.load(`700 40px "${family}"`, "abcdefghijklmnopqrstuvwxyz");
+        } catch {
+          /* keep going */
+        }
+      })(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 9000)),
+    ]);
+  } catch {
+    return false;
+  }
+  const probe = "mmmmmmmmmmlliilll";
+  const measure = (stack: string) => {
+    const ctx = document.createElement("canvas").getContext("2d");
+    if (!ctx) return 0;
+    ctx.font = `40px ${stack}`;
+    return ctx.measureText(probe).width;
+  };
+  if (Math.abs(measure(`"${family}", monospace`) - measure("monospace")) > 0.5) return true;
+  return Math.abs(measure(`"${family}", sans-serif`) - measure("sans-serif")) > 0.5;
 }
 
 export function AppearanceProvider({ children }: { children: ReactNode }) {
@@ -221,20 +308,44 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
       /* private mode / quota: session-only */
     }
     document.documentElement.dataset.align = settings.align;
-    applyFont(settings.font);
+    applyFont(settings.font, settings.fontProvider);
   }, [settings]);
 
   const setAlign = useCallback((align: Align) => {
     setSettings((s) => ({ ...s, align }));
   }, []);
 
-  const setFont = useCallback((name: string) => {
-    const clean = sanitizeFont(name);
-    if (clean === null) {
-      return "Use letters, numbers and spaces only (max 60 characters) — e.g. Inter, Fraunces, JetBrains Mono.";
-    }
-    setSettings((s) => ({ ...s, font: clean }));
-    return null;
+  const applyFontName = useCallback(
+    async (name: string, provider: FontProvider): Promise<string | null> => {
+      const clean = sanitizeFont(name);
+      if (clean === null) {
+        return "Use letters, numbers and spaces only (max 60 characters) — e.g. Inter, Fraunces, JetBrains Mono.";
+      }
+      const link = ensureFontLink();
+      const prevHref = link.href || null;
+      link.href = fontHref(clean, provider);
+      try {
+        // Stylesheet must parse first: fonts.load can't see rules that
+        // haven't arrived yet, which would false-negative on slow networks.
+        await waitForStylesheet(link);
+      } catch {
+        if (prevHref) link.href = prevHref;
+        else link.remove();
+        return `Couldn’t reach the ${provider === "coollabs" ? "Coollabs proxy" : "Google Fonts"} stylesheet — check your connection and try again.`;
+      }
+      if (!(await isFontAvailable(clean))) {
+        if (prevHref) link.href = prevHref;
+        else link.remove();
+        return `Couldn’t load “${clean}” from ${provider === "coollabs" ? "the Coollabs proxy" : "Google Fonts"} — check the spelling.`;
+      }
+      setSettings((s) => ({ ...s, font: clean, fontProvider: provider }));
+      return null;
+    },
+    [],
+  );
+
+  const setFontProvider = useCallback((p: FontProvider) => {
+    setSettings((s) => ({ ...s, fontProvider: p }));
   }, []);
 
   const clearFont = useCallback(() => {
@@ -316,7 +427,8 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
       settings,
       backgroundVideoUrl,
       setAlign,
-      setFont,
+      applyFontName,
+      setFontProvider,
       clearFont,
       setBackgroundUrl,
       clearBackground,
@@ -327,7 +439,8 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
       settings,
       backgroundVideoUrl,
       setAlign,
-      setFont,
+      applyFontName,
+      setFontProvider,
       clearFont,
       setBackgroundUrl,
       clearBackground,

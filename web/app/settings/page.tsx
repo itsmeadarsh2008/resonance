@@ -11,7 +11,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { useAppearance, type Align } from "@/components/appearance";
+import { useAppearance, type Align, type FontProvider } from "@/components/appearance";
 
 interface Rule {
   id: string;
@@ -34,6 +34,7 @@ export default function SettingsPage() {
   const appearance = useAppearance();
   const [fontDraft, setFontDraft] = useState(appearance.settings.font);
   const [fontNote, setFontNote] = useState<string | null>(null);
+  const [fontBusy, setFontBusy] = useState(false);
   const [bgDraft, setBgDraft] = useState("");
   const [bgNote, setBgNote] = useState<string | null>(null);
   const [bgBusy, setBgBusy] = useState(false);
@@ -89,9 +90,33 @@ export default function SettingsPage() {
     tokens.reload();
   }
 
-  function applyFont() {
-    const err = appearance.setFont(fontDraft);
-    setFontNote(err ?? `“${appearance.settings.font || fontDraft.trim()}” applied.`);
+  async function submitFont() {
+    if (fontBusy) return;
+    setFontBusy(true);
+    setFontNote("Loading…");
+    try {
+      const err = await appearance.applyFontName(fontDraft, appearance.settings.fontProvider);
+      setFontNote(err ?? `“${fontDraft.trim()}” applied to the whole app.`);
+    } finally {
+      setFontBusy(false);
+    }
+  }
+
+  async function switchFontProvider(p: FontProvider) {
+    if (fontBusy || p === appearance.settings.fontProvider) return;
+    if (!appearance.settings.font) {
+      appearance.setFontProvider(p);
+      return;
+    }
+    setFontBusy(true);
+    setFontNote("Reloading typeface from the new source…");
+    try {
+      // Re-validate through the new host; the old setup stays on failure.
+      const err = await appearance.applyFontName(appearance.settings.font, p);
+      setFontNote(err ?? `“${appearance.settings.font}” now loads from ${p === "coollabs" ? "the Coollabs proxy" : "Google Fonts"}.`);
+    } finally {
+      setFontBusy(false);
+    }
   }
 
   function applyBackgroundUrl() {
@@ -155,7 +180,25 @@ export default function SettingsPage() {
           </Field>
 
           <Field>
-            <FieldLabel htmlFor="font-name">Typeface (Google Fonts via coollabs proxy)</FieldLabel>
+            <FieldLabel htmlFor="font-name">Typeface</FieldLabel>
+            <ToggleGroup
+              value={[appearance.settings.fontProvider]}
+              onValueChange={(v) => {
+                if (v[0]) void switchFontProvider(v[0] as FontProvider);
+              }}
+              aria-label="Font provider"
+            >
+              <ToggleGroupItem value="coollabs" aria-label="Font provider Coollabs">
+                Coollabs
+              </ToggleGroupItem>
+              <ToggleGroupItem value="google" aria-label="Font provider Google">
+                Google
+              </ToggleGroupItem>
+            </ToggleGroup>
+            <p className="text-sm text-muted-foreground">
+              Coollabs is a privacy-friendly Google Fonts proxy and the default. Pick Google
+              directly if a typeface fails to load.
+            </p>
             <div className="flex flex-col gap-2 sm:flex-row">
               <Input
                 id="font-name"
@@ -165,12 +208,15 @@ export default function SettingsPage() {
                   setFontDraft(e.target.value);
                   setFontNote(null);
                 }}
-                onKeyDown={(e) => e.key === "Enter" && applyFont()}
+                onKeyDown={(e) => e.key === "Enter" && void submitFont()}
               />
               <div className="flex gap-2">
-                <Button onClick={applyFont}>Apply</Button>
+                <Button onClick={() => void submitFont()} disabled={fontBusy}>
+                  {fontBusy ? "Loading…" : "Apply"}
+                </Button>
                 <Button
                   variant="outline"
+                  disabled={fontBusy}
                   onClick={() => {
                     appearance.clearFont();
                     setFontDraft("");

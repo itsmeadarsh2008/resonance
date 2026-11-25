@@ -17,7 +17,17 @@ const PASSWORD = process.env.E2E_PASSWORD ?? "e2ePW123456";
 const browser = await chromium.launch({ executablePath: SHELL });
 const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
 const errors = [];
-page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+// The unknown-font negative test points the browser at fabricated woff2 URLs,
+// which 404 by design. Those resource errors are the assertion working, not
+// app breakage, so they are filtered here and covered by the explicit check.
+const EXPECTED_RESOURCE_ERRORS = [/cdn\.fonts\.coollabs\.io/i, /fonts\.gstatic\.com/i];
+page.on("console", (m) => {
+  if (m.type() !== "error") return;
+  const text = m.text();
+  if (m.location().url?.match(/cdn\.fonts\.coollabs\.io|fonts\.gstatic\.com/i)) return;
+  if (EXPECTED_RESOURCE_ERRORS.some((re) => re.test(text))) return;
+  errors.push(text);
+});
 page.on("pageerror", (e) => errors.push(String(e)));
 
 let failed = 0;
@@ -113,18 +123,82 @@ check(
   }),
 );
 await page.getByRole("button", { name: "Align center" }).click();
-await page.getByLabel("Typeface (Google Fonts via coollabs proxy)").fill("!!!bad???");
+await page.getByLabel("Typeface").fill("!!!bad???");
 await page.getByRole("button", { name: "Apply" }).first().click();
 check("invalid font rejected", (await page.getByText(/letters, numbers and spaces only/i).count()) > 0);
-await page.getByLabel("Typeface (Google Fonts via coollabs proxy)").fill("Inter");
+await page.getByLabel("Typeface").fill("NotARealFontXYZ123");
+await page.getByRole("button", { name: "Apply" }).first().click();
+check(
+  "unknown font rejected after load check",
+  await page.getByText(/couldn.t load/i).first().waitFor({ timeout: 30000 }).then(() => true).catch(() => false),
+);
+await page.getByLabel("Typeface").fill("Inter");
 await page.getByRole("button", { name: "Apply" }).first().click();
 check(
   "font loads via coollabs proxy",
-  await page.evaluate(() => {
-    const el = document.getElementById("resonance-custom-font");
-    return !!el && el.href.includes("fonts.coollabs.io");
-  }),
+  await page
+    .waitForFunction(
+      () => {
+        const el = document.getElementById("resonance-custom-font");
+        return !!el && el.href.includes("api.fonts.coollabs.io");
+      },
+      null,
+      { timeout: 30000 },
+    )
+    .then(() => true)
+    .catch(() => false),
 );
+// The commit (and body text) only lands after real load verification.
+check(
+  "applied font reaches body text",
+  await page
+    .waitForFunction(() => getComputedStyle(document.body).fontFamily.includes("Inter"), null, {
+      timeout: 30000,
+    })
+    .then(() => true)
+    .catch(() => false),
+);
+// Provider toggle re-points the stylesheet at Google Fonts. Poll the full
+// end state (persisted setting + live stylesheet + user-visible note) so a
+// slow paint under headless load can't flake the check.
+await page.getByRole("button", { name: "Font provider Google" }).click();
+check(
+  "provider switch re-points to google",
+  await page
+    .waitForFunction(
+      () => {
+        try {
+          const s = JSON.parse(localStorage.getItem("resonance.appearance.v1") || "{}");
+          const el = document.getElementById("resonance-custom-font");
+          const note = [...document.querySelectorAll("p")].some((p) =>
+            /now loads from Google Fonts/i.test(p.textContent || ""),
+          );
+          return (
+            s.fontProvider === "google" &&
+            !!el &&
+            el.href.includes("fonts.googleapis.com") &&
+            note
+          );
+        } catch {
+          return false;
+        }
+      },
+      null,
+      { timeout: 60000 },
+    )
+    .then(() => true)
+    .catch(() => false),
+);
+check(
+  "font still applied after provider switch",
+  await page.evaluate(() => getComputedStyle(document.body).fontFamily.includes("Inter")),
+);
+await page.getByRole("button", { name: "Font provider Coollabs" }).click();
+await page
+  .getByText(/now loads from the Coollabs proxy/i)
+  .first()
+  .waitFor({ timeout: 30000 })
+  .catch(() => {});
 await page.getByRole("button", { name: "Default" }).click();
 await page.getByLabel("Backdrop image or video").fill("notaurl");
 await page.getByRole("button", { name: "Set URL" }).click();
