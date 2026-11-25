@@ -127,3 +127,115 @@
     @apply font-sans;
     }
 }
+
+/**
+ * Glass theme: translucency lives in the surface tokens, so every
+ * component inherits it with zero specificity battles — cards, popovers,
+ * buttons, inputs, badges, tabs, tables, skeletons and placeholders all
+ * read from these tokens. Text tokens stay fully opaque for contrast.
+ * Large panels additionally get a backdrop blur + soft shadow below;
+ * tiny controls stay unblurred (blur on small text smears it and costs
+ * GPU on every keystroke).
+ */
+:root {
+  --card: oklch(1 0 0 / 0.62);
+  --popover: oklch(1 0 0 / 0.72);
+  --secondary: oklch(0.967 0.001 286.375 / 0.55);
+  --muted: oklch(0.967 0.001 286.375 / 0.55);
+  --accent: oklch(0.967 0.001 286.375 / 0.55);
+  --input: oklch(0.92 0.004 286.32 / 0.6);
+  --border: oklch(0.6 0.012 286 / 0.4);
+  --sidebar: oklch(0.985 0 0 / 0.6);
+  --sidebar-accent: oklch(0.967 0.001 286.375 / 0.55);
+  --sidebar-border: oklch(0.6 0.012 286 / 0.4);
+}
+
+.dark {
+  --card: oklch(0.21 0.006 285.885 / 0.55);
+  --popover: oklch(0.21 0.006 285.885 / 0.72);
+  --secondary: oklch(0.274 0.006 286.033 / 0.5);
+  --muted: oklch(0.274 0.006 286.033 / 0.5);
+  --accent: oklch(0.274 0.006 286.033 / 0.5);
+  --sidebar: oklch(0.21 0.006 285.885 / 0.6);
+  --sidebar-accent: oklch(0.274 0.006 286.033 / 0.5);
+  --sidebar-border: oklch(1 0 0 / 18%);
+}
+
+/* Large panels: blur the backdrop behind them + a soft lift shadow.
+ * Unlayered so it wins over the panel utilities; drop-shadow (a filter,
+ * not box-shadow) composes with the ring utilities instead of killing them.
+ */
+.glass-panel,
+[data-slot="card"],
+[data-slot="dialog-content"],
+[data-slot="sheet-content"],
+[data-slot="drawer-content"],
+[data-slot="popover-content"],
+[data-slot="command"],
+[data-slot="dropdown-menu-content"],
+[data-slot="menubar-content"],
+[data-slot="context-menu-content"],
+[data-slot="select-content"],
+[data-slot="tooltip-content"],
+[data-slot="hover-card-content"],
+[data-slot="table-container"],
+[data-slot="tabs-list"] {
+  backdrop-filter: blur(18px) saturate(1.35);
+  -webkit-backdrop-filter: blur(18px) saturate(1.35);
+  filter: drop-shadow(0 10px 28px rgb(0 0 0 / 0.35));
+}
+
+/* Fixed chrome bars (icon rail, mobile tab bar): translucent + blurred. */
+.glass-bar {
+  background-color: color-mix(in oklch, var(--card) 62%, transparent);
+  backdrop-filter: blur(20px) saturate(1.5);
+  -webkit-backdrop-filter: blur(20px) saturate(1.5);
+  box-shadow: 0 0 24px rgb(0 0 0 / 0.25);
+}
+
+/* Scrollbars stay neutral in both themes. */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: rgb(127 127 127 / 0.35);
+  border-radius: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --card: oklch(1 0 0);
+    --popover: oklch(1 0 0);
+    --secondary: oklch(0.967 0.001 286.375);
+    --muted: oklch(0.967 0.001 286.375);
+    --accent: oklch(0.967 0.001 286.375);
+    --input: oklch(0.92 0.004 286.32);
+    --border: oklch(0.92 0.004 286.32);
+    --sidebar: oklch(0.985 0 0);
+    --sidebar-accent: oklch(0.967 0.001 286.375);
+    --sidebar-border: oklch(0.92 0.004 286.32);
+  }
+  .dark {
+    --card: oklch(0.21 0.006 285.885);
+    --popover: oklch(0.21 0.006 285.885);
+    --secondary: oklch(0.274 0.006 286.033);
+    --muted: oklch(0.274 0.006 286.033);
+    --accent: oklch(0.274 0.006 286.033);
+    --sidebar: oklch(0.21 0.006 285.885);
+    --sidebar-accent: oklch(0.274 0.006 286.033);
+    --sidebar-border: oklch(1 0 0 / 10%);
+  }
+  .glass-panel,
+  .glass-bar,
+  [data-slot="card"],
+  [data-slot="dialog-content"],
+  [data-slot="table-container"],
+  [data-slot="tabs-list"] {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}

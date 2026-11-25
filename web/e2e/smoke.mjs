@@ -141,8 +141,40 @@ check(
       ),
   ),
 );
+// A real video must actually play (not freeze on frame 0). MDN's flower
+// clip: small, openly licensed, VP9/WebM so every headless build decodes it.
+await page.getByLabel("Backdrop image or video").fill(
+  "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.webm",
+);
+await page.getByRole("button", { name: "Set URL" }).click();
+check(
+  "backdrop video plays without freezing",
+  await page
+    .waitForFunction(
+      () => {
+        const vs = [...document.querySelectorAll('div[aria-hidden="true"] video')];
+        return vs.some((v) => !v.paused && v.readyState >= 2 && v.currentTime > 0.25);
+      },
+      null,
+      { timeout: 25000 },
+    )
+    .then(() => true)
+    .catch(() => false),
+);
 await page.getByLabel("Backdrop image or video").fill("https://example.com/bg.jpg");
 await page.getByRole("button", { name: "Set URL" }).click();
+check(
+  "translucent surfaces show the backdrop",
+  await page.evaluate(() => {
+    const card = document.querySelector('[data-slot="card"]');
+    if (!card) return false;
+    const bg = getComputedStyle(card).backgroundColor;
+    const m = bg.match(/[\d.]+/g);
+    if (!m || m.length < 4) return false;
+    const alpha = Number(m[3]);
+    return alpha > 0 && alpha < 1;
+  }),
+);
 check(
   "image backdrop renders an img element",
   await page.evaluate(

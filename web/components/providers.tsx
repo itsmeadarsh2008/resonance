@@ -62,7 +62,7 @@ function Shell({ children }: { children: ReactNode }) {
     <div className="min-h-screen bg-background text-foreground">
       <SiteBackground />
       {/* Left icon rail (koito-style) */}
-      <aside className="fixed inset-y-0 left-0 z-40 hidden w-14 flex-col items-center gap-1 border-r bg-background py-3 md:flex">
+      <aside className="glass-bar fixed inset-y-0 left-0 z-40 hidden w-14 flex-col items-center gap-1 border-r py-3 md:flex">
         <Link href="/dashboard" aria-label="resonance home" className="mb-2 flex size-10 items-center justify-center">
           <IconDisc size={24} className="text-primary" />
         </Link>
@@ -117,7 +117,7 @@ function Shell({ children }: { children: ReactNode }) {
       </main>
 
       {/* Bottom tab bar on small screens */}
-      <nav className="fixed inset-x-0 bottom-0 z-40 flex items-center justify-around border-t bg-background px-2 py-2 md:hidden">
+      <nav className="glass-bar fixed inset-x-0 bottom-0 z-40 flex items-center justify-around border-t px-2 py-2 md:hidden">
         {LINKS.map(({ href, label, icon: Icon }) => (
           <Link
             key={href}
