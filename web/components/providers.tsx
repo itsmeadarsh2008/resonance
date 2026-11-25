@@ -53,12 +53,10 @@ function Shell({ children }: { children: ReactNode }) {
   if (bare) return <>{children}</>;
 
   // Content column placement on large screens; always centered below lg.
+  // The rail offset (md:ml-14) stays put so the column never slides under
+  // the fixed icon rail; alignment happens inside the remaining space.
   const alignCls =
-    align === "left"
-      ? "mx-auto lg:ml-0 lg:mr-auto"
-      : align === "right"
-        ? "mx-auto lg:ml-auto lg:mr-0"
-        : "mx-auto";
+    align === "left" ? "ml-0 mr-auto" : align === "right" ? "ml-auto mr-0" : "mx-auto";
 
   return (
     <div className="min-h-screen bg-background text-foreground">
@@ -112,7 +110,11 @@ function Shell({ children }: { children: ReactNode }) {
         </div>
       </aside>
 
-      <main className={cn("relative z-10 max-w-5xl px-4 py-6 pb-24 md:ml-14 md:pb-6 md:pl-4", alignCls)}>{children}</main>
+      <main className="relative z-10 px-4 py-6 pb-24 md:ml-14 md:pb-6 md:pl-4">
+        <div id="content-column" className={cn("max-w-5xl", alignCls)}>
+          {children}
+        </div>
+      </main>
 
       {/* Bottom tab bar on small screens */}
       <nav className="fixed inset-x-0 bottom-0 z-40 flex items-center justify-around border-t bg-background px-2 py-2 md:hidden">

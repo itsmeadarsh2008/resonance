@@ -89,6 +89,30 @@ check(
   await page.evaluate(() => document.documentElement.dataset.align === "right"),
 );
 await page.getByRole("button", { name: "Align center" }).click();
+check(
+  "center mode has symmetric margins",
+  await page.evaluate(() => {
+    const el = document.getElementById("content-column");
+    if (!el) return false;
+    const cs = getComputedStyle(el);
+    return cs.marginLeft === cs.marginRight && cs.marginLeft !== "0px";
+  }),
+);
+await page.getByRole("button", { name: "Align left" }).click();
+check(
+  "left mode pins the column clear of the rail",
+  await page.evaluate(() => {
+    const el = document.getElementById("content-column");
+    const rail = document.querySelector("aside");
+    if (!el || !rail) return false;
+    const cs = getComputedStyle(el);
+    const r = el.getBoundingClientRect();
+    const railR = rail.getBoundingClientRect();
+    // Pinned left (no auto margin) and starting clear of the fixed rail.
+    return cs.marginLeft === "0px" && r.left >= railR.right - 1;
+  }),
+);
+await page.getByRole("button", { name: "Align center" }).click();
 await page.getByLabel("Typeface (Google Fonts via coollabs proxy)").fill("!!!bad???");
 await page.getByRole("button", { name: "Apply" }).first().click();
 check("invalid font rejected", (await page.getByText(/letters, numbers and spaces only/i).count()) > 0);
