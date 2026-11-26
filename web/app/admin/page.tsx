@@ -11,6 +11,16 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 
+interface AdminAccount {
+  id: string;
+  username: string;
+  display_name: string;
+  role: string;
+  created_at: number;
+  suspended_at: number | null;
+  is_current: boolean;
+}
+
 export default function AdminPage() {
   const { session } = useAuth();
   const router = useRouter();
@@ -22,6 +32,8 @@ export default function AdminPage() {
   const [providerMessage, setProviderMessage] = useState<string | null>(null);
   const [providerError, setProviderError] = useState<string | null>(null);
   const [user, setUser] = useState("");
+  const [accountActionId, setAccountActionId] = useState<string | null>(null);
+  const [accountError, setAccountError] = useState<string | null>(null);
 
   useEffect(() => {
     if (session === null) router.replace("/login");
@@ -32,6 +44,9 @@ export default function AdminPage() {
   );
   const dlq = useApi<{ items: { id: string; destination_id: string; last_error: string }[] }>(
     session ? "/api/v1/dlq" : null,
+  );
+  const accounts = useApi<{ items: AdminAccount[] }>(
+    session ? "/api/v1/admin/users" : null,
   );
 
   if (!session) return null;
@@ -98,12 +113,78 @@ export default function AdminPage() {
     });
   }
 
+  async function setSuspended(account: AdminAccount, suspended: boolean) {
+    setAccountActionId(account.id);
+    setAccountError(null);
+    try {
+      await api(`/api/v1/admin/users/${account.id}/suspension`, session!.token, {
+        method: "PATCH",
+        body: JSON.stringify({ suspended }),
+      });
+      await accounts.reload();
+    } catch (cause) {
+      setAccountError(cause instanceof Error ? cause.message : "Could not update account status.");
+    } finally {
+      setAccountActionId(null);
+    }
+  }
+
   return (
     <div className="flex flex-col gap-6">
       <div>
         <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">Operate</p>
         <h1 className="font-heading text-2xl font-bold">Admin</h1>
       </div>
+      <Card>
+        <CardHeader>
+          <CardTitle>Accounts</CardTitle>
+          <CardDescription>
+            Suspend an account to revoke access, or reactivate it later. Accounts are never deleted here.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-3 text-sm">
+          {accounts.data?.items.map((account) => (
+            <div
+              key={account.id}
+              className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-2 last:border-0"
+            >
+              <div className="min-w-0">
+                <p className="truncate font-medium">
+                  {account.display_name} <span className="text-muted-foreground">@{account.username}</span>
+                  {account.is_current ? " · You" : ""}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {account.role}
+                  {account.suspended_at == null ? " · active" : " · suspended"}
+                </p>
+              </div>
+              <Button
+                size="sm"
+                variant={account.suspended_at == null ? "outline" : "default"}
+                disabled={account.is_current || accountActionId === account.id}
+                onClick={() => void setSuspended(account, account.suspended_at == null)}
+              >
+                {accountActionId === account.id
+                  ? "Saving…"
+                  : account.suspended_at == null
+                    ? "Suspend"
+                    : "Reactivate"}
+              </Button>
+            </div>
+          ))}
+          {accounts.loading && <p className="text-xs text-muted-foreground">Loading accounts…</p>}
+          {accounts.error && (
+            <p className="text-xs text-muted-foreground">
+              Account management requires an administrator account.
+            </p>
+          )}
+          {accountError && (
+            <p role="alert" className="text-xs text-destructive">
+              {accountError}
+            </p>
+          )}
+        </CardContent>
+      </Card>
       <Card>
         <CardHeader>
           <CardTitle>TIDAL API</CardTitle>
@@ -136,7 +217,7 @@ export default function AdminPage() {
               </span>
             </div>
           ))}
-          <FieldGroup className="mt-2 grid gap-2 md:grid-cols-5">
+          <FieldGroup className="mt-2 grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
             <Field>
               <FieldLabel htmlFor="provider">Provider</FieldLabel>
               <Input id="provider" value={provider} onChange={(e) => setProvider(e.target.value)} />
@@ -163,15 +244,15 @@ export default function AdminPage() {
                 onChange={(e) => setRefreshToken(e.target.value)}
               />
             </Field>
-            <Field className="flex-row items-end gap-2">
+          </FieldGroup>
+          <div className="flex flex-wrap justify-end gap-2">
               <Button disabled={savingProvider} onClick={() => void saveProvider()}>
                 {savingProvider ? "Saving…" : "Save credentials"}
               </Button>
               <Button variant="outline" disabled={savingProvider} onClick={() => void disableProvider()}>
                 Disable
               </Button>
-            </Field>
-          </FieldGroup>
+          </div>
           {providerError && (
             <p role="alert" className="text-xs text-destructive">
               {providerError}

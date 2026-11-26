@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS users (
     scrobble_count INTEGER NOT NULL DEFAULT 0,
     phase          TEXT NOT NULL DEFAULT 'cold',
     role           TEXT NOT NULL DEFAULT 'user',
+    suspended_at   INTEGER,
     created_at     INTEGER NOT NULL
 );
 
@@ -50,6 +51,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at INTEGER NOT NULL,
     revoked_at INTEGER
 );
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 
 CREATE TABLE IF NOT EXISTS api_clients (
     api_key       TEXT PRIMARY KEY,
@@ -66,6 +68,7 @@ CREATE TABLE IF NOT EXISTS personal_access_tokens (
     created_at INTEGER NOT NULL,
     revoked_at INTEGER
 );
+CREATE INDEX IF NOT EXISTS idx_personal_access_tokens_user ON personal_access_tokens(user_id);
 
 CREATE TABLE IF NOT EXISTS api_keys (
     id           TEXT PRIMARY KEY,

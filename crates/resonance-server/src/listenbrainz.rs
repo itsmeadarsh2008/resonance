@@ -200,6 +200,11 @@ pub async fn user_listens(
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
+    match users::can_view_publicly(&db, &user.id, users::PrivacyDomain::History) {
+        Ok(true) => {}
+        Ok(false) => return ApiError::NotFound.into_problem_response(),
+        Err(error) => return ApiError::from(error).into_problem_response(),
+    }
     let count: i64 = q
         .get("count")
         .and_then(|c| c.parse().ok())
@@ -207,10 +212,11 @@ pub async fn user_listens(
         .clamp(1, 100);
     let max_ts: Option<i64> = q.get("max_ts").and_then(|t| t.parse().ok());
     let min_ts: Option<i64> = q.get("min_ts").and_then(|t| t.parse().ok());
-    let mut rows = match listens::recent_listens(&db, &user.id, count + 1, max_ts) {
-        Ok(r) => r,
-        Err(e) => return ApiError::from(e).into_problem_response(),
-    };
+    let mut rows =
+        match listens::recent_listens_with_visibility(&db, &user.id, count + 1, max_ts, false) {
+            Ok(r) => r,
+            Err(e) => return ApiError::from(e).into_problem_response(),
+        };
     if let Some(min) = min_ts {
         rows.retain(|r| r.listened_at > min);
     }
@@ -243,9 +249,16 @@ pub async fn listen_count(State(state): State<AppState>, Path(name): Path<String
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    Json(serde_json::json!({ "payload": {
-        "count": listens::listen_count(&db, &user.id).unwrap_or(0) } }))
-    .into_response()
+    match users::can_view_publicly(&db, &user.id, users::PrivacyDomain::History) {
+        Ok(true) => {}
+        Ok(false) => return ApiError::NotFound.into_problem_response(),
+        Err(error) => return ApiError::from(error).into_problem_response(),
+    }
+    let count = match listens::listen_count_with_visibility(&db, &user.id, false) {
+        Ok(count) => count,
+        Err(error) => return ApiError::from(error).into_problem_response(),
+    };
+    Json(serde_json::json!({ "payload": { "count": count } })).into_response()
 }
 
 pub async fn playing_now(State(state): State<AppState>, Path(name): Path<String>) -> Response {
@@ -257,8 +270,16 @@ pub async fn playing_now(State(state): State<AppState>, Path(name): Path<String>
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    let payload = listens::get_nowplaying(&db, &user.id)
-        .unwrap_or(None)
+    match users::can_view_publicly(&db, &user.id, users::PrivacyDomain::NowPlaying) {
+        Ok(true) => {}
+        Ok(false) => return ApiError::NotFound.into_problem_response(),
+        Err(error) => return ApiError::from(error).into_problem_response(),
+    }
+    let nowplaying = match listens::get_nowplaying(&db, &user.id) {
+        Ok(nowplaying) => nowplaying,
+        Err(error) => return ApiError::from(error).into_problem_response(),
+    };
+    let payload = nowplaying
         .map(|(a, t, al)| {
             serde_json::json!({ "payload": { "listens": [{
                 "playing_now": true,

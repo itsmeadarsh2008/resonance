@@ -125,13 +125,24 @@ pub fn recent_listens(
     limit: i64,
     before: Option<i64>,
 ) -> Result<Vec<ListenRow>, DbError> {
+    recent_listens_with_visibility(conn, user_id, limit, before, true)
+}
+
+pub fn recent_listens_with_visibility(
+    conn: &Connection,
+    user_id: &str,
+    limit: i64,
+    before: Option<i64>,
+    include_private: bool,
+) -> Result<Vec<ListenRow>, DbError> {
     let mut stmt = conn.prepare(
         "SELECT id, user_id, listened_at, recording_id, raw_artist, raw_track, raw_album, visibility
          FROM listens WHERE user_id = ?1 AND (?2 IS NULL OR listened_at < ?2)
-         ORDER BY listened_at DESC, rowid DESC LIMIT ?3",
+           AND (?3 OR visibility < 3)
+         ORDER BY listened_at DESC, rowid DESC LIMIT ?4",
     )?;
     let mut out = Vec::new();
-    for row in stmt.query_map(params![user_id, before, limit], row_listen)? {
+    for row in stmt.query_map(params![user_id, before, include_private, limit], row_listen)? {
         out.push(row?);
     }
     Ok(out)
@@ -141,6 +152,19 @@ pub fn listen_count(conn: &Connection, user_id: &str) -> Result<i64, DbError> {
     Ok(conn.query_row(
         "SELECT COUNT(*) FROM listens WHERE user_id = ?1",
         params![user_id],
+        |r| r.get(0),
+    )?)
+}
+
+pub fn listen_count_with_visibility(
+    conn: &Connection,
+    user_id: &str,
+    include_private: bool,
+) -> Result<i64, DbError> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM listens
+         WHERE user_id = ?1 AND (?2 OR visibility < 3)",
+        params![user_id, include_private],
         |r| r.get(0),
     )?)
 }

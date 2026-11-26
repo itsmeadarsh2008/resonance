@@ -32,6 +32,9 @@ pub fn mint_api_key(
     label: &str,
     scopes: &str,
 ) -> Result<(String, ApiKeyRow), DbError> {
+    if !crate::users::is_active_user(conn, user_id)? {
+        return Err(DbError::NotFound);
+    }
     let id = Uuid::now_v7().to_string();
     let key = format!("rk_{}", auth::new_token());
     // `rk_` + 8 characters is enough to recognize a key in the UI.
@@ -93,8 +96,9 @@ pub fn revoke_api_key(conn: &Connection, user_id: &str, id: &str) -> Result<bool
 pub fn user_for_api_key(conn: &Connection, key: &str) -> Result<(String, String), DbError> {
     let row: Option<(String, String, String)> = conn
         .query_row(
-            "SELECT id, user_id, scopes FROM api_keys
-             WHERE key_hash = ?1 AND revoked_at IS NULL",
+            "SELECT k.id, k.user_id, k.scopes FROM api_keys k
+             JOIN users u ON u.id = k.user_id
+             WHERE k.key_hash = ?1 AND k.revoked_at IS NULL AND u.suspended_at IS NULL",
             params![auth::token_hash(key)],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )

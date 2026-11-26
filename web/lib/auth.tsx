@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from "react";
 
-import { endpoints, problemDetail, type RegisterOptions } from "@/lib/api";
+import { api, endpoints, problemDetail, type RegisterOptions } from "@/lib/api";
 
 export interface Session {
   token: string;
@@ -25,7 +25,11 @@ interface AuthCtx {
   login: (username: string, password: string) => Promise<void>;
   register: (username: string, password: string, opts?: RegisterOptions) => Promise<void>;
   /** Patch the locally cached profile after a settings edit. */
-  updateSession: (patch: { displayName?: string | null; avatar?: string | null }) => void;
+  updateSession: (patch: {
+    username?: string;
+    displayName?: string | null;
+    avatar?: string | null;
+  }) => void;
   logout: () => void;
 }
 
@@ -91,11 +95,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const updateSession = useCallback(
-    (patch: { displayName?: string | null; avatar?: string | null }) => {
+    (patch: {
+      username?: string;
+      displayName?: string | null;
+      avatar?: string | null;
+    }) => {
       setSession((current) => {
         if (!current) return current;
         const next = {
           ...current,
+          username: patch.username ?? current.username,
           displayName:
             patch.displayName === undefined ? current.displayName : patch.displayName,
           avatar: patch.avatar === undefined ? current.avatar : patch.avatar,
@@ -108,9 +117,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const logout = useCallback(() => {
+    if (session?.token) {
+      void api<{ revoked: boolean }>("/api/v1/session/logout", session.token, {
+        method: "POST",
+        keepalive: true,
+      }).catch((error) => {
+        if (error instanceof Error && error.message === "unauthorized") return;
+        console.error("Could not revoke the server session during sign-out:", error);
+      });
+    }
     localStorage.removeItem(KEY);
     setSession(null);
-  }, []);
+  }, [session]);
 
   const value = useMemo(
     () => ({ session, login, register, updateSession, logout }),

@@ -217,6 +217,12 @@ async fn handle_mobile_session(
             )));
         }
     };
+    if user.suspended_at.is_some() {
+        fail();
+        return Err(ApiError::LastFm(LastFmError::authentication_failed(
+            "Authentication Failed",
+        )));
+    }
     let password_ok = resonance_core::auth::verify_password(&password, &user.password_hash).is_ok();
     // Or an app password: look up by token hash (§9.2).
     let app_ok = conn

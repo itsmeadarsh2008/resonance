@@ -66,7 +66,8 @@ fn signed(method: &str, extra: &[(&str, &str)]) -> HashMap<String, String> {
 
 #[tokio::test]
 async fn full_loop_register_login_scrobble_read_export() {
-    let app = router(state());
+    let app_state = state();
+    let app = router(app_state.clone());
 
     // Register + login.
     let (status, _) = call(
@@ -94,10 +95,70 @@ async fn full_loop_register_login_scrobble_read_export() {
         ),
     )
     .await;
-    let pat: String = serde_json::from_slice::<Value>(&body).unwrap()["token"]
+    let first_token: String = serde_json::from_slice::<Value>(&body).unwrap()["token"]
         .as_str()
         .unwrap()
         .to_string();
+    {
+        let db = app_state.db.lock().unwrap();
+        let user = users::find_user_by_name(&db, "harness").unwrap();
+        assert!(users::list_pats(&db, &user.id).unwrap().is_empty());
+        assert_eq!(users::user_for_session(&db, &first_token).unwrap(), user.id);
+    }
+
+    let (_, second_login) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/session/login",
+            None,
+            &serde_json::json!({"username": "harness", "password": "password123"}),
+        ),
+    )
+    .await;
+    let second_token = serde_json::from_slice::<Value>(&second_login).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, sessions_body) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/users/harness/sessions")
+            .header("authorization", format!("Bearer {second_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sessions: Value = serde_json::from_slice(&sessions_body).unwrap();
+    let sessions = sessions["items"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(
+        sessions
+            .iter()
+            .filter(|session| session["current"] == true)
+            .count(),
+        1
+    );
+    let old_session = sessions
+        .iter()
+        .find(|session| session["current"] == false)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let (status, _) = call(
+        &app,
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/v1/users/harness/sessions/{old_session}"))
+            .header("authorization", format!("Bearer {second_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let pat = second_token;
 
     // Last.fm mobile session → sk.
     let (_, body) = call(
@@ -274,6 +335,76 @@ async fn full_loop_register_login_scrobble_read_export() {
         .collect();
     assert!(tracks.contains(&"Wonderwall"), "{tracks:?}");
     assert!(tracks.contains(&"Alison"), "{tracks:?}");
+
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/users/harness/sessions")
+            .header("authorization", format!("Bearer {pat}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sessions: Value = serde_json::from_slice(&body).unwrap();
+    let current_id = sessions["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|session| session["current"] == true)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/v1/users/harness/sessions/{current_id}"))
+            .header("authorization", format!("Bearer {pat}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["current"],
+        true
+    );
+
+    let (_, body) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/session/login",
+            None,
+            &serde_json::json!({"username": "harness", "password": "password123"}),
+        ),
+    )
+    .await;
+    let logout_token = serde_json::from_slice::<Value>(&body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/session/logout")
+            .header("authorization", format!("Bearer {logout_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["revoked"],
+        true
+    );
+    let db = app_state.db.lock().unwrap();
+    let user = users::find_user_by_name(&db, "harness").unwrap();
+    assert!(users::user_for_session(&db, &logout_token).is_err());
+    assert_eq!(users::list_sessions(&db, &user.id).unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -477,6 +608,14 @@ async fn openapi_document_is_served() {
         doc["components"]["securitySchemes"]["apiKeyAuth"]["name"],
         "X-API-Key"
     );
+    assert!(doc["paths"]["/api/v1/users/{name}/data/deletion"].is_object());
+    assert!(doc["paths"]["/api/v1/session/logout"].is_object());
+    assert!(doc["paths"]["/api/v1/users/{name}/password"].is_object());
+    assert!(doc["paths"]["/api/v1/users/{name}/sessions"].is_object());
+    assert!(doc["paths"]["/api/v1/users/{name}/sessions/{id}"].is_object());
+    assert!(doc["paths"]["/api/v1/users/{name}/tokens"]["delete"].is_object());
+    assert!(doc["paths"]["/api/v1/admin/users"].is_object());
+    assert!(doc["paths"]["/api/v1/admin/users/{id}/suspension"].is_object());
 
     let (status, body) = call(
         &app,
@@ -747,4 +886,434 @@ async fn tidal_provider_configuration_and_status_lifecycle() {
         ids,
         vec!["deezer", "tidal", "musicbrainz", "qobuz", "apple", "itunes"]
     );
+}
+
+#[tokio::test]
+async fn import_status_reports_progress_only_to_its_owner() {
+    let app_state = state();
+    let import_id = {
+        let db = app_state.lock_db().unwrap();
+        let owner =
+            users::create_user(&db, "importowner", "Import Owner", "password123", "user").unwrap();
+        users::create_user(&db, "importother", "Import Other", "password123", "user").unwrap();
+        let import_id =
+            resonance_db::social::create_import(&db, &owner.id, "lastfm", false).unwrap();
+        resonance_db::social::update_import(
+            &db,
+            &import_id,
+            "running",
+            Some(r#"{"page":3,"total_pages":10,"processed":500}"#),
+            Some(r#"{"inserted":480,"duplicates":20,"skipped":0}"#),
+        )
+        .unwrap();
+        import_id
+    };
+    let app = router(app_state);
+
+    let (_, body) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/session/login",
+            None,
+            &serde_json::json!({"username": "importowner", "password": "password123"}),
+        ),
+    )
+    .await;
+    let owner_token = serde_json::from_slice::<Value>(&body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, body) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/session/login",
+            None,
+            &serde_json::json!({"username": "importother", "password": "password123"}),
+        ),
+    )
+    .await;
+    let other_token = serde_json::from_slice::<Value>(&body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/users/importowner/imports")
+            .header("authorization", format!("Bearer {owner_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let imports: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(imports["items"][0]["id"], import_id);
+    assert_eq!(imports["items"][0]["status"], "running");
+    assert_eq!(imports["items"][0]["progress"]["page"], 3);
+    assert_eq!(imports["items"][0]["report"]["inserted"], 480);
+
+    let (status, _) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/users/importowner/imports",
+            Some(&owner_token),
+            &serde_json::json!({
+                "source": "librefm",
+                "username": "remote-user",
+                "api_key": "test-key"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, _) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/users/importowner/imports")
+            .header("authorization", format!("Bearer {other_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn account_privacy_password_deletion_and_admin_controls() {
+    let app_state = state();
+    let app = router(app_state.clone());
+    for username in ["account-admin", "account-member"] {
+        let (status, _) = call(
+            &app,
+            json_req(
+                "POST",
+                "/api/v1/users",
+                None,
+                &serde_json::json!({
+                    "username": username,
+                    "password": "password123",
+                    "recommendation_seeds": {"genres": ["ambient", "indie"], "artists": []}
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    async fn login(app: &axum::Router, username: &str, password: &str) -> String {
+        let (status, body) = call(
+            app,
+            json_req(
+                "POST",
+                "/api/v1/session/login",
+                None,
+                &serde_json::json!({"username": username, "password": password}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_slice::<Value>(&body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    let admin_token = login(&app, "account-admin", "password123").await;
+    let member_token = login(&app, "account-member", "password123").await;
+
+    let (status, _) = call(
+        &app,
+        json_req(
+            "PATCH",
+            "/api/v1/users/account-member/profile",
+            Some(&member_token),
+            &serde_json::json!({
+                "privacy_profile": "private",
+                "privacy_history": "private",
+                "privacy_nowplaying": "private"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/users/account-member/listens")
+            .header("authorization", format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    for path in [
+        "/1/user/account-member/listens",
+        "/1/user/account-member/listen-count",
+        "/1/user/account-member/playing-now",
+    ] {
+        let (status, _) = call(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri(path)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+    let (status, _) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/users/account-member/profile")
+            .header("authorization", format!("Bearer {member_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/admin/users")
+            .header("authorization", format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let accounts: Value = serde_json::from_slice(&body).unwrap();
+    let member_id = accounts["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|account| account["username"] == "account-member")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (status, _) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/users/account-member/sessions")
+            .header("authorization", format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let legacy_login_token = {
+        let db = app_state.db.lock().unwrap();
+        users::mint_pat(&db, &member_id, "login", "*").unwrap()
+    };
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("DELETE")
+            .uri("/api/v1/users/account-member/tokens")
+            .header("authorization", format!("Bearer {legacy_login_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let cleanup: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(cleanup["revoked"], 1);
+    assert_eq!(cleanup["current"], true);
+    let (status, _) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/users/account-member/profile")
+            .header("authorization", format!("Bearer {legacy_login_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri(format!("/api/v1/stream?topic=feed:{member_id}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    for topic in ["feed", "nowplaying"] {
+        let (status, _) = call(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v1/stream?topic={topic}:{member_id}"))
+                .header("authorization", format!("Bearer {admin_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{topic}");
+    }
+
+    let (status, _) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/users/account-member/data/deletion",
+            Some(&member_token),
+            &serde_json::json!({
+                "categories": ["listening"],
+                "current_password": "password123"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/users/account-member/data/deletion",
+            Some(&member_token),
+            &serde_json::json!({
+                "categories": ["listening"],
+                "current_password": "password123",
+                "confirmation": "DELETE"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = call(
+        &app,
+        json_req(
+            "PATCH",
+            "/api/v1/users/account-member/password",
+            Some(&member_token),
+            &serde_json::json!({
+                "current_password": "password123",
+                "new_password": "new-password123"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/users/account-member/profile")
+            .header("authorization", format!("Bearer {member_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let member_token = login(&app, "account-member", "new-password123").await;
+
+    let (status, _) = call(
+        &app,
+        json_req(
+            "PATCH",
+            &format!("/api/v1/admin/users/{member_id}/suspension"),
+            Some(&admin_token),
+            &serde_json::json!({"suspended": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/users/account-member/profile")
+            .header("authorization", format!("Bearer {member_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(
+        &app,
+        json_req(
+            "PATCH",
+            &format!("/api/v1/admin/users/{member_id}/suspension"),
+            Some(&admin_token),
+            &serde_json::json!({"suspended": false}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/users/account-member/profile")
+            .header("authorization", format!("Bearer {member_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/users/account-member/data/deletion",
+            Some(&member_token),
+            &serde_json::json!({
+                "categories": ["entire_account"],
+                "current_password": "new-password123",
+                "confirm_username": "wrong"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/users/account-member/data/deletion",
+            Some(&member_token),
+            &serde_json::json!({
+                "categories": ["entire_account"],
+                "current_password": "new-password123",
+                "confirm_username": "account-member"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/session/login",
+            None,
+            &serde_json::json!({
+                "username": "account-member",
+                "password": "new-password123"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }

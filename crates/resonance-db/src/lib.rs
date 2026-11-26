@@ -41,6 +41,7 @@ pub fn open(path: &str) -> Result<Connection, DbError> {
 /// be backfilled here. Every step is idempotent.
 fn migrate(conn: &Connection) -> Result<(), DbError> {
     add_column_if_missing(conn, "users", "avatar", "TEXT")?;
+    add_column_if_missing(conn, "users", "suspended_at", "INTEGER")?;
     Ok(())
 }
 

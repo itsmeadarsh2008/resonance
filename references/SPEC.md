@@ -312,7 +312,8 @@ Payload size, per-listen size and listens-per-request limits are configuration v
 
 - REST + JSON, OpenAPI 3.1, cursor pagination (`?cursor=&limit=`), RFC 3339 times, RFC 9457 problem+json errors.
 - OpenAPI is generated from the handlers (`utoipa`) and served at `/api/v1/openapi.json`; Swagger UI lives at `/docs`, so the document cannot drift from the route table.
-- Auth: session cookie (web), `Authorization: Bearer <PAT|OAuth access token|API key>`; scoped.
+- Auth: session cookie (web), `Authorization: Bearer <session key|PAT|OAuth access token|API key>`; scoped. Native password login issues a revocable session key rather than a permanent PAT; `POST /api/v1/session/logout` revokes it.
+- Account owners can list and revoke native/external sessions; legacy PATs created by earlier native logins can be revoked together.
 - Per-account API keys (`rk_…`, hashed at rest, shown once) are minted at `POST /api/v1/users/{u}/api-keys`, listed/revoked by the owner, and accepted as Bearer tokens or `X-API-Key: <key>`. Scopes: `read`, `scrobble`, `social`, `*`.
 - Resources: `/users`, `/users/{u}/listens`, `/users/{u}/loves`, `/users/{u}/stats/*`, `/users/{u}/friends`, `/entities/{type}/{id}`, `/search`, `/plugins`, `/destinations`, `/imports`, `/exports`, `/webhooks`.
 - Realtime: `GET /api/v1/stream` (SSE) and `/api/v1/ws` for now-playing and friend feed.
@@ -708,6 +709,9 @@ GET /api/v1/metadata/providers                      # capabilities, health
 - Login: email/username + password (Argon2id), **passkeys (WebAuthn)**, OIDC providers (via `auth.provider` plugins), TOTP 2FA.
 - Profile: username (immutable-ish, case-insensitive unique, Last.fm-compatible charset), display name, avatar, bio, country (for `geo.*`), timezone, links.
 - Roles: `user`, `moderator`, `admin`; instance owner.
+- Self-service username, profile, and privacy updates are available through the settings UI. Password changes require the current password and revoke existing sessions and access tokens.
+- Users can permanently delete listening, social, credential, or integration data independently. Every deletion requires the current password and explicit confirmation; full account deletion additionally requires the exact username and is blocked for the last active administrator.
+- Admins can suspend and reactivate accounts. Suspension prevents authentication; administrators cannot suspend themselves or the last active administrator, and this UI does not delete other users.
 
 ### 9.2 Credentials & tokens
 
@@ -877,8 +881,8 @@ listen.accepted ─► destination router ─► per-destination queue ─► De
 
 ## 14. Realtime
 
-- Transport: SSE (default), WebSocket (optional). Topics: `user:<id>:nowplaying`, `feed:<id>`, `import:<id>`, `plugin:<id>`.
-- Authorisation re-checked on subscribe and on privacy changes (live revoke).
+- Transport: SSE (default), WebSocket (optional). Topics: `nowplaying:<id>`, `feed:<id>`, `import:<id>`, `plugin:<id>`.
+- Native SSE requires authentication and one exact feed or now-playing topic; feed visibility uses history privacy and now-playing visibility uses now-playing privacy. Visibility is re-checked before forwarding each event.
 - Fan-out through NATS/Redis; per-connection backpressure & coalescing (latest-wins for now-playing).
 - Presence TTL aligned with §6.5.
 

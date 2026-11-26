@@ -25,7 +25,7 @@ pub use state::{AppState, ResConfig};
 
 use axum::{
     middleware,
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
     Router,
 };
 
@@ -62,10 +62,32 @@ pub fn router(state: AppState) -> Router {
         .route("/docs", get(openapi::scalar_docs))
         .route("/api/v1/users", post(native::register))
         .route("/api/v1/session/login", post(native::login))
-        .route("/api/v1/users/{name}/tokens", get(native::list_tokens))
+        .route("/api/v1/session/logout", post(native::logout))
+        .route(
+            "/api/v1/users/{name}/data/deletion",
+            post(native::delete_user_data),
+        )
+        .route(
+            "/api/v1/users/{name}/password",
+            patch(native::change_password),
+        )
+        .route("/api/v1/admin/users", get(native::admin_list_users))
+        .route(
+            "/api/v1/admin/users/{id}/suspension",
+            patch(native::admin_set_suspension),
+        )
+        .route(
+            "/api/v1/users/{name}/tokens",
+            get(native::list_tokens).delete(native::revoke_legacy_login_tokens),
+        )
         .route(
             "/api/v1/users/{name}/tokens/{id}",
             delete(native::revoke_token),
+        )
+        .route("/api/v1/users/{name}/sessions", get(native::list_sessions))
+        .route(
+            "/api/v1/users/{name}/sessions/{id}",
+            delete(native::revoke_session),
         )
         .route(
             "/api/v1/users/{name}/api-keys",

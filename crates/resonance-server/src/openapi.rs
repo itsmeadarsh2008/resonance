@@ -15,7 +15,7 @@ use utoipa::{Modify, OpenApi};
     info(
         title = "Resonance API",
         version = "1.0.0",
-        description = "Native REST API for Resonance. Authenticate with a personal access token from \
+        description = "Native REST API for Resonance. Authenticate with a session key from \
                        `POST /api/v1/session/login` or a per-account API key from \
                        `POST /api/v1/users/{name}/api-keys`. Both work as `Authorization: Bearer <key>`; \
                        API keys can also be sent as `X-API-Key: <key>`. Errors use RFC 9457 problem+json.",
@@ -25,6 +25,11 @@ use utoipa::{Modify, OpenApi};
         crate::native::register,
         crate::native::setup,
         crate::native::login,
+        crate::native::logout,
+        crate::native::change_password,
+        crate::native::delete_user_data,
+        crate::native::admin_list_users,
+        crate::native::admin_set_suspension,
         crate::native::approve_token,
         crate::native::list_listens,
         crate::native::create_listen,
@@ -54,6 +59,9 @@ use utoipa::{Modify, OpenApi};
         crate::native::compare_taste,
         crate::native::list_tokens,
         crate::native::revoke_token,
+        crate::native::list_sessions,
+        crate::native::revoke_session,
+        crate::native::revoke_legacy_login_tokens,
         crate::native::list_api_keys,
         crate::native::create_api_key,
         crate::native::revoke_api_key,
@@ -70,6 +78,10 @@ use utoipa::{Modify, OpenApi};
             crate::native::LoveBody,
             crate::native::FollowBody,
             crate::native::UpdateProfileBody,
+            crate::native::UserDataCategory,
+            crate::native::DeleteUserDataBody,
+            crate::native::ChangePasswordBody,
+            crate::native::SuspensionBody,
             crate::native::CreateApiKeyBody,
             crate::native::RebuildBody,
             crate::native::FriendEntry,

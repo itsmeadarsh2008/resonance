@@ -34,11 +34,34 @@ interface ApiKey {
   last_used_at: number | null;
 }
 
+interface LoginSession {
+  id: string;
+  client: string;
+  created_at: number;
+  current: boolean;
+}
+
 interface MetadataProvider {
   id: string;
   enabled: boolean;
   internal_only: boolean;
 }
+
+type Visibility = "public" | "followers" | "friends" | "private";
+type DeletionCategory =
+  | "listening"
+  | "social"
+  | "credentials"
+  | "integrations"
+  | "entire_account";
+
+const DELETION_OPTIONS: { id: DeletionCategory; label: string; detail: string }[] = [
+  { id: "listening", label: "Listening history", detail: "Listens, loved tracks, and listening aggregates." },
+  { id: "social", label: "Social data", detail: "Follows, blocks, and notifications." },
+  { id: "credentials", label: "Credentials", detail: "Sessions, tokens, API keys, and app passwords. You will be signed out." },
+  { id: "integrations", label: "Integrations", detail: "Import jobs, export destinations, and OAuth clients." },
+  { id: "entire_account", label: "Entire account", detail: "Permanently remove your account and all associated data." },
+];
 
 const PROVIDER_LABELS: Record<string, string> = {
   musicbrainz: "MusicBrainz",
@@ -52,7 +75,7 @@ const PROVIDER_LABELS: Record<string, string> = {
 const DEFAULT_PROVIDER_ORDER = ["musicbrainz", "tidal", "qobuz", "apple", "itunes", "deezer"];
 
 export default function SettingsPage() {
-  const { session, updateSession } = useAuth();
+  const { session, updateSession, logout } = useAuth();
   const router = useRouter();
   const [ruleName, setRuleName] = useState("strip-remaster");
   const [pattern, setPattern] = useState("(?i)\\s*remaster.*$");
@@ -67,6 +90,10 @@ export default function SettingsPage() {
   const [bgNote, setBgNote] = useState<string | null>(null);
   const [bgBusy, setBgBusy] = useState(false);
   const [displayDraft, setDisplayDraft] = useState("");
+  const [usernameDraft, setUsernameDraft] = useState("");
+  const [privacyProfile, setPrivacyProfile] = useState<Visibility>("public");
+  const [privacyHistory, setPrivacyHistory] = useState<Visibility>("public");
+  const [privacyNowPlaying, setPrivacyNowPlaying] = useState<Visibility>("public");
   const [avatarDraft, setAvatarDraft] = useState<string | null>(null);
   const [avatarError, setAvatarError] = useState<string | null>(null);
   const [avatarBusy, setAvatarBusy] = useState(false);
@@ -75,10 +102,22 @@ export default function SettingsPage() {
   const [apiKeyLabel, setApiKeyLabel] = useState("");
   const [newApiKey, setNewApiKey] = useState<string | null>(null);
   const [apiKeyNote, setApiKeyNote] = useState<string | null>(null);
+  const [tokenNote, setTokenNote] = useState<string | null>(null);
+  const [sessionNote, setSessionNote] = useState<string | null>(null);
   const [providerOrder, setProviderOrder] = useState<MetadataProvider[]>([]);
   const [providerBusy, setProviderBusy] = useState(false);
   const [providerNote, setProviderNote] = useState<string | null>(null);
   const [providerError, setProviderError] = useState<string | null>(null);
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmNewPassword, setConfirmNewPassword] = useState("");
+  const [passwordBusy, setPasswordBusy] = useState(false);
+  const [passwordNote, setPasswordNote] = useState<string | null>(null);
+  const [deletionCategories, setDeletionCategories] = useState<DeletionCategory[]>([]);
+  const [deletionPassword, setDeletionPassword] = useState("");
+  const [deletionConfirmation, setDeletionConfirmation] = useState("");
+  const [deletionBusy, setDeletionBusy] = useState(false);
+  const [deletionNote, setDeletionNote] = useState<string | null>(null);
   const avatarInput = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -101,7 +140,16 @@ export default function SettingsPage() {
   const tokens = useApi<{ items: { id: string; label: string; scopes: string }[] }>(
     session ? `${base}/tokens` : null,
   );
+  const sessions = useApi<{ items: LoginSession[] }>(
+    session ? `${base}/sessions` : null,
+  );
   const apiKeys = useApi<{ items: ApiKey[] }>(session ? `${base}/api-keys` : null);
+  const profile = useApi<{
+    username: string;
+    privacy_profile: Visibility;
+    privacy_history: Visibility;
+    privacy_nowplaying: Visibility;
+  }>(session ? `${base}/profile` : null);
   const metadataProviders = useApi<{ providers: MetadataProvider[] }>(
     session ? "/api/v1/metadata/providers" : null,
   );
@@ -111,6 +159,14 @@ export default function SettingsPage() {
       setProviderOrder(metadataProviders.data.providers);
     }
   }, [metadataProviders.data]);
+
+  useEffect(() => {
+    if (!profile.data) return;
+    setUsernameDraft(profile.data.username);
+    setPrivacyProfile(profile.data.privacy_profile);
+    setPrivacyHistory(profile.data.privacy_history);
+    setPrivacyNowPlaying(profile.data.privacy_nowplaying);
+  }, [profile.data]);
 
   if (!session) return null;
 
@@ -148,6 +204,53 @@ export default function SettingsPage() {
   async function revokeToken(id: string) {
     await api(`${base}/tokens/${id}`, session!.token, { method: "DELETE" });
     tokens.reload();
+  }
+
+  async function revokeSession(id: string) {
+    if (!session) return;
+    setSessionNote(null);
+    try {
+      const result = await api<{ current: boolean }>(
+        `${base}/sessions/${id}`,
+        session.token,
+        { method: "DELETE" },
+      );
+      if (result.current) {
+        logout();
+        router.replace("/login");
+        return;
+      }
+      sessions.reload();
+    } catch (error) {
+      setSessionNote(error instanceof Error ? error.message : "Could not revoke session.");
+    }
+  }
+
+  async function revokeLegacyLoginTokens() {
+    if (!session) return;
+    const count = tokens.data?.items.filter((token) => token.label === "login").length ?? 0;
+    if (count === 0 || !window.confirm(
+      `Revoke ${count} legacy login token${count === 1 ? "" : "s"}?`,
+    )) {
+      return;
+    }
+    setTokenNote(null);
+    try {
+      const result = await api<{ revoked: number; current: boolean }>(
+        `${base}/tokens`,
+        session.token,
+        { method: "DELETE" },
+      );
+      if (result.current) {
+        logout();
+        router.replace("/login");
+        return;
+      }
+      setTokenNote(`${result.revoked} legacy login token${result.revoked === 1 ? "" : "s"} revoked.`);
+      tokens.reload();
+    } catch (error) {
+      setTokenNote(error instanceof Error ? error.message : "Could not revoke legacy login tokens.");
+    }
   }
 
   async function createApiKey() {
@@ -260,22 +363,119 @@ export default function SettingsPage() {
     setProfileBusy(true);
     setProfileNote(null);
     try {
-      const body: { display_name: string; avatar?: string } = {
+      const body: {
+        username: string;
+        display_name: string;
+        privacy_profile: Visibility;
+        privacy_history: Visibility;
+        privacy_nowplaying: Visibility;
+        avatar?: string;
+      } = {
+        username: usernameDraft.trim(),
         display_name: displayDraft.trim(),
+        privacy_profile: privacyProfile,
+        privacy_history: privacyHistory,
+        privacy_nowplaying: privacyNowPlaying,
       };
       // Only send the picture when it changed (data URLs are sizeable).
       if (avatarDraft !== session.avatar) body.avatar = avatarDraft ?? "";
-      const updated = await api<{ display_name: string; avatar: string | null }>(
+      const updated = await api<{
+        username: string;
+        display_name: string;
+        avatar: string | null;
+      }>(
         `/api/v1/users/${session.username}/profile`,
         session.token,
         { method: "PATCH", body: JSON.stringify(body) },
       );
-      updateSession({ displayName: updated.display_name, avatar: updated.avatar });
+      updateSession({
+        username: updated.username,
+        displayName: updated.display_name,
+        avatar: updated.avatar,
+      });
       setProfileNote("Profile updated.");
     } catch (err) {
       setProfileNote(err instanceof Error ? err.message : "Could not update profile.");
     } finally {
       setProfileBusy(false);
+    }
+  }
+
+  async function changePassword() {
+    if (!session) return;
+    setPasswordNote(null);
+    if (newPassword !== confirmNewPassword) {
+      setPasswordNote("The new passwords do not match.");
+      return;
+    }
+    setPasswordBusy(true);
+    try {
+      await api(`${base}/password`, session.token, {
+        method: "PATCH",
+        body: JSON.stringify({
+          current_password: currentPassword,
+          new_password: newPassword,
+        }),
+      });
+      logout();
+      router.replace("/login");
+    } catch (error) {
+      setPasswordNote(error instanceof Error ? error.message : "Could not change password.");
+    } finally {
+      setPasswordBusy(false);
+    }
+  }
+
+  function toggleDeletionCategory(category: DeletionCategory) {
+    setDeletionNote(null);
+    setDeletionCategories((current) => {
+      if (category === "entire_account") {
+        return current.includes(category) ? [] : [category];
+      }
+      const withoutAccount = current.filter((value) => value !== "entire_account");
+      return withoutAccount.includes(category)
+        ? withoutAccount.filter((value) => value !== category)
+        : [...withoutAccount, category];
+    });
+  }
+
+  async function deleteSelectedData() {
+    if (!session || deletionCategories.length === 0) return;
+    setDeletionBusy(true);
+    setDeletionNote(null);
+    try {
+      const result = await api<{ account_deleted: boolean }>(
+        `${base}/data/deletion`,
+        session.token,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            categories: deletionCategories,
+            current_password: deletionPassword,
+            confirm_username: deletionCategories.includes("entire_account")
+              ? deletionConfirmation
+              : undefined,
+            confirmation: deletionCategories.includes("entire_account")
+              ? undefined
+              : deletionConfirmation,
+          }),
+        },
+      );
+      if (result.account_deleted || deletionCategories.includes("credentials")) {
+        logout();
+        router.replace("/login");
+        return;
+      }
+      setDeletionPassword("");
+      setDeletionConfirmation("");
+      setDeletionCategories([]);
+      setDeletionNote("Selected data deleted.");
+    } catch (error) {
+      setDeletionNote(
+        error instanceof Error ? error.message : "Could not delete the selected data.",
+      );
+    } finally {
+      setDeletionBusy(false);
     }
   }
 
@@ -330,7 +530,7 @@ export default function SettingsPage() {
       </div>
       <Card>
         <CardHeader>
-          <CardTitle>Profile</CardTitle>
+          <CardTitle>Profile & visibility</CardTitle>
           <CardDescription>
             How you appear in the rail, on your dashboard and to friends.
           </CardDescription>
@@ -384,6 +584,18 @@ export default function SettingsPage() {
             />
           </div>
           <Field>
+            <FieldLabel htmlFor="profile-username">Username</FieldLabel>
+            <Input
+              id="profile-username"
+              value={usernameDraft}
+              maxLength={32}
+              onChange={(e) => {
+                setUsernameDraft(e.target.value);
+                setProfileNote(null);
+              }}
+            />
+          </Field>
+          <Field>
             <FieldLabel htmlFor="profile-display-name">Display name</FieldLabel>
             <Input
               id="profile-display-name"
@@ -396,11 +608,44 @@ export default function SettingsPage() {
               }}
             />
           </Field>
+          <div className="grid gap-3 md:grid-cols-3">
+            {([
+              ["Profile visibility", privacyProfile, setPrivacyProfile],
+              ["Listening history visibility", privacyHistory, setPrivacyHistory],
+              ["Now playing visibility", privacyNowPlaying, setPrivacyNowPlaying],
+            ] as const).map(([label, value, setValue], index) => (
+              <Field key={label}>
+                <FieldLabel htmlFor={`privacy-${index}`}>{label}</FieldLabel>
+                <select
+                  id={`privacy-${index}`}
+                  value={value}
+                  onChange={(event) => {
+                    setValue(event.target.value as Visibility);
+                    setProfileNote(null);
+                  }}
+                  className="h-9 rounded-md border border-input bg-background px-3 text-sm"
+                >
+                  <option value="public">Everyone</option>
+                  <option value="followers">Followers</option>
+                  <option value="friends">Friends (mutual follows)</option>
+                  <option value="private">Only me</option>
+                </select>
+              </Field>
+            ))}
+          </div>
           <div className="flex flex-wrap items-center gap-3">
-            <Button onClick={saveProfile} disabled={profileBusy || avatarBusy}>
+            <Button
+              onClick={saveProfile}
+              disabled={profileBusy || avatarBusy || !profile.data}
+            >
               {profileBusy ? "Saving…" : "Save profile"}
             </Button>
             {profileNote && <p className="text-sm text-muted-foreground">{profileNote}</p>}
+            {profile.error && (
+              <p role="alert" className="text-sm text-destructive">
+                Could not load profile settings: {profile.error}
+              </p>
+            )}
           </div>
         </CardContent>
       </Card>
@@ -704,20 +949,99 @@ export default function SettingsPage() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Sessions & tokens</CardTitle>
-          <CardDescription>Personal access tokens, most recent first.</CardDescription>
+          <CardTitle>Sessions</CardTitle>
+          <CardDescription>
+            Each sign-in creates a revocable session. Revoke sessions you no longer use.
+          </CardDescription>
         </CardHeader>
-        <CardContent className="flex flex-col gap-1 text-sm">
-          {tokens.data?.items.map((t) => (
-            <div key={t.id} className="flex items-center justify-between">
-              <span className="font-mono text-xs">
-                {t.label} · {t.scopes} · {t.id}…
-              </span>
-              <Button variant="ghost" size="sm" onClick={() => revokeToken(t.id)}>
-                Revoke
+        <CardContent className="flex flex-col gap-2 text-sm">
+          {sessions.loading ? (
+            <p className="text-muted-foreground">Loading sessions…</p>
+          ) : sessions.error ? (
+            <p role="alert" className="text-xs text-destructive">
+              Could not load sessions: {sessions.error}
+            </p>
+          ) : sessions.data?.items.length ? (
+            sessions.data.items.map((item) => (
+              <div key={item.id} className="flex items-center justify-between gap-3">
+                <span className="min-w-0 truncate">
+                  {item.client} · {new Date(item.created_at * 1000).toLocaleString()} · {item.id}…
+                  {item.current ? " · This device" : ""}
+                </span>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-label={`Revoke ${item.client} session ${item.id}`}
+                  onClick={() => void revokeSession(item.id)}
+                >
+                  Revoke
+                </Button>
+              </div>
+            ))
+          ) : (
+            <p className="text-muted-foreground">No active sessions.</p>
+          )}
+          {sessionNote && (
+            <p role="alert" className="text-xs text-destructive">
+              {sessionNote}
+            </p>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Personal access tokens</CardTitle>
+          <CardDescription>
+            API tokens stay active until revoked. New sign-ins use revocable sessions instead.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-2 text-sm">
+          {tokens.loading ? (
+            <p className="text-muted-foreground">Loading tokens…</p>
+          ) : tokens.error ? (
+            <p role="alert" className="text-xs text-destructive">
+              Could not load tokens: {tokens.error}
+            </p>
+          ) : tokens.data?.items.length ? (
+            tokens.data.items.map((token) => (
+              <div key={token.id} className="flex items-center justify-between gap-3">
+                <span className="min-w-0 truncate font-mono text-xs">
+                  {token.label} · {token.scopes} · {token.id}…
+                </span>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-label={`Revoke token ${token.id}`}
+                  onClick={() => void revokeToken(token.id)}
+                >
+                  Revoke
+                </Button>
+              </div>
+            ))
+          ) : (
+            <p className="text-muted-foreground">No personal access tokens.</p>
+          )}
+          {(tokens.data?.items.some((token) => token.label === "login") ?? false) && (
+            <div className="mt-2 border-t border-border pt-3">
+              <p className="mb-2 text-xs text-muted-foreground">
+                These are permanent tokens left by older sign-ins. Cleanup signs out this
+                browser only if its current token is one of them.
+              </p>
+              <Button
+                variant="destructive"
+                size="sm"
+                onClick={() => void revokeLegacyLoginTokens()}
+              >
+                Revoke old login tokens
               </Button>
             </div>
-          ))}
+          )}
+          {tokenNote && (
+            <p role="status" className="text-xs text-muted-foreground">
+              {tokenNote}
+            </p>
+          )}
         </CardContent>
       </Card>
 
@@ -776,6 +1100,142 @@ export default function SettingsPage() {
             </div>
           )}
           {apiKeyNote && <p className="text-xs text-muted-foreground">{apiKeyNote}</p>}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Change password</CardTitle>
+          <CardDescription>
+            Changing your password revokes existing sessions and access tokens, including this one.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-3">
+          <Field>
+            <FieldLabel htmlFor="current-password">Current password</FieldLabel>
+            <Input
+              id="current-password"
+              type="password"
+              autoComplete="current-password"
+              value={currentPassword}
+              onChange={(event) => setCurrentPassword(event.target.value)}
+            />
+          </Field>
+          <FieldGroup className="grid gap-3 md:grid-cols-2">
+            <Field>
+              <FieldLabel htmlFor="new-password">New password</FieldLabel>
+              <Input
+                id="new-password"
+                type="password"
+                autoComplete="new-password"
+                minLength={8}
+                value={newPassword}
+                onChange={(event) => setNewPassword(event.target.value)}
+              />
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="confirm-new-password">Confirm new password</FieldLabel>
+              <Input
+                id="confirm-new-password"
+                type="password"
+                autoComplete="new-password"
+                value={confirmNewPassword}
+                onChange={(event) => setConfirmNewPassword(event.target.value)}
+              />
+            </Field>
+          </FieldGroup>
+          <div className="flex flex-wrap items-center gap-3">
+            <Button
+              onClick={() => void changePassword()}
+              disabled={
+                passwordBusy ||
+                !currentPassword ||
+                newPassword.length < 8 ||
+                newPassword !== confirmNewPassword
+              }
+            >
+              {passwordBusy ? "Changing…" : "Change password"}
+            </Button>
+            {passwordNote && (
+              <p role="status" className="text-sm text-muted-foreground">
+                {passwordNote}
+              </p>
+            )}
+          </div>
+        </CardContent>
+      </Card>
+
+      <Card className="border-destructive/50">
+        <CardHeader>
+          <CardTitle>Delete account data</CardTitle>
+          <CardDescription>
+            Deletions are permanent. Select the data to remove and verify with your password.
+            Removing credentials signs you out; deleting the entire account requires typing your username.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-4">
+          <div className="flex flex-col gap-3">
+            {DELETION_OPTIONS.map((option) => (
+              <label key={option.id} className="flex gap-3 text-sm">
+                <input
+                  type="checkbox"
+                  checked={deletionCategories.includes(option.id)}
+                  onChange={() => toggleDeletionCategory(option.id)}
+                  className="mt-1 accent-destructive"
+                />
+                <span>
+                  <span className="font-medium">{option.label}</span>
+                  <span className="block text-xs text-muted-foreground">{option.detail}</span>
+                </span>
+              </label>
+            ))}
+          </div>
+          <Field>
+            <FieldLabel htmlFor="deletion-current-password">Current password</FieldLabel>
+            <Input
+              id="deletion-current-password"
+              type="password"
+              autoComplete="current-password"
+              value={deletionPassword}
+              onChange={(event) => setDeletionPassword(event.target.value)}
+            />
+          </Field>
+          {deletionCategories.length > 0 && (
+            <Field>
+              <FieldLabel htmlFor="deletion-confirmation">
+                {deletionCategories.includes("entire_account")
+                  ? `Type ${session.username} to confirm`
+                  : "Type DELETE to confirm"}
+              </FieldLabel>
+              <Input
+                id="deletion-confirmation"
+                value={deletionConfirmation}
+                onChange={(event) => setDeletionConfirmation(event.target.value)}
+                autoComplete="off"
+              />
+            </Field>
+          )}
+          <div className="flex flex-wrap items-center gap-3">
+            <Button
+              variant="destructive"
+              disabled={
+                deletionBusy ||
+                !deletionPassword ||
+                deletionCategories.length === 0 ||
+                (deletionCategories.includes("entire_account")
+                  ? deletionConfirmation !== session.username
+                  : deletionConfirmation !== "DELETE")
+              }
+              onClick={() => void deleteSelectedData()}
+            >
+              {deletionBusy ? "Deleting…" : "Delete selected data"}
+            </Button>
+            {deletionNote && (
+              <p role="status" className="text-sm text-muted-foreground">
+                {deletionNote}
+              </p>
+            )}
+          </div>
         </CardContent>
       </Card>
     </div>

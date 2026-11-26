@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use axum::response::Response;
 use resonance_core::error::LastFmError;
-use resonance_db::{listens, social};
+use resonance_db::{listens, social, users};
 
 use crate::{
     authn::Caller,
@@ -129,6 +129,20 @@ fn target_user(
     }
 }
 
+fn require_user_visibility(
+    conn: &rusqlite::Connection,
+    caller: &Caller,
+    user_id: &str,
+    domain: users::PrivacyDomain,
+) -> Result<(), ApiError> {
+    match users::can_view_user(conn, &caller.user_id, user_id, domain)? {
+        true => Ok(()),
+        false => Err(ApiError::LastFm(LastFmError::invalid_resource(
+            "User not found",
+        ))),
+    }
+}
+
 fn limit_of(merged: &HashMap<String, String>, default: i64) -> i64 {
     merged
         .get("limit")
@@ -145,15 +159,23 @@ async fn user_recent_tracks(
 ) -> Result<Response, ApiError> {
     let conn = state.lock_db()?;
     let user = target_user(&conn, caller, merged)?;
+    require_user_visibility(&conn, caller, &user.id, users::PrivacyDomain::History)?;
     let limit = limit_of(merged, 50);
     let page: i64 = merged.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
     let before = merged
         .get("to")
         .and_then(|t| t.parse::<i64>().ok())
         .or_else(|| merged.get("before").and_then(|t| t.parse().ok()));
-    let total = listens::listen_count(&conn, &user.id)?;
+    let include_private = caller.user_id == user.id;
+    let total = listens::listen_count_with_visibility(&conn, &user.id, include_private)?;
     // Page by offset over recency-ordered rows.
-    let mut rows = listens::recent_listens(&conn, &user.id, limit * page, before)?;
+    let mut rows = listens::recent_listens_with_visibility(
+        &conn,
+        &user.id,
+        limit * page,
+        before,
+        include_private,
+    )?;
     let page_rows: Vec<_> = rows
         .drain(..)
         .skip(((page - 1) * limit) as usize)
@@ -165,7 +187,15 @@ async fn user_recent_tracks(
         xml_escape(&user.username)
     );
     let mut items = Vec::new();
-    if page == 1 && before.is_none() {
+    if page == 1
+        && before.is_none()
+        && users::can_view_user(
+            &conn,
+            &caller.user_id,
+            &user.id,
+            users::PrivacyDomain::NowPlaying,
+        )?
+    {
         if let Some((a, t, al)) = listens::get_nowplaying(&conn, &user.id)? {
             xml.push_str(&format!(
                 "<track nowplaying=\"true\"><artist>{}</artist><name>{}</name><album>{}</album></track>",
@@ -213,7 +243,10 @@ async fn user_info(
 ) -> Result<Response, ApiError> {
     let conn = state.lock_db()?;
     let user = target_user(&conn, caller, merged)?;
-    let playcount = listens::listen_count(&conn, &user.id)?;
+    require_user_visibility(&conn, caller, &user.id, users::PrivacyDomain::Profile)?;
+    require_user_visibility(&conn, caller, &user.id, users::PrivacyDomain::History)?;
+    let playcount =
+        listens::listen_count_with_visibility(&conn, &user.id, caller.user_id == user.id)?;
     let xml = format!(
         "<user><name>{}</name><realname>{}</realname><playcount>{playcount}</playcount>\
          <registered unixtime=\"0\">2026</registered><country></country><subscriber>0</subscriber></user>",
@@ -242,6 +275,7 @@ fn top_query(
     from: Option<i64>,
     to: Option<i64>,
     window: Option<i64>,
+    include_private: bool,
     limit: i64,
 ) -> Result<Vec<(String, String, String, i64)>, ApiError> {
     // Returns (artist, album, track, plays).
@@ -259,16 +293,21 @@ fn top_query(
         sql.push_str(" AND raw_album IS NOT NULL");
     }
     if user_filter.is_some() {
-        sql.push_str(" AND l.user_id = ?1");
+        sql.push_str(" AND l.user_id = ?");
+        if !include_private {
+            sql.push_str(" AND l.visibility < 3");
+        }
+    } else {
+        sql.push_str(" AND l.visibility < 3 AND u.privacy_history = 0");
     }
     if country.is_some() {
-        sql.push_str(" AND u.country = ?2");
+        sql.push_str(" AND u.country = ?");
     }
     if since.is_some() {
-        sql.push_str(" AND l.listened_at >= ?3");
+        sql.push_str(" AND l.listened_at >= ?");
     }
     if to.is_some() {
-        sql.push_str(" AND l.listened_at <= ?4");
+        sql.push_str(" AND l.listened_at <= ?");
     }
     sql.push_str(&format!(
         " GROUP BY {group} ORDER BY plays DESC LIMIT {limit}"
@@ -356,9 +395,20 @@ async fn top_entities(
 ) -> Result<Response, ApiError> {
     let conn = state.lock_db()?;
     let user = target_user(&conn, caller, merged)?;
+    require_user_visibility(&conn, caller, &user.id, users::PrivacyDomain::History)?;
     let limit = limit_of(merged, 50);
     let window = period_window(merged.get("period"));
-    let rows = top_query(&conn, Some(&user.id), None, kind, None, None, window, limit)?;
+    let rows = top_query(
+        &conn,
+        Some(&user.id),
+        None,
+        kind,
+        None,
+        None,
+        window,
+        caller.user_id == user.id,
+        limit,
+    )?;
     let root = match kind {
         TopKind::Artists => "topartists",
         TopKind::Albums => "topalbums",
@@ -375,7 +425,7 @@ async fn instance_chart(
 ) -> Result<Response, ApiError> {
     let conn = state.lock_db()?;
     let limit = limit_of(merged, 50);
-    let rows = top_query(&conn, None, None, kind, None, None, None, limit)?;
+    let rows = top_query(&conn, None, None, kind, None, None, None, false, limit)?;
     let root = match kind {
         TopKind::Artists => "artists",
         TopKind::Albums => "albums",
@@ -393,7 +443,17 @@ async fn instance_chart_geo(
     let conn = state.lock_db()?;
     let country = merged.get("country").cloned().unwrap_or_default();
     let limit = limit_of(merged, 50);
-    let rows = top_query(&conn, None, Some(&country), kind, None, None, None, limit)?;
+    let rows = top_query(
+        &conn,
+        None,
+        Some(&country),
+        kind,
+        None,
+        None,
+        None,
+        false,
+        limit,
+    )?;
     let root = match kind {
         TopKind::Artists => "artists",
         TopKind::Albums => "albums",
@@ -410,6 +470,7 @@ async fn user_loved(
 ) -> Result<Response, ApiError> {
     let conn = state.lock_db()?;
     let user = target_user(&conn, caller, merged)?;
+    require_user_visibility(&conn, caller, &user.id, users::PrivacyDomain::History)?;
     let limit = limit_of(merged, 50);
     let loved = listens::loved_tracks(&conn, &user.id, limit)?;
     let mut xml = format!("<lovedtracks user=\"{}\">", xml_escape(&user.username));
@@ -436,6 +497,7 @@ async fn user_friends(
 ) -> Result<Response, ApiError> {
     let conn = state.lock_db()?;
     let user = target_user(&conn, caller, merged)?;
+    require_user_visibility(&conn, caller, &user.id, users::PrivacyDomain::Profile)?;
     let friends = social::friends(&conn, &user.id)?;
     let mut xml = format!("<friends user=\"{}\">", xml_escape(&user.username));
     let mut items = Vec::new();
@@ -481,17 +543,20 @@ async fn search(
     let like = format!("%{q}%");
     let (sql, root, item) = match method {
         "artist.search" => (
-            "SELECT DISTINCT raw_artist FROM listens WHERE raw_artist LIKE ?1 LIMIT ?2",
+            "SELECT DISTINCT l.raw_artist FROM listens l JOIN users u ON u.id = l.user_id
+             WHERE l.raw_artist LIKE ?1 AND l.visibility < 3 AND u.privacy_history = 0 LIMIT ?2",
             "artistmatches",
             "artist",
         ),
         "album.search" => (
-            "SELECT DISTINCT raw_album FROM listens WHERE raw_album LIKE ?1 LIMIT ?2",
+            "SELECT DISTINCT l.raw_album FROM listens l JOIN users u ON u.id = l.user_id
+             WHERE l.raw_album LIKE ?1 AND l.visibility < 3 AND u.privacy_history = 0 LIMIT ?2",
             "albummatches",
             "album",
         ),
         _ => (
-            "SELECT DISTINCT raw_track FROM listens WHERE raw_track LIKE ?1 LIMIT ?2",
+            "SELECT DISTINCT l.raw_track FROM listens l JOIN users u ON u.id = l.user_id
+             WHERE l.raw_track LIKE ?1 AND l.visibility < 3 AND u.privacy_history = 0 LIMIT ?2",
             "trackmatches",
             "track",
         ),
@@ -537,7 +602,8 @@ async fn entity_info(
         "artist.getInfo" => {
             let c: i64 = conn
                 .query_row(
-                    "SELECT COUNT(*) FROM listens WHERE raw_artist = ?1",
+                    "SELECT COUNT(*) FROM listens l JOIN users u ON u.id = l.user_id
+                     WHERE l.raw_artist = ?1 AND l.visibility < 3 AND u.privacy_history = 0",
                     rusqlite::params![name],
                     |r| r.get(0),
                 )
@@ -547,7 +613,8 @@ async fn entity_info(
         "album.getInfo" => {
             let c: i64 = conn
                 .query_row(
-                    "SELECT COUNT(*) FROM listens WHERE raw_album = ?1",
+                    "SELECT COUNT(*) FROM listens l JOIN users u ON u.id = l.user_id
+                     WHERE l.raw_album = ?1 AND l.visibility < 3 AND u.privacy_history = 0",
                     rusqlite::params![name],
                     |r| r.get(0),
                 )
@@ -557,7 +624,8 @@ async fn entity_info(
         _ => {
             let c: i64 = conn
                 .query_row(
-                    "SELECT COUNT(*) FROM listens WHERE raw_track = ?1",
+                    "SELECT COUNT(*) FROM listens l JOIN users u ON u.id = l.user_id
+                     WHERE l.raw_track = ?1 AND l.visibility < 3 AND u.privacy_history = 0",
                     rusqlite::params![name],
                     |r| r.get(0),
                 )
@@ -583,12 +651,15 @@ async fn weekly_list(
 ) -> Result<Response, ApiError> {
     let conn = state.lock_db()?;
     let user = target_user(&conn, caller, merged)?;
+    require_user_visibility(&conn, caller, &user.id, users::PrivacyDomain::History)?;
     let mut stmt = conn
-        .prepare("SELECT listened_at FROM listens WHERE user_id = ?1 ORDER BY listened_at")
+        .prepare("SELECT listened_at FROM listens WHERE user_id = ?1 AND (?2 OR visibility < 3) ORDER BY listened_at")
         .map_err(ApiError::from)?;
     let mut weeks: Vec<i64> = Vec::new();
     for row in stmt
-        .query_map(rusqlite::params![user.id], |r| r.get::<_, i64>(0))
+        .query_map(rusqlite::params![user.id, caller.user_id == user.id], |r| {
+            r.get::<_, i64>(0)
+        })
         .map_err(ApiError::from)?
     {
         let ts = row.map_err(ApiError::from)?;
@@ -623,10 +694,21 @@ async fn weekly_chart(
 ) -> Result<Response, ApiError> {
     let conn = state.lock_db()?;
     let user = target_user(&conn, caller, merged)?;
+    require_user_visibility(&conn, caller, &user.id, users::PrivacyDomain::History)?;
     let from: Option<i64> = merged.get("from").and_then(|v| v.parse().ok());
     let to: Option<i64> = merged.get("to").and_then(|v| v.parse().ok());
     let limit = limit_of(merged, 50);
-    let rows = top_query(&conn, Some(&user.id), None, kind, from, to, None, limit)?;
+    let rows = top_query(
+        &conn,
+        Some(&user.id),
+        None,
+        kind,
+        from,
+        to,
+        None,
+        caller.user_id == user.id,
+        limit,
+    )?;
     let root = match kind {
         TopKind::Artists => "weeklyartistchart",
         TopKind::Albums => "weeklyalbumchart",
@@ -669,6 +751,7 @@ async fn user_tag_tops(
 ) -> Result<Response, ApiError> {
     let conn = state.lock_db()?;
     let user = target_user(&conn, caller, merged)?;
+    require_user_visibility(&conn, caller, &user.id, users::PrivacyDomain::History)?;
     let limit = limit_of(merged, 50);
     let tags = social::user_top_tags(&conn, &user.id, limit).unwrap_or_default();
     Ok(render_tag_list("toptags", &tags, as_json))
@@ -773,13 +856,18 @@ async fn artist_tops(
     let limit = limit_of(merged, 50);
     let (sql, root, item) = if what == "track" {
         (
-            "SELECT raw_track, COUNT(*) FROM listens WHERE raw_artist = ?1 GROUP BY raw_track ORDER BY COUNT(*) DESC LIMIT ?2",
+            "SELECT l.raw_track, COUNT(*) FROM listens l JOIN users u ON u.id = l.user_id
+             WHERE l.raw_artist = ?1 AND l.visibility < 3 AND u.privacy_history = 0
+             GROUP BY l.raw_track ORDER BY COUNT(*) DESC LIMIT ?2",
             "toptracks",
             "track",
         )
     } else {
         (
-            "SELECT raw_album, COUNT(*) FROM listens WHERE raw_artist = ?1 AND raw_album IS NOT NULL GROUP BY raw_album ORDER BY COUNT(*) DESC LIMIT ?2",
+            "SELECT l.raw_album, COUNT(*) FROM listens l JOIN users u ON u.id = l.user_id
+             WHERE l.raw_artist = ?1 AND l.raw_album IS NOT NULL
+               AND l.visibility < 3 AND u.privacy_history = 0
+             GROUP BY l.raw_album ORDER BY COUNT(*) DESC LIMIT ?2",
             "topalbums",
             "album",
         )
@@ -887,26 +975,39 @@ async fn taste_compare(
     // type1/type2 are user|artists; support user-vs-user.
     let v1 = merged.get("value1").cloned().unwrap_or_default();
     let v2 = merged.get("value2").cloned().unwrap_or_default();
-    let u1 = resonance_db::users::find_user_by_name(&conn, &v1)
-        .map(|u| u.id)
-        .unwrap_or_else(|_| caller.user_id.clone());
-    let u2 = resonance_db::users::find_user_by_name(&conn, &v2)
-        .map(|u| u.id)
-        .unwrap_or_else(|_| caller.user_id.clone());
-    let artists = |uid: &str| -> Result<std::collections::HashSet<String>, ApiError> {
-        let mut stmt = conn
-            .prepare("SELECT DISTINCT raw_artist FROM listens WHERE user_id = ?1")
-            .map_err(ApiError::from)?;
-        let mut set = std::collections::HashSet::new();
-        for row in stmt
-            .query_map(rusqlite::params![uid], |r| r.get::<_, String>(0))
-            .map_err(ApiError::from)?
-        {
-            set.insert(row.map_err(ApiError::from)?.to_lowercase());
+    let resolve_user = |name: &str| -> Result<(String, bool), ApiError> {
+        match users::find_user_by_name(&conn, name) {
+            Ok(user) => {
+                require_user_visibility(&conn, caller, &user.id, users::PrivacyDomain::History)?;
+                let include_private = caller.user_id == user.id;
+                Ok((user.id, include_private))
+            }
+            Err(_) => Ok((caller.user_id.clone(), true)),
         }
-        Ok(set)
     };
-    let (a, b) = (artists(&u1)?, artists(&u2)?);
+    let (u1, include_private_1) = resolve_user(&v1)?;
+    let (u2, include_private_2) = resolve_user(&v2)?;
+    let artists =
+        |uid: &str, include_private: bool| -> Result<std::collections::HashSet<String>, ApiError> {
+            let sql = if include_private {
+                "SELECT DISTINCT raw_artist FROM listens WHERE user_id = ?1"
+            } else {
+                "SELECT DISTINCT raw_artist FROM listens WHERE user_id = ?1 AND visibility < 3"
+            };
+            let mut stmt = conn.prepare(sql).map_err(ApiError::from)?;
+            let mut set = std::collections::HashSet::new();
+            for row in stmt
+                .query_map(rusqlite::params![uid], |r| r.get::<_, String>(0))
+                .map_err(ApiError::from)?
+            {
+                set.insert(row.map_err(ApiError::from)?.to_lowercase());
+            }
+            Ok(set)
+        };
+    let (a, b) = (
+        artists(&u1, include_private_1)?,
+        artists(&u2, include_private_2)?,
+    );
     let shared = a.intersection(&b).count();
     let union = a.union(&b).count().max(1);
     let score = shared as f64 / union as f64;

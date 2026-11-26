@@ -71,7 +71,8 @@ impl AuthnBackend for Backend {
         let db = self.db.lock().map_err(|_| BackendError::Db)?;
         let row: Option<(String, String, String)> = db
             .query_row(
-                "SELECT id, username, password_hash FROM users WHERE username = ?1",
+                "SELECT id, username, password_hash FROM users
+                 WHERE username = ?1 AND suspended_at IS NULL",
                 params![creds.username],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -94,7 +95,8 @@ impl AuthnBackend for Backend {
         let db = self.db.lock().map_err(|_| BackendError::Db)?;
         let row: Option<(String, String, String)> = db
             .query_row(
-                "SELECT id, username, password_hash FROM users WHERE id = ?1",
+                "SELECT id, username, password_hash FROM users
+                 WHERE id = ?1 AND suspended_at IS NULL",
                 params![user_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
