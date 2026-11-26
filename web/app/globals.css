@@ -162,6 +162,14 @@
   --sidebar-border: oklch(1 0 0 / 18%);
 }
 
+[data-slot="card"] {
+  background-color: color-mix(
+    in oklch,
+    var(--card) calc(100% - var(--card-transparency, 0%)),
+    transparent
+  );
+}
+
 /* Large panels: blur the backdrop behind them + a soft lift shadow.
  * Unlayered so it wins over the panel utilities; drop-shadow (a filter,
  * not box-shadow) composes with the ring utilities instead of killing them.
@@ -236,5 +244,8 @@
   [data-slot="tabs-list"] {
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
+  }
+  [data-slot="card"] {
+    background-color: var(--card);
   }
 }

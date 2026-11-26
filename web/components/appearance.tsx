@@ -32,6 +32,8 @@ export interface AppearanceSettings {
   backgroundVideoId: string | null;
   /** Readability dim over the backdrop, 0–90. */
   backgroundDim: number;
+  /** Additional transparency applied to card surfaces, 0–80%. */
+  cardTransparency: number;
 }
 
 const DEFAULTS: AppearanceSettings = {
@@ -42,6 +44,7 @@ const DEFAULTS: AppearanceSettings = {
   backgroundKind: "image",
   backgroundVideoId: null,
   backgroundDim: 60,
+  cardTransparency: 0,
 };
 
 const KEY = "resonance.appearance.v1";
@@ -131,6 +134,10 @@ function load(data: Partial<AppearanceSettings>): AppearanceSettings {
       typeof data.backgroundDim === "number"
         ? Math.min(90, Math.max(0, Math.round(data.backgroundDim)))
         : DEFAULTS.backgroundDim,
+    cardTransparency:
+      typeof data.cardTransparency === "number"
+        ? Math.min(80, Math.max(0, Math.round(data.cardTransparency)))
+        : DEFAULTS.cardTransparency,
   };
 }
 
@@ -151,6 +158,7 @@ interface AppearanceCtx {
   setBackgroundUrl: (url: string) => string | null;
   clearBackground: () => void;
   setBackgroundDim: (dim: number) => void;
+  setCardTransparency: (transparency: number) => void;
   /** Store a photo (downscaled to fit) or a video (IndexedDB) upload. */
   setBackgroundFile: (file: File) => Promise<string | null>;
 }
@@ -251,6 +259,7 @@ async function isFontAvailable(family: string): Promise<boolean> {
 export function AppearanceProvider({ children }: { children: ReactNode }) {
   const [settings, setSettings] = useState<AppearanceSettings>(DEFAULTS);
   const [backgroundVideoUrl, setBackgroundVideoUrl] = useState<string | null>(null);
+  const [storageLoaded, setStorageLoaded] = useState(false);
 
   useEffect(() => {
     try {
@@ -258,6 +267,8 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
       if (raw) setSettings(load(JSON.parse(raw)));
     } catch {
       /* theme defaults */
+    } finally {
+      setStorageLoaded(true);
     }
   }, []);
 
@@ -302,14 +313,19 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
   );
 
   useEffect(() => {
+    if (!storageLoaded) return;
     try {
       localStorage.setItem(KEY, JSON.stringify(settings));
     } catch {
       /* private mode / quota: session-only */
     }
     document.documentElement.dataset.align = settings.align;
+    document.documentElement.style.setProperty(
+      "--card-transparency",
+      `${settings.cardTransparency}%`,
+    );
     applyFont(settings.font, settings.fontProvider);
-  }, [settings]);
+  }, [settings, storageLoaded]);
 
   const setAlign = useCallback((align: Align) => {
     setSettings((s) => ({ ...s, align }));
@@ -422,6 +438,13 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
     setSettings((s) => ({ ...s, backgroundDim: Math.min(90, Math.max(0, Math.round(dim))) }));
   }, []);
 
+  const setCardTransparency = useCallback((transparency: number) => {
+    setSettings((s) => ({
+      ...s,
+      cardTransparency: Math.min(80, Math.max(0, Math.round(transparency))),
+    }));
+  }, []);
+
   const value = useMemo(
     () => ({
       settings,
@@ -433,6 +456,7 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
       setBackgroundUrl,
       clearBackground,
       setBackgroundDim,
+      setCardTransparency,
       setBackgroundFile,
     }),
     [
@@ -445,6 +469,7 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
       setBackgroundUrl,
       clearBackground,
       setBackgroundDim,
+      setCardTransparency,
       setBackgroundFile,
     ],
   );

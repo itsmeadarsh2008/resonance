@@ -795,6 +795,30 @@ export default function SettingsPage() {
                 {appearance.settings.backgroundDim}%
               </span>
             </div>
+            <div className="flex flex-col gap-2">
+              <label htmlFor="card-transparency" className="text-sm font-medium">
+                Card transparency
+              </label>
+              <p className="text-sm text-muted-foreground">
+                Adjust card surfaces across the app. Text stays opaque; 0% keeps the current glass
+                surface and higher values let more of the backdrop through.
+              </p>
+              <div className="flex items-center gap-3">
+                <input
+                  id="card-transparency"
+                  type="range"
+                  min={0}
+                  max={80}
+                  step={5}
+                  value={appearance.settings.cardTransparency}
+                  onChange={(e) => appearance.setCardTransparency(Number(e.target.value))}
+                  className="w-full max-w-xs accent-primary"
+                />
+                <span className="font-mono text-sm tabular-nums">
+                  {appearance.settings.cardTransparency}%
+                </span>
+              </div>
+            </div>
             {bgNote && <p className="text-sm text-muted-foreground">{bgNote}</p>}
           </Field>
         </CardContent>

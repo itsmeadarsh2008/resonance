@@ -15,10 +15,9 @@ import { useAppearance } from "@/components/appearance";
 /**
  * Seamless looping backdrop: two players take turns so the loop point
  * never flashes the way a plain `loop` does. The handoff is driven per
- * video frame (requestVideoFrameCallback, 120ms interval fallback); only
- * one player decodes at a time — the outgoing one is parked after the
- * crossfade — and a stalled leader hands off early to the ready follower
- * instead of freezing.
+ * video frame (requestVideoFrameCallback) with a 120ms watchdog. Players
+ * overlap only during the crossfade; a stalled leader hands off to its ready
+ * follower instead of freezing.
  */
 function LoopingVideo({ src }: { src: string }) {
   const aRef = React.useRef<HTMLVideoElement | null>(null);
@@ -28,7 +27,7 @@ function LoopingVideo({ src }: { src: string }) {
   const stallSince = React.useRef<number | null>(null);
   const [visible, setVisible] = React.useState<0 | 1>(0);
   // Seconds before the end to start the crossfade.
-  const LEAD = 0.6;
+  const LEAD = 0.85;
 
   const doHandoff = React.useCallback(() => {
     if (Date.now() - lastHandoff.current < 1500) return;
@@ -36,7 +35,7 @@ function LoopingVideo({ src }: { src: string }) {
     const from = els[leader.current];
     const nextIdx = (1 - leader.current) as 0 | 1;
     const to = els[nextIdx];
-    if (!from || !to || to.readyState < 1) return;
+    if (!from || !to || to.readyState < 2) return;
     try {
       to.currentTime = 0;
     } catch {
@@ -77,11 +76,15 @@ function LoopingVideo({ src }: { src: string }) {
     [doHandoff],
   );
 
-  // Frame-accurate drive + interval backup for browsers without rVFC.
+  // The watchdog still runs when rVFC stops firing on a stalled video.
   React.useEffect(() => {
     let raf = 0;
-    let timer = 0;
     let cancelled = false;
+    const timer = window.setInterval(() => {
+      if (cancelled) return;
+      const el = [aRef.current, bRef.current][leader.current];
+      if (el) check(el);
+    }, 120);
     const tickRaf = () => {
       if (cancelled) return;
       const el = [aRef.current, bRef.current][leader.current];
@@ -103,12 +106,6 @@ function LoopingVideo({ src }: { src: string }) {
       ).requestVideoFrameCallback;
       if (typeof rvfc === "function") {
         raf = rvfc.call(first, tickRaf);
-      } else {
-        timer = window.setInterval(() => {
-          if (cancelled) return;
-          const el = [aRef.current, bRef.current][leader.current];
-          if (el) check(el);
-        }, 120);
       }
     }
     return () => {
@@ -128,10 +125,12 @@ function LoopingVideo({ src }: { src: string }) {
     // time, which is why `visible` is the dep, not the ref.
   }, [check, src, visible]);
 
-  const onStall = React.useCallback(() => {
+  const onStall = React.useCallback((el: HTMLVideoElement) => {
+    if ([aRef.current, bRef.current][leader.current] !== el) return;
     if (stallSince.current === null) stallSince.current = Date.now();
   }, []);
-  const onUnstall = React.useCallback(() => {
+  const onUnstall = React.useCallback((el: HTMLVideoElement) => {
+    if ([aRef.current, bRef.current][leader.current] !== el) return;
     stallSince.current = null;
   }, []);
 
@@ -164,10 +163,10 @@ function LoopingVideo({ src }: { src: string }) {
         preload="auto"
         disablePictureInPicture
         onTimeUpdate={(e) => check(e.currentTarget)}
-        onWaiting={onStall}
-        onStalled={onStall}
-        onPlaying={onUnstall}
-        onCanPlay={onUnstall}
+        onWaiting={(e) => onStall(e.currentTarget)}
+        onStalled={(e) => onStall(e.currentTarget)}
+        onPlaying={(e) => onUnstall(e.currentTarget)}
+        onCanPlay={(e) => onUnstall(e.currentTarget)}
         onEnded={onEnded}
         className={cls(0)}
       />
@@ -179,10 +178,10 @@ function LoopingVideo({ src }: { src: string }) {
         preload="auto"
         disablePictureInPicture
         onTimeUpdate={(e) => check(e.currentTarget)}
-        onWaiting={onStall}
-        onStalled={onStall}
-        onPlaying={onUnstall}
-        onCanPlay={onUnstall}
+        onWaiting={(e) => onStall(e.currentTarget)}
+        onStalled={(e) => onStall(e.currentTarget)}
+        onPlaying={(e) => onUnstall(e.currentTarget)}
+        onCanPlay={(e) => onUnstall(e.currentTarget)}
         onEnded={onEnded}
         className={cls(1)}
       />
