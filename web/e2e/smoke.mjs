@@ -73,10 +73,37 @@ await page.getByText("Listening history").waitFor({ timeout: 10000 }).catch(() =
 await page.locator("text=Alison").first().waitFor({ timeout: 10000 }).catch(() => {});
 check("history shows scrobble", (await page.locator("text=Alison").count()) > 0);
 
-// Now-playing card reflects the live scrobble state (back on the dashboard)
+// The active track is highlighted in Recent Scrobbles; the two listening
+// sections share a row on desktop and stack on mobile.
 await page.goto(`${WEB}/dashboard`, { waitUntil: "networkidle" });
-await page.getByText("Now playing").first().waitFor({ timeout: 10000 }).catch(() => {});
-check("now-playing card present", (await page.getByText("Now playing").count()) > 0);
+const nowPlayingLabel = page.getByText("Now playing", { exact: true }).first();
+await nowPlayingLabel.waitFor({ timeout: 10000 }).catch(() => {});
+check(
+  "now-playing track highlighted in Recent Scrobbles",
+  (await nowPlayingLabel.isVisible().catch(() => false)) &&
+    (await nowPlayingLabel.evaluate(
+      (element) => element.closest("li")?.classList.contains("border-primary/25") ?? false,
+    )),
+);
+const obsessionsTitle = page.getByText("Current obsessions", { exact: true });
+const recentTitle = page.getByRole("link", { name: "Recent scrobbles" });
+const obsessionsDesktop = await obsessionsTitle.boundingBox();
+const recentDesktop = await recentTitle.boundingBox();
+check(
+  "obsessions and recent scrobbles share a desktop row",
+  !!obsessionsDesktop &&
+    !!recentDesktop &&
+    Math.abs(obsessionsDesktop.y - recentDesktop.y) <= 4 &&
+    obsessionsDesktop.x < recentDesktop.x,
+);
+await page.setViewportSize({ width: 390, height: 844 });
+const obsessionsMobile = await obsessionsTitle.boundingBox();
+const recentMobile = await recentTitle.boundingBox();
+check(
+  "obsessions and recent scrobbles stack on mobile",
+  !!obsessionsMobile && !!recentMobile && recentMobile.y > obsessionsMobile.y,
+);
+await page.setViewportSize({ width: 1280, height: 900 });
 
 // Recommendations + friends pages load
 await page.goto(`${WEB}/recommendations`, { waitUntil: "networkidle" });
@@ -97,6 +124,52 @@ await page.getByRole("button", { name: "Align right" }).click();
 check(
   "alignment setting applies",
   await page.evaluate(() => document.documentElement.dataset.align === "right"),
+);
+const transparency = page.getByLabel("Card transparency");
+await transparency.focus();
+for (let i = 0; i < 5; i++) await transparency.press("ArrowRight");
+check(
+  "appearance settings survive reload",
+  await page
+    .waitForFunction(
+      () => {
+        try {
+          const settings = JSON.parse(localStorage.getItem("resonance.appearance.v1") || "{}");
+          return settings.align === "right" && settings.cardTransparency === 25;
+        } catch {
+          return false;
+        }
+      },
+      null,
+      { timeout: 10000 },
+    )
+    .then(() => true)
+    .catch(() => false),
+);
+await page.reload({ waitUntil: "networkidle" });
+check(
+  "appearance settings restore after reload",
+  await page
+    .waitForFunction(
+      () => {
+        try {
+          const settings = JSON.parse(localStorage.getItem("resonance.appearance.v1") || "{}");
+          const slider = document.getElementById("card-transparency");
+          return (
+            settings.align === "right" &&
+            settings.cardTransparency === 25 &&
+            document.documentElement.dataset.align === "right" &&
+            slider?.value === "25"
+          );
+        } catch {
+          return false;
+        }
+      },
+      null,
+      { timeout: 10000 },
+    )
+    .then(() => true)
+    .catch(() => false),
 );
 await page.getByRole("button", { name: "Align center" }).click();
 check(
@@ -234,6 +307,29 @@ check(
     )
     .then(() => true)
     .catch(() => false),
+);
+const stalledLeaderTriggered = await page.evaluate(() => {
+  const videos = [...document.querySelectorAll('div[aria-hidden="true"] video')];
+  const leader = videos.find((video) => getComputedStyle(video).opacity === "1");
+  if (!leader || leader.paused) return false;
+  leader.pause();
+  leader.dispatchEvent(new Event("waiting"));
+  return true;
+});
+check(
+  "stalled backdrop hands off to its ready player",
+  stalledLeaderTriggered &&
+    (await page
+      .waitForFunction(
+        () =>
+          [...document.querySelectorAll('div[aria-hidden="true"] video')].some(
+            (video) => !video.paused && video.readyState >= 2 && video.currentTime > 0.25,
+          ),
+        null,
+        { timeout: 5000 },
+      )
+      .then(() => true)
+      .catch(() => false)),
 );
 await page.getByLabel("Backdrop image or video").fill("https://example.com/bg.jpg");
 await page.getByRole("button", { name: "Set URL" }).click();
