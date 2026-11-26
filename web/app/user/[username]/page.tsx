@@ -7,14 +7,18 @@ import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import { formatNumber } from "@/lib/format";
 import { useAlbumAccent } from "@/components/accent";
+import { NowPlayingCard } from "@/components/now-playing-card";
 import { useAuth } from "@/lib/auth";
+import type { ListenItem } from "@/lib/api";
 import { TrackText } from "@/components/track-text";
 import { useApi } from "@/lib/use-api";
 import { useArtworks } from "@/lib/use-artwork";
+import { sharedArtistsSummary, type TasteComparison } from "@/lib/compatibility";
 import { Obsessions } from "@/components/obsessions";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { UserAvatar } from "@/components/user-avatar";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 
 interface Profile {
@@ -23,14 +27,6 @@ interface Profile {
   avatar: string | null;
   created_at: number;
   scrobble_count: number;
-}
-
-interface CompareResult {
-  score: number;
-  shared_count: number;
-  artists_user: number;
-  artists_other: number;
-  shared_artists: { artist: string; plays_user: number; plays_other: number }[];
 }
 
 function initials(name: string) {
@@ -42,7 +38,7 @@ export default function ProfilePage() {
   const username = decodeURIComponent(params.username);
   const { session } = useAuth();
   const router = useRouter();
-  const [compare, setCompare] = useState<CompareResult | null>(null);
+  const [compare, setCompare] = useState<TasteComparison | null>(null);
 
   useEffect(() => {
     if (session === null) router.replace("/login");
@@ -56,14 +52,34 @@ export default function ProfilePage() {
     top_artists: { artist: string; plays: number }[];
     top_tracks: { artist: string; track: string; plays: number }[];
   }>(session ? `/api/v1/users/${username}/wrapped?period=all` : null);
-  const recent = useApi<{ items: { id: string; listened_at: string; artist: string; track: string }[] }>(
+  const recent = useApi<{ items: ListenItem[] }>(
     session ? `/api/v1/users/${username}/listens?limit=10` : null,
   );
+  const nowPlaying = useApi<{
+    now_playing: { artist: string; track: string; album: string | null } | null;
+  }>(session ? `/api/v1/users/${username}/nowplaying` : null);
+  const reloadNowPlaying = nowPlaying.reload;
+  useEffect(() => {
+    if (!session) return;
+    const timer = window.setInterval(() => {
+      void reloadNowPlaying();
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [reloadNowPlaying, session]);
 
   const isSelf = session?.username === username;
+  const np = nowPlaying.error ? null : nowPlaying.data?.now_playing ?? null;
+  const lastPlayed = recent.data?.items[0] ?? null;
+  const fallbackListen =
+    nowPlaying.loading && nowPlaying.data === null && !nowPlaying.error ? null : lastPlayed;
+  const featuredTrack = np
+    ? { ...np, listenedAt: null }
+    : fallbackListen
+      ? { ...fallbackListen, listenedAt: fallbackListen.listened_at }
+      : null;
   useEffect(() => {
     if (!session || isSelf) return;
-    api<CompareResult>(
+    api<TasteComparison>(
       `/api/v1/users/${session.username}/compare?with=${encodeURIComponent(username)}`,
       session.token,
     )
@@ -72,10 +88,17 @@ export default function ProfilePage() {
   }, [session, username, isSelf]);
 
   const art = useArtworks([
+    ...(featuredTrack
+      ? [{ artist: featuredTrack.artist, track: featuredTrack.track, album: featuredTrack.album }]
+      : []),
     ...(wrapped.data?.top_artists.map((a) => ({ artist: a.artist })) ?? []),
     ...(wrapped.data?.top_tracks.map((t) => ({ artist: t.artist, track: t.track })) ?? []),
   ]);
-  const artKey = (artist: string, track?: string | null) => `${artist}|||${track ?? ""}|||`;
+  const artKey = (artist: string, track?: string | null, album?: string | null) =>
+    `${artist}|||${track ?? ""}|||${album ?? ""}`;
+  const featuredCover = featuredTrack
+    ? (art[artKey(featuredTrack.artist, featuredTrack.track, featuredTrack.album)]?.cover?.url ?? null)
+    : null;
 
   // Accent follows the #1 track's art; falls back to the static theme.
   const topTrack = wrapped.data?.top_tracks[0];
@@ -112,19 +135,49 @@ export default function ProfilePage() {
         </div>
       </div>
 
+      {featuredTrack && (
+        <NowPlayingCard
+          state={np ? "now-playing" : "last-played"}
+          artist={featuredTrack.artist}
+          track={featuredTrack.track}
+          album={featuredTrack.album}
+          cover={featuredCover}
+          listenedAt={featuredTrack.listenedAt}
+        />
+      )}
+
       {!isSelf && compare && (
         <Card>
-          <CardHeader>
-            <CardTitle className="text-base">
-              You × {username}
-              <span className="ml-2 font-mono text-primary">{compare.score}%</span>
-            </CardTitle>
-            <CardDescription>
-              {formatNumber(compare.shared_count)} shared artists · you {formatNumber(compare.artists_user)}, them{" "}
-              {formatNumber(compare.artists_other)}
-            </CardDescription>
+          <CardHeader className="flex flex-row items-center gap-4">
+            <Avatar className="size-12 shrink-0 rounded-full ring-2 ring-primary ring-offset-2 ring-offset-background">
+              {session.avatar && (
+                <AvatarImage src={session.avatar} alt="" className="rounded-full" />
+              )}
+              <AvatarFallback className="rounded-full">
+                {initials(session.displayName ?? session.username)}
+              </AvatarFallback>
+            </Avatar>
+            <div className="min-w-0">
+              <CardTitle className="text-base">
+                Your compatibility estimate with {username} is{" "}
+                <Badge variant="outline" className="border-primary/50 bg-primary/10 text-primary">
+                  {compare.rating}
+                </Badge>
+              </CardTitle>
+              <CardDescription>
+                {compare.rating === "Not enough data"
+                  ? "Listen to at least five artists each to estimate a match."
+                  : `Smaller-library artist coverage ${formatNumber(compare.coverage_score)}% · top-50 artist match ${formatNumber(compare.compatibility_score)}%`}
+                {" · "}
+                {formatNumber(compare.shared_count)} shared artists overall · you{" "}
+                {formatNumber(compare.artists_user)}, them {formatNumber(compare.artists_other)}
+              </CardDescription>
+            </div>
           </CardHeader>
           <CardContent>
+            <p className="mb-3 text-sm text-muted-foreground">
+              {sharedArtistsSummary(compare)}
+            </p>
             <ol className="flex flex-col gap-1 text-sm">
               {compare.shared_artists.slice(0, 8).map((s) => (
                 <li key={s.artist} className="flex justify-between gap-2">

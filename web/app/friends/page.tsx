@@ -5,11 +5,13 @@ import { useEffect, useState } from "react";
 
 import { api } from "@/lib/api";
 import { formatNumber } from "@/lib/format";
+import { sharedArtistsSummary, type TasteComparison } from "@/lib/compatibility";
 import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/use-api";
 import Link from "next/link";
 import { IconRss, IconUser } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
@@ -30,16 +32,6 @@ interface FeedItem {
   text?: string;
 }
 
-interface CompareResult {
-  user: string;
-  other: string;
-  score: number;
-  shared_count: number;
-  artists_user: number;
-  artists_other: number;
-  shared_artists: { artist: string; plays_user: number; plays_other: number }[];
-}
-
 export default function FriendsPage() {
   const { session } = useAuth();
   const router = useRouter();
@@ -57,14 +49,14 @@ export default function FriendsPage() {
     session ? `${base}/notifications` : null,
   );
   const [compareWith, setCompareWith] = useState<string | null>(null);
-  const [compareData, setCompareData] = useState<CompareResult | null>(null);
+  const [compareData, setCompareData] = useState<TasteComparison | null>(null);
   const [compareLoading, setCompareLoading] = useState(false);
 
   useEffect(() => {
     if (!compareWith || !session || !base) return;
     let live = true;
     setCompareLoading(true);
-    api<CompareResult>(`${base}/compare?with=${encodeURIComponent(compareWith)}`, session.token)
+    api<TasteComparison>(`${base}/compare?with=${encodeURIComponent(compareWith)}`, session.token)
       .then((d) => live && setCompareData(d))
       .catch(() => live && setCompareData(null))
       .finally(() => live && setCompareLoading(false));
@@ -118,16 +110,27 @@ export default function FriendsPage() {
         <Card>
           <CardHeader>
             <CardTitle className="text-base">
-              You × {compareWith}
-              {compareData && (
-                <span className="ml-2 font-mono text-primary">{compareData.score}%</span>
-              )}
+              {compareLoading
+                ? `Comparing taste with ${compareWith}…`
+                : compareData
+                  ? (
+                      <>
+                        Your compatibility estimate with {compareWith} is{" "}
+                        <Badge
+                          variant="outline"
+                          className="border-primary/50 bg-primary/10 text-primary"
+                        >
+                          {compareData.rating}
+                        </Badge>
+                      </>
+                    )
+                  : `Could not compare taste with ${compareWith}.`}
             </CardTitle>
             <CardDescription>
               {compareLoading
-                ? "Comparing taste…"
+                ? "Comparing your listening histories…"
                 : compareData
-                  ? `${formatNumber(compareData.shared_count)} shared artists · you ${formatNumber(compareData.artists_user)}, them ${formatNumber(compareData.artists_other)}`
+                  ? `${compareData.rating === "Not enough data" ? "Listen to at least five artists each to estimate a match" : `Smaller-library artist coverage ${formatNumber(compareData.coverage_score)}% · top-50 artist match ${formatNumber(compareData.compatibility_score)}%`} · ${formatNumber(compareData.shared_count)} shared artists overall · you ${formatNumber(compareData.artists_user)}, them ${formatNumber(compareData.artists_other)}`
                   : "Could not compare."}
             </CardDescription>
           </CardHeader>
@@ -138,16 +141,23 @@ export default function FriendsPage() {
                 <Skeleton className="h-6 w-full" />
               </div>
             ) : (
-              <ol className="flex flex-col gap-1 text-sm">
-                {compareData?.shared_artists.map((s) => (
-                  <li key={s.artist} className="flex justify-between gap-2">
-                    <span className="truncate">{s.artist}</span>
-                    <span className="shrink-0 font-mono tabular-nums text-muted-foreground">
-                      {formatNumber(s.plays_user)} / {formatNumber(s.plays_other)}
-                    </span>
-                  </li>
-                ))}
-              </ol>
+              <>
+                {compareData && (
+                  <p className="mb-3 text-sm text-muted-foreground">
+                    {sharedArtistsSummary(compareData)}
+                  </p>
+                )}
+                <ol className="flex flex-col gap-1 text-sm">
+                  {compareData?.shared_artists.map((s) => (
+                    <li key={s.artist} className="flex justify-between gap-2">
+                      <span className="truncate">{s.artist}</span>
+                      <span className="shrink-0 font-mono tabular-nums text-muted-foreground">
+                        {formatNumber(s.plays_user)} / {formatNumber(s.plays_other)}
+                      </span>
+                    </li>
+                  ))}
+                </ol>
+              </>
             )}
           </CardContent>
         </Card>
