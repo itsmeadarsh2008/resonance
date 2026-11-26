@@ -7,15 +7,29 @@ use axum::{
     Json,
 };
 use resonance_db::social;
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Duration;
+
+use crate::{errors::ApiError, native::native_auth, state::AppState};
 
 const MAX_ACTIVE_REMOTE_IMPORTS: i64 = 4;
 const REMOTE_IMPORT_TIMEOUT: Duration = Duration::from_secs(45);
 const REMOTE_IMPORT_PAGE_DELAY: Duration = Duration::from_millis(250);
 
-use crate::{errors::ApiError, native::native_auth, state::AppState};
+fn import_conflict_response() -> Response {
+    (
+        axum::http::StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "type": "about:blank",
+            "title": "Import unavailable",
+            "status": 409,
+            "detail": "This import cannot be resumed while another import is active",
+        })),
+    )
+        .into_response()
+}
 
 #[derive(Debug, Deserialize)]
 pub struct DestBody {
@@ -126,7 +140,8 @@ pub struct ImportBody {
     pub base_url: Option<String>,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
 struct ImportProgress {
     page: u32,
     total_pages: u32,
@@ -135,6 +150,13 @@ struct ImportProgress {
     inserted: i64,
     duplicates: i64,
     skipped: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RemoteImportCredentials {
+    pub username: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
 }
 
 fn provider_base_url(source: &str, requested: Option<&str>) -> Result<&'static str, ApiError> {
@@ -289,6 +311,7 @@ pub async fn start_import(
                 task_api_key,
                 base_url,
                 dry_run,
+                initial_progress,
             )
             .await;
         });
@@ -341,6 +364,144 @@ pub async fn start_import(
         .into_response(),
         Err(e) => ApiError::BadRequest(e.to_string()).into_problem_response(),
     }
+}
+
+pub async fn resume_import(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((name, import_id)): Path<(String, String)>,
+    Json(credentials): Json<RemoteImportCredentials>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "scrobble") {
+        Ok(user) => user,
+        Err(error) => return error,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(error) => return error.into_problem_response(),
+    };
+    let user = match resonance_db::users::find_user_by_name(&db, &name) {
+        Ok(user) => user,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    if caller != user.id {
+        return ApiError::Forbidden.into_problem_response();
+    }
+
+    let import = match db
+        .query_row(
+            "SELECT source, dry_run, checkpoint FROM imports
+             WHERE id = ?1 AND user_id = ?2",
+            rusqlite::params![import_id, user.id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)? != 0,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()
+    {
+        Ok(Some(import)) => import,
+        Ok(None) => return ApiError::NotFound.into_problem_response(),
+        Err(_) => return ApiError::Internal.into_problem_response(),
+    };
+    let (source, dry_run, checkpoint) = import;
+    if !matches!(source.as_str(), "lastfm" | "librefm") {
+        return ApiError::BadRequest("only remote imports can be resumed".into())
+            .into_problem_response();
+    }
+    let Some(checkpoint) = checkpoint else {
+        return ApiError::BadRequest("this import has no resumable checkpoint".into())
+            .into_problem_response();
+    };
+    let progress = match serde_json::from_str::<ImportProgress>(&checkpoint) {
+        Ok(progress) if progress.total_pages > 0 && progress.page <= progress.total_pages => {
+            progress
+        }
+        _ => return ApiError::Internal.into_problem_response(),
+    };
+    let username = credentials.username.trim();
+    if username.is_empty() {
+        return ApiError::BadRequest(format!("{source} needs a username")).into_problem_response();
+    }
+    let api_key = credentials
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if source == "lastfm" && api_key.is_none() {
+        return ApiError::BadRequest("lastfm needs an API key".into()).into_problem_response();
+    }
+    if username.len() > 255 || api_key.is_some_and(|key| key.len() > 512) {
+        return ApiError::BadRequest("provider credentials are too long".into())
+            .into_problem_response();
+    }
+    let base_url = match provider_base_url(&source, None) {
+        Ok(url) => url,
+        Err(error) => return error.into_problem_response(),
+    };
+
+    let active_for_user: i64 = match db.query_row(
+        "SELECT COUNT(*) FROM imports WHERE user_id = ?1 AND status IN ('pending', 'running')",
+        rusqlite::params![user.id],
+        |row| row.get(0),
+    ) {
+        Ok(count) => count,
+        Err(_) => return ApiError::Internal.into_problem_response(),
+    };
+    let active_total: i64 = match db.query_row(
+        "SELECT COUNT(*) FROM imports WHERE status IN ('pending', 'running')",
+        [],
+        |row| row.get(0),
+    ) {
+        Ok(count) => count,
+        Err(_) => return ApiError::Internal.into_problem_response(),
+    };
+    if active_for_user > 0 || active_total >= MAX_ACTIVE_REMOTE_IMPORTS {
+        return import_conflict_response();
+    }
+    match social::resume_failed_import(&db, &import_id, &user.id) {
+        Ok(true) => {}
+        Ok(false) => return import_conflict_response(),
+        Err(error) => return ApiError::from(error).into_problem_response(),
+    }
+    drop(db);
+
+    let task_api_key = if source == "lastfm" {
+        api_key.map(str::to_string)
+    } else {
+        None
+    };
+    let task_state = state.clone();
+    let task_import_id = import_id.clone();
+    let task_user_id = user.id;
+    let task_source = source.clone();
+    let task_username = username.to_string();
+    tokio::spawn(async move {
+        run_remote_import(
+            task_state,
+            task_import_id,
+            task_user_id,
+            task_source,
+            task_username,
+            task_api_key,
+            base_url,
+            dry_run,
+            progress,
+        )
+        .await;
+    });
+    (
+        axum::http::StatusCode::ACCEPTED,
+        Json(serde_json::json!({
+            "import_id": import_id,
+            "source": source,
+            "status": "pending",
+        })),
+    )
+        .into_response()
 }
 
 fn persist_remote_import(
@@ -403,14 +564,15 @@ async fn run_remote_import(
     api_key: Option<String>,
     base_url: &'static str,
     dry_run: bool,
+    mut progress: ImportProgress,
 ) {
     use resonance_sync::importers::{self, ImportReport};
 
-    let mut progress = ImportProgress {
-        total_pages: 1,
-        ..ImportProgress::default()
+    let mut report = ImportReport {
+        inserted: progress.inserted,
+        duplicates: progress.duplicates,
+        skipped: progress.skipped,
     };
-    let mut report = ImportReport::default();
     let report_json = serde_json::json!({
         "inserted": report.inserted,
         "duplicates": report.duplicates,
@@ -436,7 +598,21 @@ async fn run_remote_import(
         }
     };
 
-    let mut page = 1u32;
+    if progress.page >= progress.total_pages {
+        let report_json = serde_json::json!({
+            "inserted": report.inserted,
+            "duplicates": report.duplicates,
+            "skipped": report.skipped,
+        });
+        if let Err(error) =
+            persist_remote_import(&state, &import_id, "completed", &progress, &report_json)
+        {
+            fail_remote_import(&state, &import_id, &progress, &report, error);
+        }
+        return;
+    }
+
+    let mut page = progress.page.saturating_add(1).max(1);
     loop {
         let fetched = match importers::fetch_lastfm_page(
             &client,

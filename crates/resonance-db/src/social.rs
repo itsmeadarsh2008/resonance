@@ -492,6 +492,14 @@ pub fn update_active_import(
     )? > 0)
 }
 
+pub fn resume_failed_import(conn: &Connection, id: &str, user_id: &str) -> Result<bool, DbError> {
+    Ok(conn.execute(
+        "UPDATE imports SET status = 'pending', report = '{}'
+         WHERE id = ?1 AND user_id = ?2 AND status = 'failed'",
+        params![id, user_id],
+    )? > 0)
+}
+
 /// Mark jobs left unfinished by a previous server process.
 pub fn recover_interrupted_imports(conn: &Connection) -> Result<usize, DbError> {
     let completed_dry_runs = conn.execute(
@@ -571,5 +579,37 @@ mod tests {
             )
             .unwrap();
         assert_eq!(status, "completed");
+    }
+
+    #[test]
+    fn failed_imports_resume_only_for_their_owner_and_keep_the_checkpoint() {
+        let conn = open(":memory:").unwrap();
+        let user = users::create_user(&conn, "u", "U", "password1", "user").unwrap();
+        let other_user = users::create_user(&conn, "other", "Other", "password1", "user").unwrap();
+        let import_id = create_import(&conn, &user.id, "lastfm", false).unwrap();
+        let checkpoint = r#"{"page":2,"total_pages":5}"#;
+        update_import(
+            &conn,
+            &import_id,
+            "failed",
+            Some(checkpoint),
+            Some(r#"{"error":"offline"}"#),
+        )
+        .unwrap();
+
+        assert!(!resume_failed_import(&conn, &import_id, &other_user.id).unwrap());
+        assert!(resume_failed_import(&conn, &import_id, &user.id).unwrap());
+        assert!(!resume_failed_import(&conn, &import_id, &user.id).unwrap());
+
+        let (status, saved_checkpoint, report): (String, String, String) = conn
+            .query_row(
+                "SELECT status, checkpoint, report FROM imports WHERE id = ?1",
+                params![import_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "pending");
+        assert_eq!(saved_checkpoint, checkpoint);
+        assert_eq!(report, "{}");
     }
 }

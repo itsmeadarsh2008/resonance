@@ -544,19 +544,22 @@ async fn search(
     let (sql, root, item) = match method {
         "artist.search" => (
             "SELECT DISTINCT l.raw_artist FROM listens l JOIN users u ON u.id = l.user_id
-             WHERE l.raw_artist LIKE ?1 AND l.visibility < 3 AND u.privacy_history = 0 LIMIT ?2",
+             WHERE l.raw_artist LIKE ?1 AND l.visibility < 3 AND u.privacy_history = 0
+               AND u.suspended_at IS NULL LIMIT ?2",
             "artistmatches",
             "artist",
         ),
         "album.search" => (
             "SELECT DISTINCT l.raw_album FROM listens l JOIN users u ON u.id = l.user_id
-             WHERE l.raw_album LIKE ?1 AND l.visibility < 3 AND u.privacy_history = 0 LIMIT ?2",
+             WHERE l.raw_album LIKE ?1 AND l.visibility < 3 AND u.privacy_history = 0
+               AND u.suspended_at IS NULL LIMIT ?2",
             "albummatches",
             "album",
         ),
         _ => (
             "SELECT DISTINCT l.raw_track FROM listens l JOIN users u ON u.id = l.user_id
-             WHERE l.raw_track LIKE ?1 AND l.visibility < 3 AND u.privacy_history = 0 LIMIT ?2",
+             WHERE l.raw_track LIKE ?1 AND l.visibility < 3 AND u.privacy_history = 0
+               AND u.suspended_at IS NULL LIMIT ?2",
             "trackmatches",
             "track",
         ),

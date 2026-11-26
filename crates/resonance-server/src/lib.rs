@@ -221,6 +221,10 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/users/{name}/imports",
             get(portability::list_imports).post(portability::start_import),
         )
+        .route(
+            "/api/v1/users/{name}/imports/{id}/resume",
+            post(portability::resume_import),
+        )
         .route("/api/v1/users/{name}/export", get(portability::export_data))
         // Web session auth (axum-login, username + password)
         .route("/web/login", post(web::web_login))

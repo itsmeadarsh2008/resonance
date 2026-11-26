@@ -842,6 +842,7 @@ pub async fn search_native(
          FROM listens l JOIN users u ON u.id = l.user_id
          WHERE (l.raw_artist LIKE ?1 ESCAPE '\\' OR l.raw_track LIKE ?1 ESCAPE '\\')
            AND (l.user_id = ?2 OR l.visibility < 3)
+           AND (l.user_id = ?2 OR u.suspended_at IS NULL)
            AND (
              l.user_id = ?2
              OR u.privacy_history = 0

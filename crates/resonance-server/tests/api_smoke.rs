@@ -908,7 +908,7 @@ async fn import_status_reports_progress_only_to_its_owner() {
         .unwrap();
         import_id
     };
-    let app = router(app_state);
+    let app = router(app_state.clone());
 
     let (_, body) = call(
         &app,
@@ -983,6 +983,145 @@ async fn import_status_reports_progress_only_to_its_owner() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let failed_import_id = {
+        let db = app_state.lock_db().unwrap();
+        let user = users::find_user_by_name(&db, "importowner").unwrap();
+        let id = resonance_db::social::create_import(&db, &user.id, "lastfm", false).unwrap();
+        resonance_db::social::update_import(
+            &db,
+            &id,
+            "failed",
+            Some(r#"{"page":3,"total_pages":10,"processed":500}"#),
+            Some(r#"{"error":"provider unavailable"}"#),
+        )
+        .unwrap();
+        id
+    };
+    let (status, _) = call(
+        &app,
+        json_req(
+            "POST",
+            &format!("/api/v1/users/importowner/imports/{failed_import_id}/resume"),
+            Some(&other_token),
+            &serde_json::json!({"username": "remote-user", "api_key": "test-key"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(
+        &app,
+        json_req(
+            "POST",
+            &format!("/api/v1/users/importowner/imports/{failed_import_id}/resume"),
+            Some(&owner_token),
+            &serde_json::json!({"username": "remote-user"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let status: String = app_state
+        .lock_db()
+        .unwrap()
+        .query_row(
+            "SELECT status FROM imports WHERE id = ?1",
+            rusqlite::params![failed_import_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "failed");
+}
+
+#[tokio::test]
+async fn suspended_users_are_excluded_from_public_search() {
+    let app_state = state();
+    let (caller, suspended) = {
+        let db = app_state.lock_db().unwrap();
+        let caller =
+            users::create_user(&db, "searchcaller", "Search Caller", "password123", "user")
+                .unwrap();
+        let suspended = users::create_user(
+            &db,
+            "searchsuspended",
+            "Search Suspended",
+            "password123",
+            "user",
+        )
+        .unwrap();
+        for (user_id, track) in [
+            (caller.id.as_str(), "visible marker"),
+            (suspended.id.as_str(), "suspended marker"),
+        ] {
+            listens::insert_listen(
+                &db,
+                &listens::ListenInsert {
+                    user_id: user_id.to_string(),
+                    listened_at: 1_700_000_000 + i64::from(track.starts_with("suspended")),
+                    raw_artist: "Search Artist".into(),
+                    raw_track: track.into(),
+                    raw_album: Some("Search Album".into()),
+                    raw_album_artist: None,
+                    duration_ms: None,
+                    source: "test".into(),
+                    client: None,
+                    additional: "{}".into(),
+                    visibility: 0,
+                },
+            )
+            .unwrap();
+        }
+        db.execute(
+            "UPDATE users SET suspended_at = 1 WHERE id = ?1",
+            rusqlite::params![suspended.id],
+        )
+        .unwrap();
+        (caller, suspended)
+    };
+    let app = router(app_state);
+
+    let (_, body) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/session/login",
+            None,
+            &serde_json::json!({"username": caller.username, "password": "password123"}),
+        ),
+    )
+    .await;
+    let token = serde_json::from_slice::<Value>(&body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/search?q=marker")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !String::from_utf8(body)
+            .unwrap()
+            .contains("suspended marker")
+    );
+
+    let (status, body) = call(
+        &app,
+        form_req(
+            "/2.0/",
+            &signed("track.search", &[("track", "suspended marker")]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = String::from_utf8(body).unwrap();
+    assert!(!body.contains(&suspended.username));
+    assert!(!body.contains("suspended marker"));
 }
 
 #[tokio::test]

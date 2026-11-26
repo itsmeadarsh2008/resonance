@@ -132,6 +132,28 @@ export default function ImportPage() {
     }
   }
 
+  async function resumeImport(item: ImportJob) {
+    setImportError(null);
+    setStartingImport(true);
+    setSource(item.source);
+    setActiveImportId(item.id);
+    try {
+      await api(`${base}/imports/${encodeURIComponent(item.id)}/resume`, session!.token, {
+        method: "POST",
+        body: JSON.stringify({
+          username: importUsername.trim(),
+          api_key: item.source === "lastfm" ? importApiKey.trim() : undefined,
+        }),
+      });
+      setImportApiKey("");
+      await reloadImports();
+    } catch (error) {
+      setImportError(error instanceof Error ? error.message : "Could not resume import");
+    } finally {
+      setStartingImport(false);
+    }
+  }
+
   async function addDestination() {
     const config: Record<string, string> =
       destKind === "lastfm"
@@ -340,7 +362,25 @@ export default function ImportPage() {
                     {serviceLabel(item.source)}
                     {item.dry_run && <span className="text-muted-foreground">(dry run)</span>}
                   </span>
-                  <span className="capitalize text-muted-foreground">{item.status}</span>
+                  <span className="flex items-center gap-2">
+                    <span className="capitalize text-muted-foreground">{item.status}</span>
+                    {item.status === "failed" &&
+                      (item.source === "lastfm" || item.source === "librefm") &&
+                      item.source === source && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => resumeImport(item)}
+                          disabled={
+                            startingImport ||
+                            !importUsername.trim() ||
+                            (item.source === "lastfm" && !importApiKey.trim())
+                          }
+                        >
+                          Resume
+                        </Button>
+                      )}
+                  </span>
                 </div>
               ))}
             </div>
