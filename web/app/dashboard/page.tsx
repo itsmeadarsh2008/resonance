@@ -7,6 +7,7 @@ import { useEffect, useMemo, useState } from "react";
 import { IconHeart } from "@tabler/icons-react";
 
 import { api } from "@/lib/api";
+import { formatNumber } from "@/lib/format";
 import { useAlbumAccent } from "@/components/accent";
 import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/use-api";
@@ -59,7 +60,7 @@ function Clock({ clock }: { clock: number[][] }) {
           {hours.map((v, d) => (
             <div
               key={d}
-              title={`${h}:00 ${days[d]} — ${v} plays`}
+              title={`${h}:00 ${days[d]} — ${formatNumber(v)} plays`}
               className="aspect-square w-full rounded-sm"
               style={{ opacity: 0.08 + 0.92 * (v / max), backgroundColor: "var(--primary)" }}
             />
@@ -87,7 +88,7 @@ function Heatmap({ weeks, streak }: { weeks: (number | null)[][]; streak: number
               {week.map((v, di) => (
                 <div
                   key={di}
-                  title={v === null ? "" : `${v} plays`}
+                  title={v === null ? "" : `${formatNumber(v)} plays`}
                   className="aspect-square w-full min-w-2 rounded-[2px]"
                   style={
                     v === null || v === 0
@@ -105,7 +106,7 @@ function Heatmap({ weeks, streak }: { weeks: (number | null)[][]; streak: number
       </div>
       <div className="mt-2 flex items-center justify-between text-xs text-muted-foreground">
         <span>
-          Streak · <span className="font-mono font-bold text-foreground">{streak}</span>
+          Streak · <span className="font-mono font-bold text-foreground">{formatNumber(streak)}</span>
         </span>
         <span className="flex items-center gap-1">
           Less
@@ -155,7 +156,7 @@ function FeatureCard({
       <div className="absolute inset-x-0 bottom-0 p-4">
         <div className="font-heading text-xl font-bold leading-tight text-white">{title}</div>
         {subtitle && <div className="truncate text-sm text-white/70">{subtitle}</div>}
-        <div className="text-sm text-white/70">{plays} plays</div>
+        <div className="text-sm text-white/70">{formatNumber(plays)} plays</div>
       </div>
     </div>
   );
@@ -223,16 +224,16 @@ export default function DashboardPage() {
     const w = wrapped.data;
     if (!w) return [];
     return [
-      [String(w.total_plays), "Plays"],
-      [String(w.minutes), "Minutes"],
-      [String(w.total_tracks), "Tracks"],
-      [String(w.total_artists), "Artists"],
-      [String(w.total_albums), "Albums"],
-      [String(w.days_active), "Days Active"],
-      [String(w.avg_daily_plays), "Avg. Daily Plays"],
-      [String(w.longest_streak), "Longest Streak"],
-      [String(w.streak_days), "Day Streak"],
-      [String(w.new_artists), "New Artists"],
+      [formatNumber(w.total_plays), "Plays"],
+      [formatNumber(w.minutes), "Minutes"],
+      [formatNumber(w.total_tracks), "Tracks"],
+      [formatNumber(w.total_artists), "Artists"],
+      [formatNumber(w.total_albums), "Albums"],
+      [formatNumber(w.days_active), "Days Active"],
+      [formatNumber(w.avg_daily_plays), "Avg. Daily Plays"],
+      [formatNumber(w.longest_streak), "Longest Streak"],
+      [formatNumber(w.streak_days), "Day Streak"],
+      [formatNumber(w.new_artists), "New Artists"],
     ];
   }, [wrapped.data]);
 
@@ -405,7 +406,7 @@ export default function DashboardPage() {
                 </Avatar>
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-sm font-medium">{a.artist}</div>
-                  <div className="text-xs text-muted-foreground">{a.plays} plays</div>
+                  <div className="text-xs text-muted-foreground">{formatNumber(a.plays)} plays</div>
                 </div>
                 <span className="font-mono text-xs text-muted-foreground">
                   {String(i + 2).padStart(2, "0")}
@@ -447,7 +448,7 @@ export default function DashboardPage() {
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-sm font-medium">{a.album}</div>
                   <div className="truncate text-xs text-muted-foreground">
-                    {a.artist} · {a.plays} plays
+                    {a.artist} · {formatNumber(a.plays)} plays
                   </div>
                 </div>
                 <span className="shrink-0 font-mono text-xs text-muted-foreground">
@@ -489,7 +490,7 @@ export default function DashboardPage() {
                   <div className="truncate text-xs text-muted-foreground">{t.artist}</div>
                 </div>
                 <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
-                  {t.plays} plays
+                  {formatNumber(t.plays)} plays
                 </span>
               </li>
             ))}

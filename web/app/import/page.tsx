@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
 import { api, API_BASE } from "@/lib/api";
+import { formatNumber } from "@/lib/format";
 import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/use-api";
 import { ServiceLogo, serviceLabel } from "@/components/service-logo";
@@ -319,11 +320,11 @@ export default function ImportPage() {
                     aria-label={`${serviceLabel(runningImport.source)} import progress`}
                   />
                   <p className="text-xs text-muted-foreground">
-                    Page {runningImport.progress.page} of {runningImport.progress.total_pages}
+                    Page {formatNumber(runningImport.progress.page)} of {formatNumber(runningImport.progress.total_pages)}
                     {" · "}
-                    {runningImport.progress.processed.toLocaleString()} tracks fetched
+                    {formatNumber(runningImport.progress.processed)} tracks fetched
                     {runningImport.progress.total_tracks != null &&
-                      ` of ${runningImport.progress.total_tracks.toLocaleString()}`}
+                      ` of ${formatNumber(runningImport.progress.total_tracks)}`}
                   </p>
                 </>
               )}
@@ -332,15 +333,15 @@ export default function ImportPage() {
               )}
               {runningImport.status === "failed" && runningImport.progress && (
                 <p className="text-xs text-muted-foreground">
-                  Stopped after {runningImport.progress.processed.toLocaleString()} tracks;{" "}
-                  {runningImport.progress.inserted.toLocaleString()} were imported before it stopped.
+                  Stopped after {formatNumber(runningImport.progress.processed)} tracks;{" "}
+                  {formatNumber(runningImport.progress.inserted)} were imported before it stopped.
                 </p>
               )}
               {runningImport.status === "completed" && runningImport.report && (
                 <p className="text-xs text-muted-foreground">
                   {runningImport.dry_run
-                    ? `${runningImport.progress?.processed.toLocaleString() ?? 0} tracks checked; no listens added`
-                    : `${runningImport.report.inserted ?? 0} imported · ${runningImport.report.duplicates ?? 0} duplicates`}
+                    ? `${formatNumber(runningImport.progress?.processed ?? 0)} tracks checked; no listens added`
+                    : `${formatNumber(runningImport.report.inserted ?? 0)} imported · ${formatNumber(runningImport.report.duplicates ?? 0)} duplicates`}
                 </p>
               )}
             </div>

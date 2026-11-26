@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
 import { api } from "@/lib/api";
+import { formatNumber } from "@/lib/format";
 import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/use-api";
 import { Button } from "@/components/ui/button";
@@ -270,7 +271,7 @@ export default function AdminPage() {
         <CardHeader>
           <div className="flex items-center justify-between">
             <div>
-              <CardTitle>Dead-letter queue ({dlq.data?.items.length ?? 0})</CardTitle>
+              <CardTitle>Dead-letter queue ({formatNumber(dlq.data?.items.length ?? 0)})</CardTitle>
               <CardDescription>Failed outbound deliveries, newest first.</CardDescription>
             </div>
             <Button variant="outline" size="sm" onClick={replay}>

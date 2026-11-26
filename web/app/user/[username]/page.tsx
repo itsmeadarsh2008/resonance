@@ -5,6 +5,7 @@ import { useParams, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
 import { api } from "@/lib/api";
+import { formatNumber } from "@/lib/format";
 import { useAlbumAccent } from "@/components/accent";
 import { useAuth } from "@/lib/auth";
 import { TrackText } from "@/components/track-text";
@@ -119,8 +120,8 @@ export default function ProfilePage() {
               <span className="ml-2 font-mono text-primary">{compare.score}%</span>
             </CardTitle>
             <CardDescription>
-              {compare.shared_count} shared artists · you {compare.artists_user}, them{" "}
-              {compare.artists_other}
+              {formatNumber(compare.shared_count)} shared artists · you {formatNumber(compare.artists_user)}, them{" "}
+              {formatNumber(compare.artists_other)}
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -129,7 +130,7 @@ export default function ProfilePage() {
                 <li key={s.artist} className="flex justify-between gap-2">
                   <span className="truncate">{s.artist}</span>
                   <span className="shrink-0 font-mono tabular-nums text-muted-foreground">
-                    {s.plays_user} / {s.plays_other}
+                    {formatNumber(s.plays_user)} / {formatNumber(s.plays_other)}
                   </span>
                 </li>
               ))}
@@ -173,7 +174,7 @@ export default function ProfilePage() {
                   </Avatar>
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-sm font-medium">{a.artist}</div>
-                    <div className="text-xs text-muted-foreground">{a.plays} plays</div>
+                    <div className="text-xs text-muted-foreground">{formatNumber(a.plays)} plays</div>
                   </div>
                   <span className="font-mono text-xs text-muted-foreground">
                     {String(i + 1).padStart(2, "0")}
@@ -214,7 +215,7 @@ export default function ProfilePage() {
                     <TrackText track={t.track} artist={t.artist} />
                   </div>
                   <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
-                    {t.plays} plays
+                    {formatNumber(t.plays)} plays
                   </span>
                 </li>
               ))}

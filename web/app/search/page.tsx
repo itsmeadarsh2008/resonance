@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { IconSearch } from "@tabler/icons-react";
 
 import { api } from "@/lib/api";
+import { formatNumber } from "@/lib/format";
 import { useAuth } from "@/lib/auth";
 import { TrackText } from "@/components/track-text";
 import { useArtworks } from "@/lib/use-artwork";
@@ -203,7 +204,7 @@ export default function SearchPage() {
             <h2 className="text-sm font-semibold">Listening history</h2>
             {results !== null && (
               <span className="text-xs text-muted-foreground">
-                {results.length} {results.length === 1 ? "match" : "matches"}
+                {formatNumber(results.length)} {results.length === 1 ? "match" : "matches"}
               </span>
             )}
           </div>
@@ -254,7 +255,7 @@ export default function SearchPage() {
                       <TrackText
                         track={r.track}
                         artist={r.artist}
-                        detail={[r.album, r.plays === 1 ? "1 play" : `${r.plays} plays`]
+                        detail={[r.album, r.plays === 1 ? "1 play" : `${formatNumber(r.plays)} plays`]
                           .filter(Boolean)
                           .join(" · ")}
                       />

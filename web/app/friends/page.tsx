@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
 import { api } from "@/lib/api";
+import { formatNumber } from "@/lib/format";
 import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/use-api";
 import Link from "next/link";
@@ -126,7 +127,7 @@ export default function FriendsPage() {
               {compareLoading
                 ? "Comparing taste…"
                 : compareData
-                  ? `${compareData.shared_count} shared artists · you ${compareData.artists_user}, them ${compareData.artists_other}`
+                  ? `${formatNumber(compareData.shared_count)} shared artists · you ${formatNumber(compareData.artists_user)}, them ${formatNumber(compareData.artists_other)}`
                   : "Could not compare."}
             </CardDescription>
           </CardHeader>
@@ -142,7 +143,7 @@ export default function FriendsPage() {
                   <li key={s.artist} className="flex justify-between gap-2">
                     <span className="truncate">{s.artist}</span>
                     <span className="shrink-0 font-mono tabular-nums text-muted-foreground">
-                      {s.plays_user} / {s.plays_other}
+                      {formatNumber(s.plays_user)} / {formatNumber(s.plays_other)}
                     </span>
                   </li>
                 ))}
@@ -155,8 +156,8 @@ export default function FriendsPage() {
       <Tabs defaultValue="feed">
         <TabsList>
           <TabsTrigger value="feed">Feed</TabsTrigger>
-          <TabsTrigger value="friends">Friends ({friends.data?.items.length ?? 0})</TabsTrigger>
-          <TabsTrigger value="followers">Followers ({followers.data?.items.length ?? 0})</TabsTrigger>
+          <TabsTrigger value="friends">Friends ({formatNumber(friends.data?.items.length ?? 0)})</TabsTrigger>
+          <TabsTrigger value="followers">Followers ({formatNumber(followers.data?.items.length ?? 0)})</TabsTrigger>
           <TabsTrigger value="notes">
             Notifications ({notes.data?.items.filter((n) => !n.read).length ?? 0})
           </TabsTrigger>

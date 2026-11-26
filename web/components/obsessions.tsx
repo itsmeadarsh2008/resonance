@@ -1,6 +1,7 @@
 "use client";
 
 import { useAuth } from "@/lib/auth";
+import { formatNumber } from "@/lib/format";
 import { useApi } from "@/lib/use-api";
 import { useArtworks } from "@/lib/use-artwork";
 import { Badge } from "@/components/ui/badge";
@@ -26,10 +27,10 @@ function Trend({ delta, isNew }: { delta: number | null; isNew: boolean }) {
     return <span className="font-mono text-xs text-muted-foreground">–</span>;
   }
   if (delta > 0) {
-    return <span className="font-mono text-xs font-bold tabular-nums text-primary">▲{delta}</span>;
+    return <span className="font-mono text-xs font-bold tabular-nums text-primary">▲{formatNumber(delta)}</span>;
   }
   return (
-    <span className="font-mono text-xs tabular-nums text-muted-foreground">▽{-delta}</span>
+    <span className="font-mono text-xs tabular-nums text-muted-foreground">▽{formatNumber(-delta)}</span>
   );
 }
 
@@ -82,7 +83,7 @@ export function Obsessions({ username }: { username: string }) {
             <TrackText
               track={o.track}
               artist={o.artist}
-              detail={`${o.plays} plays this week${o.prev_plays > 0 ? ` · ${o.prev_plays} before` : ""}`}
+              detail={`${formatNumber(o.plays)} plays this week${o.prev_plays > 0 ? ` · ${formatNumber(o.prev_plays)} before` : ""}`}
             />
           </div>
           <Trend delta={o.rank_delta} isNew={o.is_new} />
