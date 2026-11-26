@@ -34,48 +34,59 @@ pub fn run_drafts(
     drafts: &[Draft],
     dry_run: bool,
 ) -> Result<ImportReport, ImportError> {
+    let report = ingest_drafts(conn, user_id, drafts, dry_run)?;
+    let report_json =
+        serde_json::to_string(&report).map_err(|e| ImportError::Parse(e.to_string()))?;
+    social::update_import(conn, import_id, "completed", None, Some(&report_json))?;
+    Ok(report)
+}
+
+/// Ingest one batch without changing the import job's status.
+pub fn ingest_drafts(
+    conn: &Connection,
+    user_id: &str,
+    drafts: &[Draft],
+    dry_run: bool,
+) -> Result<ImportReport, ImportError> {
     let mut inserted = 0i64;
     let mut duplicates = 0i64;
     let mut skipped = 0i64;
-    if !dry_run {
-        for d in drafts {
-            if d.artist.trim().is_empty() || d.track.trim().is_empty() || d.listened_at <= 0 {
-                skipped += 1;
-                continue;
-            }
-            let ins = listens::ListenInsert {
-                user_id: user_id.to_string(),
-                listened_at: d.listened_at,
-                raw_artist: d.artist.clone(),
-                raw_track: d.track.clone(),
-                raw_album: d.album.clone(),
-                raw_album_artist: None,
-                duration_ms: d.duration_ms,
-                source: d.source.clone(),
-                client: None,
-                additional: "{}".into(),
-                visibility: 0,
-            };
-            let (_, fresh) = listens::insert_listen(conn, &ins)?;
-            if fresh {
-                inserted += 1;
-            } else {
-                duplicates += 1;
-            }
+    for d in drafts {
+        if d.artist.trim().is_empty() || d.track.trim().is_empty() || d.listened_at <= 0 {
+            skipped += 1;
+            continue;
         }
-        let report = serde_json::json!({ "inserted": inserted, "duplicates": duplicates, "skipped": skipped });
-        social::update_import(
-            conn,
-            import_id,
-            "completed",
-            None,
-            Some(&report.to_string()),
-        )?;
+        if dry_run {
+            continue;
+        }
+        let ins = listens::ListenInsert {
+            user_id: user_id.to_string(),
+            listened_at: d.listened_at,
+            raw_artist: d.artist.clone(),
+            raw_track: d.track.clone(),
+            raw_album: d.album.clone(),
+            raw_album_artist: None,
+            duration_ms: d.duration_ms,
+            source: d.source.clone(),
+            client: None,
+            additional: "{}".into(),
+            visibility: 0,
+        };
+        let (_, fresh) = listens::insert_listen(conn, &ins)?;
+        if fresh {
+            inserted += 1;
+        } else {
+            duplicates += 1;
+        }
     }
-    Ok(ImportReport { inserted, duplicates, skipped })
+    Ok(ImportReport {
+        inserted,
+        duplicates,
+        skipped,
+    })
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct ImportReport {
     pub inserted: i64,
     pub duplicates: i64,
@@ -229,61 +240,147 @@ pub fn parse_csv(text: &str, source: &str) -> Result<Vec<Draft>, ImportError> {
 
 // --- Last.fm pull ----------------------------------------------------------
 
-/// Fetch one page of `user.getRecentTracks` from a compatible server.
-pub async fn fetch_lastfm_page(
-    base_url: &str,
-    username: &str,
-    api_key: &str,
-    page: u32,
-) -> Result<(Vec<Draft>, u32), ImportError> {
-    let url = format!(
-        "{}/2.0/?method=user.getRecentTracks&user={}&api_key={}&format=json&page={}&limit=200",
-        base_url.trim_end_matches('/'),
-        username,
-        api_key,
-        page
-    );
-    let value: serde_json::Value = reqwest::Client::new()
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| ImportError::Fetch(e.to_string()))?
-        .json()
-        .await
-        .map_err(|e| ImportError::Fetch(e.to_string()))?;
-    let recent = &value["recenttracks"];
-    let total_pages: u32 = recent["@attr"]["totalPages"]
-        .as_str()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(page);
-    let mut tracks = recent["track"].clone();
+#[derive(Debug, Clone)]
+pub struct LastfmPage {
+    pub drafts: Vec<Draft>,
+    pub total_pages: u32,
+    pub total_tracks: Option<u64>,
+}
+
+/// Parse a `user.getRecentTracks` JSON response from Last.fm or Libre.fm.
+pub fn parse_lastfm_page(
+    value: &serde_json::Value,
+    source: &str,
+) -> Result<LastfmPage, ImportError> {
+    if let Some(error) = value.get("error") {
+        let code = error.as_i64().unwrap_or_default();
+        let message = value["message"]
+            .as_str()
+            .unwrap_or("provider request failed");
+        return Err(ImportError::Fetch(format!(
+            "{source} API error {code}: {message}"
+        )));
+    }
+
+    let recent = value
+        .get("recenttracks")
+        .ok_or_else(|| ImportError::Parse("response is missing recenttracks".into()))?;
+    let attrs = recent
+        .get("@attr")
+        .ok_or_else(|| ImportError::Parse("response is missing pagination metadata".into()))?;
+    let read_u64 = |key: &str| {
+        attrs.get(key).and_then(|v| {
+            v.as_str()
+                .and_then(|s| s.parse().ok())
+                .or_else(|| v.as_u64())
+        })
+    };
+    let total_pages = read_u64("totalPages")
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| ImportError::Parse("response has invalid totalPages".into()))?
+        .max(1);
+    let total_tracks = read_u64("total");
+
+    let mut tracks = recent.get("track").cloned().unwrap_or_default();
     if tracks.is_object() {
         tracks = serde_json::Value::Array(vec![tracks]);
     }
-    let mut out = Vec::new();
-    for t in tracks.as_array().cloned().unwrap_or_default() {
-        if t.get("@attr").and_then(|a| a.get("nowplaying")).is_some() {
+    let tracks = tracks
+        .as_array()
+        .ok_or_else(|| ImportError::Parse("response has invalid track list".into()))?;
+    let mut drafts = Vec::new();
+    for track_data in tracks {
+        if track_data
+            .get("@attr")
+            .and_then(|attrs| attrs.get("nowplaying"))
+            .is_some_and(|value| value.as_str() == Some("true") || value.as_bool() == Some(true))
+        {
             continue;
         }
-        let artist = t["artist"]["#text"].as_str().or(t["artist"].as_str()).unwrap_or("");
-        let track = t["name"].as_str().unwrap_or("");
-        let listened_at: i64 = t["date"]["uts"]
-            .as_str()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        let artist = track_data
+            .get("artist")
+            .and_then(|artist| artist.get("#text").or(Some(artist)))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let track = track_data
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let listened_at = track_data
+            .get("date")
+            .and_then(|date| date.get("uts"))
+            .and_then(|timestamp| {
+                timestamp
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                    .or_else(|| timestamp.as_i64())
+            })
+            .unwrap_or_default();
         if artist.is_empty() || track.is_empty() || listened_at <= 0 {
             continue;
         }
-        out.push(Draft {
+        let album = track_data
+            .get("album")
+            .and_then(|album| album.get("#text").or(Some(album)))
+            .and_then(serde_json::Value::as_str)
+            .filter(|album| !album.is_empty())
+            .map(str::to_string);
+        drafts.push(Draft {
             artist: artist.to_string(),
             track: track.to_string(),
-            album: t["album"]["#text"].as_str().map(|s| s.to_string()),
+            album,
             listened_at,
             duration_ms: None,
-            source: "import:lastfm".into(),
+            source: format!("import:{source}"),
         });
     }
-    Ok((out, total_pages))
+
+    Ok(LastfmPage {
+        drafts,
+        total_pages,
+        total_tracks,
+    })
+}
+
+/// Fetch one page of `user.getRecentTracks` from Last.fm or a compatible server.
+pub async fn fetch_lastfm_page(
+    client: &reqwest::Client,
+    base_url: &str,
+    username: &str,
+    api_key: Option<&str>,
+    page: u32,
+    source: &str,
+) -> Result<LastfmPage, ImportError> {
+    let url = reqwest::Url::parse(&format!("{}/2.0/", base_url.trim_end_matches('/')))
+        .map_err(|e| ImportError::Fetch(e.to_string()))?;
+    let request = client
+        .get(url)
+        .query(&[
+            ("method", "user.getRecentTracks"),
+            ("user", username),
+            ("format", "json"),
+        ])
+        .query(&[("page", page.to_string()), ("limit", "200".to_string())]);
+    let request = if let Some(api_key) = api_key {
+        request.query(&[("api_key", api_key)])
+    } else {
+        request
+    };
+    let response = request
+        .send()
+        .await
+        .map_err(|e| ImportError::Fetch(e.without_url().to_string()))?;
+    let status = response.status();
+    let value: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| ImportError::Fetch(e.without_url().to_string()))?;
+    if !status.is_success() {
+        return Err(ImportError::Fetch(format!(
+            "provider returned HTTP {status}"
+        )));
+    }
+    parse_lastfm_page(&value, source)
 }
 
 #[cfg(test)]
@@ -318,6 +415,65 @@ mod tests {
     }
 
     #[test]
+    fn lastfm_page_parses_pagination_and_skips_now_playing() {
+        let value = serde_json::json!({
+            "recenttracks": {
+                "@attr": {"totalPages": "12", "total": "2240"},
+                "track": [
+                    {
+                        "artist": {"#text": "Slowdive"},
+                        "name": "Alison",
+                        "album": {"#text": "Souvlaki"},
+                        "date": {"uts": "1700000000"}
+                    },
+                    {
+                        "artist": {"#text": "Slowdive"},
+                        "name": "Currently playing",
+                        "@attr": {"nowplaying": "true"}
+                    }
+                ]
+            }
+        });
+
+        let page = parse_lastfm_page(&value, "librefm").unwrap();
+        assert_eq!(page.total_pages, 12);
+        assert_eq!(page.total_tracks, Some(2240));
+        assert_eq!(page.drafts.len(), 1);
+        assert_eq!(page.drafts[0].source, "import:librefm");
+        assert_eq!(page.drafts[0].album.as_deref(), Some("Souvlaki"));
+
+        let single_track = serde_json::json!({
+            "recenttracks": {
+                "@attr": {"totalPages": "1"},
+                "track": {
+                    "artist": {"#text": "Slowdive"},
+                    "name": "Alison",
+                    "date": {"uts": "1700000000"}
+                }
+            }
+        });
+        assert_eq!(
+            parse_lastfm_page(&single_track, "lastfm")
+                .unwrap()
+                .drafts
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn lastfm_page_surfaces_api_and_malformed_response_errors() {
+        let api_error = serde_json::json!({"error": 10, "message": "Invalid API key"});
+        assert!(parse_lastfm_page(&api_error, "lastfm")
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid API key"));
+
+        let malformed = serde_json::json!({"recenttracks": {"track": []}});
+        assert!(parse_lastfm_page(&malformed, "lastfm").is_err());
+    }
+
+    #[test]
     fn run_drafts_is_idempotent() {
         let conn = resonance_db::open(":memory:").unwrap();
         let uid = resonance_db::users::create_user(&conn, "u", "U", "password1", "user")
@@ -337,5 +493,15 @@ mod tests {
         assert_eq!((r1.inserted, r2.duplicates), (1, 1));
         let dry = run_drafts(&conn, &id, &uid, &drafts, true).unwrap();
         assert_eq!((dry.inserted, dry.duplicates), (0, 0));
+        let dry_import_id = social::create_import(&conn, &uid, "test", true).unwrap();
+        run_drafts(&conn, &dry_import_id, &uid, &drafts, true).unwrap();
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM imports WHERE id = ?1",
+                rusqlite::params![dry_import_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "completed");
     }
 }

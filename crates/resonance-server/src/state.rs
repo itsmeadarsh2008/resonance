@@ -48,6 +48,11 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(db: Connection, config: ResConfig) -> Self {
+        match resonance_db::social::recover_interrupted_imports(&db) {
+            Ok(0) => {}
+            Ok(count) => eprintln!("reconciled {count} unfinished import(s) during startup"),
+            Err(error) => eprintln!("could not recover interrupted imports: {error}"),
+        }
         Self {
             db: Arc::new(Mutex::new(db)),
             config,

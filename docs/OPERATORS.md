@@ -13,8 +13,8 @@ The first user becomes admin. Point scrobblers at `http://host:4040`:
 - Last.fm 2.0 clients → `/2.0/` (set API key to anything in relaxed mode, or
   register an own key with `admin create-client`)
 - AS 1.2 / GNU FM clients → `/scrobbler/` (handshake `?hs=true…`), password =
-  an app password (mint via `POST /api/v1/session/login`, then create one per
-  client — app-password management endpoints TBD, use PATs meanwhile)
+  an app password (sign in via `POST /api/v1/session/login`, then create one
+  per client in account settings)
 - ListenBrainz clients → `/1/` with `Authorization: Token <PAT>`
 
 ## API keys & docs
@@ -56,11 +56,20 @@ resonance admin rebuild-stats --db resonance.sqlite
 
 ```sh
 curl -X POST /api/v1/users/<u>/imports -H "Authorization: Bearer <PAT>" \
+  -H "Content-Type: application/json" \
   -d '{"source":"lastfm","username":"...","api_key":"..."}'
+
+curl /api/v1/users/<u>/imports -H "Authorization: Bearer <PAT>"
 ```
 
-Dry-run first with `"dry_run": true`. Checkpoints resume automatically on the
-next call for the same import.
+Use `"source":"librefm"` for Libre.fm; Libre.fm requires only a username, while
+Last.fm also requires an API key. The import API returns `202 Accepted`
+with an `import_id`; poll the imports endpoint to see `pending`, `running`,
+`completed`, or `failed` status and per-page progress. All history pages are
+fetched automatically. Credentials are used for that run and are not saved.
+Dry-run first with `"dry_run": true`. If the server stops during an import,
+the job is marked failed on restart; start another import to retry. Listen
+deduplication makes that retry safe.
 
 ## Troubleshooting
 

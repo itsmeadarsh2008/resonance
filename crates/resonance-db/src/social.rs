@@ -476,3 +476,100 @@ pub fn update_import(
     )?;
     Ok(())
 }
+
+pub fn update_active_import(
+    conn: &Connection,
+    id: &str,
+    status: &str,
+    checkpoint: Option<&str>,
+    report: Option<&str>,
+) -> Result<bool, DbError> {
+    Ok(conn.execute(
+        "UPDATE imports SET status = ?1, checkpoint = COALESCE(?2, checkpoint),
+             report = COALESCE(?3, report)
+         WHERE id = ?4 AND status IN ('pending', 'running')",
+        params![status, checkpoint, report, id],
+    )? > 0)
+}
+
+/// Mark jobs left unfinished by a previous server process.
+pub fn recover_interrupted_imports(conn: &Connection) -> Result<usize, DbError> {
+    let completed_dry_runs = conn.execute(
+        "UPDATE imports SET status = 'completed', report = COALESCE(report, ?1)
+         WHERE status = 'pending' AND dry_run = 1 AND checkpoint IS NULL",
+        params![r#"{"inserted":0,"duplicates":0,"skipped":0}"#],
+    )?;
+    let interrupted = conn.execute(
+        "UPDATE imports SET status = 'failed', report = ?1
+         WHERE status IN ('pending', 'running')",
+        params![r#"{"error":"Import interrupted by server restart"}"#],
+    )?;
+    Ok(completed_dry_runs + interrupted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{open, users};
+
+    #[test]
+    fn interrupted_imports_are_recovered_without_changing_completed_jobs() {
+        let conn = open(":memory:").unwrap();
+        let user = users::create_user(&conn, "u", "U", "password1", "user").unwrap();
+        let pending = create_import(&conn, &user.id, "lastfm", false).unwrap();
+        let running = create_import(&conn, &user.id, "librefm", true).unwrap();
+        update_import(
+            &conn,
+            &running,
+            "running",
+            Some(r#"{"page":2,"total_pages":5}"#),
+            None,
+        )
+        .unwrap();
+        let completed = create_import(&conn, &user.id, "csv", false).unwrap();
+        update_import(&conn, &completed, "completed", None, Some("{}")).unwrap();
+        let legacy_dry_run = create_import(&conn, &user.id, "csv", true).unwrap();
+
+        assert_eq!(recover_interrupted_imports(&conn).unwrap(), 3);
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM imports WHERE id = ?1",
+                params![pending],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "failed");
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM imports WHERE id = ?1",
+                params![running],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "failed");
+        let report: String = conn
+            .query_row(
+                "SELECT report FROM imports WHERE id = ?1",
+                params![running],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(report.contains("Import interrupted"));
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM imports WHERE id = ?1",
+                params![completed],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "completed");
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM imports WHERE id = ?1",
+                params![legacy_dry_run],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "completed");
+    }
+}
