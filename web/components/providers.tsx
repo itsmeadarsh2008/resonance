@@ -7,6 +7,7 @@ import { IconDisc, IconHistory, IconLayoutDashboard, IconSearch, IconSettings, I
 
 import { cn } from "@/lib/utils";
 import { AccentProvider } from "@/components/accent";
+import { BrandMark } from "@/components/brand-mark";
 import { AppearanceProvider, useAppearance } from "@/components/appearance";
 import { AuthProvider, useAuth } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
@@ -65,7 +66,7 @@ function Shell({ children }: { children: ReactNode }) {
       {/* Left icon rail (koito-style) */}
       <aside className="glass-bar fixed inset-y-0 left-0 z-40 hidden w-14 flex-col items-center gap-1 border-r py-3 md:flex">
         <Link href="/dashboard" aria-label="resonance home" className="mb-2 flex size-10 items-center justify-center">
-          <IconDisc size={24} className="text-primary" />
+          <BrandMark />
         </Link>
         {LINKS.map(({ href, label, icon }) => (
           <RailLink key={href} href={href} label={label} icon={icon} active={pathname === href} />

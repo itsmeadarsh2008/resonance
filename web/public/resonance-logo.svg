@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" width="200" height="200" role="img" aria-label="Resonance logo">
+  <defs>
+    <mask id="hole" maskUnits="userSpaceOnUse" x="0" y="0" width="200" height="200">
+      <rect width="200" height="200" fill="#fff"/>
+      <circle cx="100" cy="100" r="13" fill="#000"/>
+    </mask>
+  </defs>
+  <path d="M100 100 L88.9 179.2 A80 80 0 0 1 88.9 20.8 Z" fill="#111111" stroke="#111111" stroke-width="6" stroke-linejoin="round" mask="url(#hole)" transform="translate(-4 0)"/>
+  <g fill="none" stroke="#111111" stroke-linecap="round">
+    <path stroke-width="12" d="M115.4 27.6 A74 74 0 0 1 115.4 172.4"/>
+    <path stroke-width="10" d="M110.4 51.1 A50 50 0 0 1 110.4 148.9"/>
+    <path stroke-width="8" d="M105.8 72.6 A28 28 0 0 1 105.8 127.4"/>
+  </g>
+</svg>

@@ -73,6 +73,41 @@ export async function extractAccentColor(url: string): Promise<string | null> {
   }
 }
 
+const FAVICON_PATH = "/resonance-logo.svg";
+let faviconSvg: Promise<string> | null = null;
+let faviconRevision = 0;
+
+function applyAccentFavicon(color: string | null) {
+  const revision = ++faviconRevision;
+  const link = document.querySelector<HTMLLinkElement>('link[rel~="icon"]');
+  if (!link) return;
+
+  if (!color) {
+    link.href = FAVICON_PATH;
+    return;
+  }
+
+  if (!faviconSvg) {
+    faviconSvg = fetch(FAVICON_PATH).then((response) => {
+      if (!response.ok) throw new Error(`Could not load favicon: ${response.status}`);
+      return response.text();
+    });
+    void faviconSvg.catch(() => {
+      faviconSvg = null;
+    });
+  }
+  void faviconSvg
+    .then((svg) => {
+      if (revision !== faviconRevision) return;
+      link.href = `data:image/svg+xml,${encodeURIComponent(svg.replaceAll("#111111", color))}`;
+    })
+    .catch((error: unknown) => {
+      if (revision !== faviconRevision) return;
+      console.error("Could not apply accent color to favicon", error);
+      link.href = FAVICON_PATH;
+    });
+}
+
 /** Apply the accent, or pass null to restore the static theme. */
 export function applyAccent(color: string | null) {
   const root = document.documentElement;
@@ -83,4 +118,5 @@ export function applyAccent(color: string | null) {
     root.style.removeProperty("--primary");
     root.style.removeProperty("--ring");
   }
+  applyAccentFavicon(color);
 }

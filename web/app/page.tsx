@@ -3,8 +3,9 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect } from "react";
-import { IconArrowRight, IconDisc } from "@tabler/icons-react";
+import { IconArrowRight } from "@tabler/icons-react";
 
+import { BrandMark } from "@/components/brand-mark";
 import { useAuth } from "@/lib/auth";
 import { buttonVariants } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
@@ -28,7 +29,7 @@ export default function Home() {
     <div className="mx-auto max-w-3xl px-4 py-10">
       <div className="flex items-center justify-between">
         <span className="flex items-center gap-2 font-semibold">
-          <IconDisc />
+          <BrandMark />
           resonance
         </span>
         <Link className="text-sm text-muted-foreground hover:text-foreground" href="/login">
