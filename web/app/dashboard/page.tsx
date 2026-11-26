@@ -4,14 +4,13 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 
-import { IconHeart } from "@tabler/icons-react";
+import { IconDisc, IconHeart } from "@tabler/icons-react";
 
 import { api } from "@/lib/api";
 import { formatNumber } from "@/lib/format";
 import { useAlbumAccent } from "@/components/accent";
 import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/use-api";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Obsessions } from "@/components/obsessions";
@@ -175,14 +174,41 @@ export default function DashboardPage() {
   const wrapped = useApi<Wrapped>(
     session ? `/api/v1/users/${session.username}/wrapped?period=${period}` : null,
   );
-  const nowPlaying = useApi<{ now_playing: { artist: string; track: string; album: string | null } | null }>(
+  const nowPlaying = useApi<{
+    now_playing: { artist: string; track: string; album: string | null } | null;
+  }>(
     session ? `/api/v1/users/${session.username}/nowplaying` : null,
   );
   const recent = useApi<{ items: ListenItem[] }>(
     session ? `/api/v1/users/${session.username}/listens?limit=10` : null,
   );
 
-  const np = nowPlaying.data?.now_playing ?? null;
+  const reloadNowPlaying = nowPlaying.reload;
+  useEffect(() => {
+    if (!session) return;
+    const timer = window.setInterval(() => {
+      void reloadNowPlaying();
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [reloadNowPlaying, session]);
+
+  const np = nowPlaying.error ? null : nowPlaying.data?.now_playing ?? null;
+  const lastPlayed = recent.data?.items[0] ?? null;
+  const fallbackListen =
+    nowPlaying.loading && nowPlaying.data === null && !nowPlaying.error ? null : lastPlayed;
+  const featuredTrack = np
+    ? { ...np, listenedAt: null }
+    : fallbackListen
+      ? { ...fallbackListen, listenedAt: fallbackListen.listened_at }
+      : null;
+  const recentItems = recent.data?.items ?? [];
+  const omitRecentHead = Boolean(
+    featuredTrack &&
+      recentItems.length > 0 &&
+      (!np ||
+        (recentItems[0].artist === np.artist && recentItems[0].track === np.track)),
+  );
+  const visibleRecentItems = omitRecentHead ? recentItems.slice(1) : recentItems;
   const loves = useApi<{ items: { artist: string; track: string }[] }>(
     session ? `/api/v1/users/${session.username}/loves` : null,
   );
@@ -212,13 +238,19 @@ export default function DashboardPage() {
   }
 
   const art = useArtworks([
-    ...(np ? [{ artist: np.artist, track: np.track, album: np.album }] : []),
+    ...(featuredTrack
+      ? [{ artist: featuredTrack.artist, track: featuredTrack.track, album: featuredTrack.album }]
+      : []),
     ...(wrapped.data?.top_artists.map((a) => ({ artist: a.artist })) ?? []),
     ...(wrapped.data?.top_tracks.map((t) => ({ artist: t.artist, track: t.track })) ?? []),
     ...(wrapped.data?.top_albums.map((a) => ({ artist: a.artist, album: a.album })) ?? []),
   ]);
   const artKey = (artist: string, track?: string | null, album?: string | null) =>
     `${artist}|||${track ?? ""}|||${album ?? ""}`;
+  const featuredCover = featuredTrack
+    ? (art[artKey(featuredTrack.artist, featuredTrack.track, featuredTrack.album)]?.cover?.url ??
+      null)
+    : null;
 
   const stats: [string, string][] = useMemo(() => {
     const w = wrapped.data;
@@ -289,44 +321,6 @@ export default function DashboardPage() {
           ))}
         </ToggleGroup>
       </div>
-
-      {np && (
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <CardTitle className="text-sm font-medium">Now playing</CardTitle>
-            <Badge>Live</Badge>
-          </CardHeader>
-          <CardContent className="flex items-center gap-4">
-            {art[artKey(np.artist, np.track, np.album)]?.cover ? (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img
-                src={art[artKey(np.artist, np.track, np.album)]!.cover!.url}
-                alt={`${np.album ?? np.track} cover`}
-                className="size-16 shrink-0 rounded-md object-cover"
-                fetchPriority="high"
-              />
-            ) : (
-              <span className="size-16 shrink-0 rounded-md bg-muted" />
-            )}
-            <div className="min-w-0 flex-1">
-              <div className="truncate text-lg font-semibold">{np.track}</div>
-              <div className="truncate text-sm text-muted-foreground">
-                {np.artist}
-                {np.album ? ` · ${np.album}` : ""}
-              </div>
-            </div>
-            <Button
-              variant={isLoved ? "secondary" : "outline"}
-              size="icon"
-              onClick={toggleLove}
-              aria-label={isLoved ? "Unlove this track" : "Love this track"}
-              title={isLoved ? "Loved" : "Love"}
-            >
-              <IconHeart data-icon="inline-start" fill={isLoved ? "currentColor" : "none"} />
-            </Button>
-          </CardContent>
-        </Card>
-      )}
 
       <div className="contents lg:grid lg:min-w-0 lg:grid-cols-2 lg:gap-8">
         <div className="order-1 min-w-0 lg:order-none">
@@ -498,17 +492,86 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      <div className="order-4 lg:order-none">
-        <h2 className="mb-4 text-xs font-medium uppercase tracking-widest text-muted-foreground">
-          Current obsessions
-        </h2>
-        <Card>
+      <div className="order-4 grid min-w-0 grid-cols-1 gap-6 lg:grid-cols-2 lg:gap-8 lg:order-none">
+        <Card className="min-w-0">
           <CardHeader>
-            <CardTitle className="text-base">On repeat</CardTitle>
-            <CardDescription>Heavy rotation · last 7 days vs the week before</CardDescription>
+            <CardTitle>Current obsessions</CardTitle>
+            <CardDescription>On repeat · last 7 days vs the week before</CardDescription>
           </CardHeader>
           <CardContent>
             <Obsessions username={session.username} />
+          </CardContent>
+        </Card>
+
+        <Card className="min-w-0">
+          <CardHeader>
+            <CardTitle>
+              <Link className="underline-offset-4 hover:underline" href="/history">
+                Recent scrobbles
+              </Link>
+            </CardTitle>
+            <CardDescription>Latest first</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <ol className="flex flex-col gap-2 text-sm">
+              {featuredTrack && (
+                <li className="flex min-w-0 items-center gap-3 rounded-lg border border-primary/25 bg-primary/5 p-2.5">
+                  <span aria-hidden="true" className="w-1 self-stretch rounded-full bg-primary" />
+                  {featuredCover ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
+                      src={featuredCover}
+                      alt=""
+                      className="size-11 shrink-0 rounded-md object-cover"
+                      fetchPriority="high"
+                    />
+                  ) : (
+                    <span className="grid size-11 shrink-0 place-items-center rounded-md bg-muted">
+                      <IconDisc className="size-6 text-muted-foreground" stroke={1.5} />
+                    </span>
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-primary">
+                      {np ? "Now playing" : "Last played"}
+                    </p>
+                    <p className="truncate font-medium">{featuredTrack.track}</p>
+                    <p className="truncate text-xs text-muted-foreground">
+                      {featuredTrack.artist}
+                      {featuredTrack.album ? ` · ${featuredTrack.album}` : ""}
+                    </p>
+                    {featuredTrack.listenedAt && (
+                      <time
+                        dateTime={featuredTrack.listenedAt}
+                        className="mt-0.5 block truncate text-[11px] text-muted-foreground/80"
+                      >
+                        {new Date(featuredTrack.listenedAt).toLocaleString()}
+                      </time>
+                    )}
+                  </div>
+                  {np && (
+                    <Button
+                      variant={isLoved ? "secondary" : "outline"}
+                      size="icon"
+                      onClick={toggleLove}
+                      aria-label={isLoved ? "Unlove this track" : "Love this track"}
+                      title={isLoved ? "Loved" : "Love"}
+                    >
+                      <IconHeart fill={isLoved ? "currentColor" : "none"} />
+                    </Button>
+                  )}
+                </li>
+              )}
+              {visibleRecentItems.map((l) => (
+                <li key={l.id} className="flex min-w-0 justify-between gap-2">
+                  <div className="min-w-0">
+                    <TrackText track={l.track} artist={l.artist} />
+                  </div>
+                  <span className="shrink-0 text-muted-foreground">
+                    {new Date(l.listened_at).toLocaleString()}
+                  </span>
+                </li>
+              ))}
+            </ol>
           </CardContent>
         </Card>
       </div>
@@ -524,31 +587,6 @@ export default function DashboardPage() {
           ) : (
             <Skeleton className="h-24 w-full" />
           )}
-        </CardContent>
-      </Card>
-
-      <Card className="order-6 lg:order-none">
-        <CardHeader>
-          <CardTitle>
-            <Link className="underline-offset-4 hover:underline" href="/history">
-              Recent scrobbles
-            </Link>
-          </CardTitle>
-          <CardDescription>Latest first</CardDescription>
-        </CardHeader>
-        <CardContent>
-          <ol className="flex flex-col gap-1 text-sm">
-            {recent.data?.items.map((l) => (
-              <li key={l.id} className="flex justify-between gap-2">
-                <div className="min-w-0">
-                  <TrackText track={l.track} artist={l.artist} />
-                </div>
-                <span className="shrink-0 text-muted-foreground">
-                  {new Date(l.listened_at).toLocaleString()}
-                </span>
-              </li>
-            ))}
-          </ol>
         </CardContent>
       </Card>
     </div>
