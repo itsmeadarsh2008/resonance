@@ -274,6 +274,7 @@ async fn full_loop_register_login_scrobble_read_export() {
     .await;
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["total_plays"], 1);
+    assert_eq!(v["minutes"], 4);
     assert_eq!(v["top_artists"][0]["artist"], "Slowdive");
 
     // User normalization rules apply at ingest (§6.4).

@@ -1653,6 +1653,8 @@ pub struct WrappedQuery {
     pub period: Option<String>,
 }
 
+const ESTIMATED_MINUTES_PER_SCROBBLE: f64 = 3.5;
+
 /// Year-in-review ("Wrapped") for any period (§11.3): totals, tops,
 /// listening clock (hour × weekday), streak, discovery rate.
 #[utoipa::path(
@@ -1705,7 +1707,7 @@ pub async fn wrapped(
         .filter(|r| r.listened_at >= since && (caller == user.id || r.visibility < 3))
         .collect();
     let total_plays = in_period.len() as i64;
-    let mut minutes = 0i64;
+    let minutes = (total_plays as f64 * ESTIMATED_MINUTES_PER_SCROBBLE).round() as i64;
     let mut by_artist: HashMap<String, i64> = HashMap::new();
     let mut by_track: HashMap<(String, String), i64> = HashMap::new();
     let mut by_album: HashMap<(String, String), i64> = HashMap::new();
@@ -1781,16 +1783,7 @@ pub async fn wrapped(
     }
     let activity_weeks: Vec<Vec<Option<i64>>> = cells.chunks(7).map(|w| w.to_vec()).collect();
     let activity_start = today - chrono::Duration::days(181);
-    // Duration + pre-period artists need full rows (recent_listens omits duration).
-    if let Ok(mut stmt) = db.prepare(
-        "SELECT COALESCE(SUM(duration_ms),0), COUNT(*) FROM listens WHERE user_id = ?1 AND listened_at >= ?2",
-    ) {
-        if let Ok((ms, _)) = stmt.query_row(rusqlite::params![user.id, since], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-        }) {
-            minutes = ms / 60000;
-        }
-    }
+    // Pre-period artists need full rows (recent_listens omits them).
     if let Ok(mut stmt) = db
         .prepare("SELECT DISTINCT raw_artist FROM listens WHERE user_id = ?1 AND listened_at < ?2")
     {
