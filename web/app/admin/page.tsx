@@ -17,6 +17,10 @@ export default function AdminPage() {
   const [provider, setProvider] = useState("tidal");
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
+  const [refreshToken, setRefreshToken] = useState("");
+  const [savingProvider, setSavingProvider] = useState(false);
+  const [providerMessage, setProviderMessage] = useState<string | null>(null);
+  const [providerError, setProviderError] = useState<string | null>(null);
   const [user, setUser] = useState("");
 
   useEffect(() => {
@@ -33,16 +37,53 @@ export default function AdminPage() {
   if (!session) return null;
 
   async function saveProvider() {
-    await api(`/api/v1/metadata/providers/${provider}`, session!.token, {
-      method: "POST",
-      body: JSON.stringify({
-        enabled: true,
-        config: { client_id: clientId || undefined, client_secret: clientSecret || undefined },
-      }),
-    });
-    setClientId("");
-    setClientSecret("");
-    providers.reload();
+    setProviderMessage(null);
+    setProviderError(null);
+    if (provider.trim() === "tidal" && (!clientId.trim() || !clientSecret.trim())) {
+      setProviderError("Client ID and Client secret are required for TIDAL.");
+      return;
+    }
+    setSavingProvider(true);
+    try {
+      await api(`/api/v1/metadata/providers/${provider.trim()}`, session!.token, {
+        method: "POST",
+        body: JSON.stringify({
+          enabled: true,
+          config: {
+            client_id: clientId.trim() || undefined,
+            client_secret: clientSecret.trim() || undefined,
+            refresh_token: refreshToken.trim() || undefined,
+          },
+        }),
+      });
+      setClientId("");
+      setClientSecret("");
+      setRefreshToken("");
+      setProviderMessage(`Saved credentials for ${provider.trim()}.`);
+      providers.reload();
+    } catch (cause) {
+      setProviderError(cause instanceof Error ? cause.message : "Could not save provider credentials.");
+    } finally {
+      setSavingProvider(false);
+    }
+  }
+
+  async function disableProvider() {
+    setProviderMessage(null);
+    setProviderError(null);
+    setSavingProvider(true);
+    try {
+      await api(`/api/v1/metadata/providers/${provider.trim()}`, session!.token, {
+        method: "POST",
+        body: JSON.stringify({ enabled: false }),
+      });
+      setProviderMessage(`Disabled ${provider.trim()}.`);
+      providers.reload();
+    } catch (cause) {
+      setProviderError(cause instanceof Error ? cause.message : "Could not disable provider.");
+    } finally {
+      setSavingProvider(false);
+    }
   }
 
   async function replay() {
@@ -65,10 +106,27 @@ export default function AdminPage() {
       </div>
       <Card>
         <CardHeader>
-          <CardTitle>Metadata providers</CardTitle>
-          <CardDescription>Bring-your-own-key catalogs stay disabled until configured.</CardDescription>
+          <CardTitle>TIDAL API</CardTitle>
+          <CardDescription>
+            Add your TIDAL developer application credentials to enable ISRC lookups for tracks in
+            listening history and recommendations. Get credentials from{" "}
+            <a
+              className="underline underline-offset-4"
+              href="https://developer.tidal.com/"
+              target="_blank"
+              rel="noreferrer"
+            >
+              the TIDAL Developer Portal
+            </a>
+            .
+          </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-2 text-sm">
+          <p className="text-muted-foreground">
+            Set Provider ID to <code>tidal</code>, then enter the OAuth client ID, client secret,
+            and refresh token. The refresh token is used for TIDAL&apos;s catalog routes.
+            Credentials are stored in this instance&apos;s database; protect access to that file.
+          </p>
           {providers.data?.providers.map((p) => (
             <div key={p.id} className="flex justify-between">
               <span className="font-mono">{p.id}</span>
@@ -78,7 +136,7 @@ export default function AdminPage() {
               </span>
             </div>
           ))}
-          <FieldGroup className="mt-2 grid gap-2 md:grid-cols-4">
+          <FieldGroup className="mt-2 grid gap-2 md:grid-cols-5">
             <Field>
               <FieldLabel htmlFor="provider">Provider</FieldLabel>
               <Input id="provider" value={provider} onChange={(e) => setProvider(e.target.value)} />
@@ -96,10 +154,34 @@ export default function AdminPage() {
                 onChange={(e) => setClientSecret(e.target.value)}
               />
             </Field>
-            <Field className="justify-end">
-              <Button onClick={saveProvider}>Save credentials</Button>
+            <Field>
+              <FieldLabel htmlFor="refresh-token">Refresh token</FieldLabel>
+              <Input
+                id="refresh-token"
+                type="password"
+                value={refreshToken}
+                onChange={(e) => setRefreshToken(e.target.value)}
+              />
+            </Field>
+            <Field className="flex-row items-end gap-2">
+              <Button disabled={savingProvider} onClick={() => void saveProvider()}>
+                {savingProvider ? "Saving…" : "Save credentials"}
+              </Button>
+              <Button variant="outline" disabled={savingProvider} onClick={() => void disableProvider()}>
+                Disable
+              </Button>
             </Field>
           </FieldGroup>
+          {providerError && (
+            <p role="alert" className="text-xs text-destructive">
+              {providerError}
+            </p>
+          )}
+          {providerMessage && (
+            <p role="status" className="text-xs text-muted-foreground">
+              {providerMessage}
+            </p>
+          )}
         </CardContent>
       </Card>
 

@@ -2,19 +2,22 @@
 
 pub mod as12;
 pub mod authn;
+pub mod embeddings;
 pub mod errors;
+pub mod hygiene;
 pub mod lastfm;
 pub mod lastfm_read;
 pub mod listenbrainz;
-pub mod hygiene;
 pub mod metadata;
-pub mod ratelimit;
 pub mod native;
 pub mod oauth;
 pub mod openapi;
 pub mod portability;
+pub mod ratelimit;
+pub mod recommendation_engine;
 pub mod sse;
 pub mod state;
+pub mod typesafe;
 pub mod web;
 
 pub use errors::ApiError;
@@ -43,7 +46,10 @@ pub fn router(state: AppState) -> Router {
         .route("/1/submit-listens", post(listenbrainz::submit_listens))
         .route("/1/validate-token", get(listenbrainz::validate_token))
         .route("/1/user/{name}/listens", get(listenbrainz::user_listens))
-        .route("/1/user/{name}/listen-count", get(listenbrainz::listen_count))
+        .route(
+            "/1/user/{name}/listen-count",
+            get(listenbrainz::listen_count),
+        )
         .route("/1/user/{name}/playing-now", get(listenbrainz::playing_now))
         .route("/1/delete-listen", post(listenbrainz::delete_listen))
         .route(
@@ -56,10 +62,7 @@ pub fn router(state: AppState) -> Router {
         .route("/docs", get(openapi::scalar_docs))
         .route("/api/v1/users", post(native::register))
         .route("/api/v1/session/login", post(native::login))
-        .route(
-            "/api/v1/users/{name}/tokens",
-            get(native::list_tokens),
-        )
+        .route("/api/v1/users/{name}/tokens", get(native::list_tokens))
         .route(
             "/api/v1/users/{name}/tokens/{id}",
             delete(native::revoke_token),
@@ -97,7 +100,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/block", post(native::block_user))
         .route("/api/v1/unblock", post(native::unblock_user))
         .route("/api/v1/users/{name}/friends", get(native::list_friends))
-        .route("/api/v1/users/{name}/followers", get(native::list_followers))
+        .route(
+            "/api/v1/users/{name}/followers",
+            get(native::list_followers),
+        )
         .route("/api/v1/users/{name}/feed", get(native::friend_feed))
         .route(
             "/api/v1/users/{name}/notifications",
@@ -108,15 +114,13 @@ pub fn router(state: AppState) -> Router {
         .route("/oauth/authorize", get(oauth::authorize))
         .route("/oauth/token", post(oauth::token))
         // Public metadata API (§8.6)
-        .route(
-            "/api/v1/metadata/search",
-            get(metadata::metadata_search),
-        )
+        .route("/api/v1/metadata/search", get(metadata::metadata_search))
         .route("/api/v1/metadata/lookup", get(metadata::metadata_lookup))
         .route("/api/v1/metadata/artwork", get(metadata::metadata_artwork))
+        .route("/api/v1/metadata/providers", get(metadata::list_providers))
         .route(
-            "/api/v1/metadata/providers",
-            get(metadata::list_providers),
+            "/api/v1/metadata/providers/priority",
+            post(metadata::set_provider_priority).put(metadata::set_provider_priority),
         )
         .route(
             "/api/v1/metadata/providers/{id}",
@@ -146,7 +150,10 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/users/{name}/destinations/{id}/backfill",
             post(hygiene::backfill_destination),
         )
-        .route("/api/v1/dlq", get(hygiene::list_dlq).post(hygiene::replay_dlq))
+        .route(
+            "/api/v1/dlq",
+            get(hygiene::list_dlq).post(hygiene::replay_dlq),
+        )
         // UI extension slots (§7.7)
         .route(
             "/api/v1/ui/slots",
@@ -162,9 +169,14 @@ pub fn router(state: AppState) -> Router {
             get(native::recommendations),
         )
         .route(
-            "/api/v1/users/{name}/compare",
-            get(native::compare_taste),
+            "/api/v1/users/{name}/recommendations/stream",
+            get(native::stream_recommendations),
         )
+        .route(
+            "/api/v1/users/{name}/recommendation-seeds",
+            get(native::get_recommendation_seeds).put(native::set_recommendation_seeds),
+        )
+        .route("/api/v1/users/{name}/compare", get(native::compare_taste))
         .route(
             "/api/v1/users/{name}/profile",
             get(native::user_profile).patch(native::update_profile),
@@ -195,12 +207,14 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(|| async { "ok" }))
         .route(
             "/metrics",
-            get(|axum::extract::State(s): axum::extract::State<AppState>| async move {
-                (
-                    [("content-type", "text/plain; version=0.0.4")],
-                    s.render_metrics(),
-                )
-            }),
+            get(
+                |axum::extract::State(s): axum::extract::State<AppState>| async move {
+                    (
+                        [("content-type", "text/plain; version=0.0.4")],
+                        s.render_metrics(),
+                    )
+                },
+            ),
         )
         .layer(manager)
         // Browsers call the API cross-origin (web UI on another port/host);

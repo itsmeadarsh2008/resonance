@@ -26,6 +26,7 @@ export interface SetupInfo {
 export interface RegisterOptions {
   displayName?: string;
   avatar?: string | null;
+  recommendationSeeds?: { genres: string[]; artists: string[] };
 }
 
 export interface NowPlaying {
@@ -85,6 +86,7 @@ export const endpoints = {
         password,
         display_name: opts.displayName?.trim() || undefined,
         avatar: opts.avatar || undefined,
+        recommendation_seeds: opts.recommendationSeeds,
       }),
     }),
   login: (username: string, password: string) =>

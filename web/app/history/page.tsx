@@ -7,6 +7,7 @@ import { IconHeart, IconHistory, IconTrash } from "@tabler/icons-react";
 import { api, type ListenItem } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { TrackText } from "@/components/track-text";
+import { TrackDetails } from "@/components/track-details";
 import { useApi } from "@/lib/use-api";
 import { useArtworks } from "@/lib/use-artwork";
 import { Button } from "@/components/ui/button";
@@ -172,60 +173,73 @@ export default function HistoryPage() {
                     return (
                       <li
                         key={l.id}
-                        className="flex items-center gap-3 border-b py-2.5 last:border-0"
+                        className="border-b py-2.5 last:border-0"
                       >
-                        {art[artKey(l.artist, l.track, l.album)]?.cover ? (
-                          // eslint-disable-next-line @next/next/no-img-element
-                          <img
-                            src={art[artKey(l.artist, l.track, l.album)]!.cover!.url}
-                            alt=""
-                            className="size-11 shrink-0 rounded-md object-cover"
-                            loading="lazy"
-                          />
-                        ) : (
-                          <span className="size-11 shrink-0 rounded-md bg-muted" />
-                        )}
-                        <div className="min-w-0 flex-1">
-                          <TrackText
-                            track={l.track}
-                            artist={l.artist}
-                            detail={[l.album, relativeTime(l.listened_at)]
-                              .filter(Boolean)
-                              .join(" · ")}
-                          />
-                        </div>
-                        <span
-                          className="hidden shrink-0 text-xs text-muted-foreground sm:inline"
-                          title={new Date(l.listened_at).toLocaleString()}
+                        <TrackDetails
+                          artist={l.artist}
+                          track={l.track}
+                          album={l.album}
+                          token={session.token}
                         >
-                          {new Date(l.listened_at).toLocaleTimeString([], {
-                            hour: "2-digit",
-                            minute: "2-digit",
-                          })}
-                        </span>
-                        <span className="flex shrink-0">
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            title={loved ? "Loved" : "Love"}
-                            aria-label={loved ? `Unlove ${l.track}` : `Love ${l.track}`}
-                            onClick={() => toggleLove(l)}
-                          >
-                            <IconHeart
-                              data-icon="inline-start"
-                              fill={loved ? "currentColor" : "none"}
-                              className={loved ? "text-primary" : undefined}
+                          {art[artKey(l.artist, l.track, l.album)]?.cover ? (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img
+                              src={art[artKey(l.artist, l.track, l.album)]!.cover!.url}
+                              alt=""
+                              className="size-11 shrink-0 rounded-md object-cover"
+                              loading="lazy"
                             />
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            title="Delete (permanent)"
-                            onClick={() => remove(l)}
+                          ) : (
+                            <span className="size-11 shrink-0 rounded-md bg-muted" />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <TrackText
+                              track={l.track}
+                              artist={l.artist}
+                              detail={[l.album, relativeTime(l.listened_at)]
+                                .filter(Boolean)
+                                .join(" · ")}
+                            />
+                          </div>
+                          <span
+                            className="hidden shrink-0 text-xs text-muted-foreground sm:inline"
+                            title={new Date(l.listened_at).toLocaleString()}
                           >
-                            <IconTrash data-icon="inline-start" />
-                          </Button>
-                        </span>
+                            {new Date(l.listened_at).toLocaleTimeString([], {
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })}
+                          </span>
+                          <span className="flex shrink-0">
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              title={loved ? "Loved" : "Love"}
+                              aria-label={loved ? `Unlove ${l.track}` : `Love ${l.track}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void toggleLove(l);
+                              }}
+                            >
+                              <IconHeart
+                                data-icon="inline-start"
+                                fill={loved ? "currentColor" : "none"}
+                                className={loved ? "text-primary" : undefined}
+                              />
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              title="Delete (permanent)"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void remove(l);
+                              }}
+                            >
+                              <IconTrash data-icon="inline-start" />
+                            </Button>
+                          </span>
+                        </TrackDetails>
                       </li>
                     );
                   })}

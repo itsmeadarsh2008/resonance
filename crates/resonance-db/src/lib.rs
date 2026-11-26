@@ -6,6 +6,7 @@
 pub mod api_keys;
 pub mod listens;
 pub mod oauth;
+pub mod recommendations;
 pub mod schema;
 pub mod social;
 pub mod stats;

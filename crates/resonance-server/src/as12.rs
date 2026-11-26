@@ -28,7 +28,11 @@ pub async fn handshake(
     }
     let db = match state.lock_db() {
         Ok(db) => db,
-        Err(_) => return as12::HandshakeResponse::Failed("server error".into()).render().into_response(),
+        Err(_) => {
+            return as12::HandshakeResponse::Failed("server error".into())
+                .render()
+                .into_response()
+        }
     };
     // Variant 1: api_key + sk (Last.fm 2.0-session handshake).
     if let (Some(api_key), Some(sk)) = (q.get("api_key"), q.get("sk")) {
@@ -39,9 +43,7 @@ pub async fn handshake(
         }
     }
     // Variant 2: u + t + a.
-    let (Some(username), Some(ts), Some(auth)) =
-        (q.get("u"), q.get("t"), q.get("a"))
-    else {
+    let (Some(username), Some(ts), Some(auth)) = (q.get("u"), q.get("t"), q.get("a")) else {
         return as12::HandshakeResponse::Failed("missing parameters".into())
             .render()
             .into_response();
@@ -58,11 +60,15 @@ pub async fn handshake(
         Err(_) => return as12::HandshakeResponse::BadAuth.render().into_response(),
     };
     // Stored verifier is md5(app_password); recompute md5(verifier + ts).
-    let mut stmt = match db.prepare(
-        "SELECT md5_verifier FROM app_passwords WHERE user_id = ?1 AND revoked_at IS NULL",
-    ) {
+    let mut stmt = match db
+        .prepare("SELECT md5_verifier FROM app_passwords WHERE user_id = ?1 AND revoked_at IS NULL")
+    {
         Ok(s) => s,
-        Err(_) => return as12::HandshakeResponse::Failed("server error".into()).render().into_response(),
+        Err(_) => {
+            return as12::HandshakeResponse::Failed("server error".into())
+                .render()
+                .into_response()
+        }
     };
     let mut authed = false;
     if let Ok(rows) = stmt.query_map(rusqlite::params![user.id], |r| r.get::<_, String>(0)) {
@@ -134,14 +140,29 @@ pub async fn now_playing(
         .unwrap_or(300);
     let db = match state.lock_db() {
         Ok(db) => db,
-        Err(_) => return as12::HandshakeResponse::Failed("server error".into()).render().into_response(),
+        Err(_) => {
+            return as12::HandshakeResponse::Failed("server error".into())
+                .render()
+                .into_response()
+        }
     };
-    if listens::set_nowplaying(&db, &uid, artist, track, f.get("b").map(|s| s.as_str()), ttl).is_err() {
+    if listens::set_nowplaying(
+        &db,
+        &uid,
+        artist,
+        track,
+        f.get("b").map(|s| s.as_str()),
+        ttl,
+    )
+    .is_err()
+    {
         return as12::HandshakeResponse::Failed("server error".into())
             .render()
             .into_response();
     }
-    state.hub.publish(format!("nowplaying:{uid}"), format!("{artist} - {track}"));
+    state
+        .hub
+        .publish(format!("nowplaying:{uid}"), format!("{artist} - {track}"));
     "OK\n".into_response()
 }
 
@@ -166,7 +187,11 @@ pub async fn submit(
     };
     let db = match state.lock_db() {
         Ok(db) => db,
-        Err(_) => return as12::HandshakeResponse::Failed("server error".into()).render().into_response(),
+        Err(_) => {
+            return as12::HandshakeResponse::Failed("server error".into())
+                .render()
+                .into_response()
+        }
     };
     let user_id = match Uuid::parse_str(&uid) {
         Ok(u) => u,
@@ -183,7 +208,9 @@ pub async fn submit(
         else {
             break;
         };
-        let Ok(listened_at) = ts.parse::<i64>() else { continue };
+        let Ok(listened_at) = ts.parse::<i64>() else {
+            continue;
+        };
         if artist.trim().is_empty() || track.trim().is_empty() || listened_at <= 0 {
             continue;
         }
@@ -202,7 +229,10 @@ pub async fn submit(
             raw_track: ntrack.clone(),
             raw_album: nalbum.clone(),
             raw_album_artist: None,
-            duration_ms: f.get(&k("l")).and_then(|l| l.parse::<i64>().ok()).map(|l| l * 1000),
+            duration_ms: f
+                .get(&k("l"))
+                .and_then(|l| l.parse::<i64>().ok())
+                .map(|l| l * 1000),
             source: source_of(f.get(&k("o"))),
             client: q.get("c").cloned(),
             additional: "{}".into(),
@@ -229,6 +259,8 @@ pub async fn submit(
             }
         }
     }
-    state.hub.publish(format!("feed:{uid}"), "scrobbles:batch".to_string());
+    state
+        .hub
+        .publish(format!("feed:{uid}"), "scrobbles:batch".to_string());
     "OK\n".into_response()
 }

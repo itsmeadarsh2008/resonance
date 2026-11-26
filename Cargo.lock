@@ -1371,6 +1371,7 @@ dependencies = [
  "axum-login",
  "chrono",
  "md5",
+ "reqwest",
  "resonance-core",
  "resonance-db",
  "resonance-plugin",

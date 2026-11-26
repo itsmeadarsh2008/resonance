@@ -28,11 +28,7 @@ pub fn is_json(params: &HashMap<String, String>) -> bool {
 
 pub fn ok_envelope(inner_xml: &str, json: serde_json::Value, as_json: bool) -> Response {
     if as_json {
-        (
-            axum::http::StatusCode::OK,
-            axum::Json(json),
-        )
-            .into_response()
+        (axum::http::StatusCode::OK, axum::Json(json)).into_response()
     } else {
         (
             axum::http::StatusCode::OK,
@@ -44,11 +40,7 @@ pub fn ok_envelope(inner_xml: &str, json: serde_json::Value, as_json: bool) -> R
 }
 
 /// Cheap cache-only correction lookup (20 ms budget class, §6.1).
-pub fn corrected(
-    conn: &rusqlite::Connection,
-    kind: &str,
-    raw: &str,
-) -> (String, bool) {
+pub fn corrected(conn: &rusqlite::Connection, kind: &str, raw: &str) -> (String, bool) {
     let hit: Option<String> = conn
         .query_row(
             "SELECT canonical FROM entity_aliases WHERE alias = ?1 AND kind = ?2",
@@ -83,7 +75,8 @@ pub async fn handle_2_0(
     let as_json = is_json(&merged);
     let err = |e: ApiError| e.into_lfm_response(as_json);
     let method = merged.get("method").cloned().unwrap_or_default();
-    let sorted: BTreeMap<String, String> = merged.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let sorted: BTreeMap<String, String> =
+        merged.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
 
     let result = match method.as_str() {
         "auth.getToken" => handle_get_token(&state, &sorted, as_json).await,
@@ -115,7 +108,13 @@ async fn handle_get_token(
 ) -> Result<Response, ApiError> {
     let conn = state.lock_db()?;
     let cfg = &state.config;
-    authn::authenticate(&conn, sorted, cfg.relaxed_signature, &cfg.client_keys, false)?;
+    authn::authenticate(
+        &conn,
+        sorted,
+        cfg.relaxed_signature,
+        &cfg.client_keys,
+        false,
+    )?;
     let api_key = sorted.get("api_key").cloned().unwrap_or_default();
     let token = users::mint_auth_token(&conn, &api_key)?;
     let xml = format!("<token>{}</token>", xml_escape(&token));
@@ -139,7 +138,13 @@ async fn handle_get_session(
 ) -> Result<Response, ApiError> {
     let conn = state.lock_db()?;
     let cfg = &state.config;
-    authn::authenticate(&conn, sorted, cfg.relaxed_signature, &cfg.client_keys, false)?;
+    authn::authenticate(
+        &conn,
+        sorted,
+        cfg.relaxed_signature,
+        &cfg.client_keys,
+        false,
+    )?;
     let token = sorted.get("token").cloned().unwrap_or_default();
     match users::consume_auth_token(&conn, &token) {
         Ok((user_id, sk)) => {
@@ -167,7 +172,13 @@ async fn handle_mobile_session(
 ) -> Result<Response, ApiError> {
     let conn = state.lock_db()?;
     let cfg = &state.config;
-    authn::authenticate(&conn, sorted, cfg.relaxed_signature, &cfg.client_keys, false)?;
+    authn::authenticate(
+        &conn,
+        sorted,
+        cfg.relaxed_signature,
+        &cfg.client_keys,
+        false,
+    )?;
     let username = sorted.get("username").cloned().unwrap_or_default();
     let password = sorted.get("password").cloned().unwrap_or_default();
     if username.is_empty() || password.is_empty() {
@@ -206,8 +217,7 @@ async fn handle_mobile_session(
             )));
         }
     };
-    let password_ok =
-        resonance_core::auth::verify_password(&password, &user.password_hash).is_ok();
+    let password_ok = resonance_core::auth::verify_password(&password, &user.password_hash).is_ok();
     // Or an app password: look up by token hash (§9.2).
     let app_ok = conn
         .query_row(
@@ -250,11 +260,17 @@ async fn handle_authed(
         "track.love" => handle_love(state, &caller, merged, true, as_json).await,
         "track.unlove" => handle_love(state, &caller, merged, false, as_json).await,
         "track.addTags" => handle_tag_write(state, &caller, merged, "track", true, as_json).await,
-        "track.removeTag" => handle_tag_write(state, &caller, merged, "track", false, as_json).await,
+        "track.removeTag" => {
+            handle_tag_write(state, &caller, merged, "track", false, as_json).await
+        }
         "artist.addTags" => handle_tag_write(state, &caller, merged, "artist", true, as_json).await,
-        "artist.removeTag" => handle_tag_write(state, &caller, merged, "artist", false, as_json).await,
+        "artist.removeTag" => {
+            handle_tag_write(state, &caller, merged, "artist", false, as_json).await
+        }
         "album.addTags" => handle_tag_write(state, &caller, merged, "album", true, as_json).await,
-        "album.removeTag" => handle_tag_write(state, &caller, merged, "album", false, as_json).await,
+        "album.removeTag" => {
+            handle_tag_write(state, &caller, merged, "album", false, as_json).await
+        }
         _ => crate::lastfm_read::handle_read(state, &caller, method, merged, as_json).await,
     }
 }
@@ -289,7 +305,10 @@ fn parse_batch(merged: &HashMap<String, String>) -> Result<Vec<sc::ScrobbleDraft
         drafts.push(sc::ScrobbleDraft {
             artist: merged.get("artist").cloned().unwrap_or_default(),
             track: merged.get("track").cloned().unwrap_or_default(),
-            timestamp: merged.get("timestamp").and_then(|t| t.parse().ok()).unwrap_or(0),
+            timestamp: merged
+                .get("timestamp")
+                .and_then(|t| t.parse().ok())
+                .unwrap_or(0),
             album: merged.get("album").cloned(),
             album_artist: merged.get("albumArtist").cloned(),
             track_number: merged.get("trackNumber").and_then(|t| t.parse().ok()),
@@ -413,9 +432,8 @@ async fn handle_scrobble(
         format!("feed:{}", caller.user_id),
         format!("scrobbles:{accepted}"),
     );
-    let xml = format!(
-        "<scrobbles accepted=\"{accepted}\" ignored=\"{ignored}\">{items_xml}</scrobbles>"
-    );
+    let xml =
+        format!("<scrobbles accepted=\"{accepted}\" ignored=\"{ignored}\">{items_xml}</scrobbles>");
     let json = if items_json.len() == 1 {
         serde_json::json!({ "scrobbles": {
             "@attr": { "accepted": accepted.to_string(), "ignored": ignored.to_string() },
@@ -451,7 +469,14 @@ async fn handle_now_playing(
         .unwrap_or(300);
     {
         let conn = state.lock_db()?;
-        listens::set_nowplaying(&conn, &caller.user_id, &artist, &track, album.as_deref(), ttl)?;
+        listens::set_nowplaying(
+            &conn,
+            &caller.user_id,
+            &artist,
+            &track,
+            album.as_deref(),
+            ttl,
+        )?;
     }
     state.hub.publish(
         format!("nowplaying:{}", caller.user_id),
@@ -505,10 +530,24 @@ async fn handle_tag_write(
     }
     let conn = state.lock_db()?;
     if add {
-        resonance_db::social::tag_apply(&conn, &caller.user_id, entity_type, &artist, &name, &tags)?;
+        resonance_db::social::tag_apply(
+            &conn,
+            &caller.user_id,
+            entity_type,
+            &artist,
+            &name,
+            &tags,
+        )?;
     } else {
         let tag = merged.get("tag").cloned().unwrap_or_default();
-        resonance_db::social::tag_remove(&conn, &caller.user_id, entity_type, &artist, &name, &tag)?;
+        resonance_db::social::tag_remove(
+            &conn,
+            &caller.user_id,
+            entity_type,
+            &artist,
+            &name,
+            &tag,
+        )?;
     }
     Ok(ok_envelope("", serde_json::json!({}), as_json))
 }

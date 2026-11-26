@@ -68,12 +68,16 @@ impl RateLimit {
             last: now,
         });
         let elapsed = now.duration_since(bucket.last).as_secs_f64() / 60.0;
-        bucket.write_tokens =
-            (bucket.write_tokens + elapsed * self.writes_per_min as f64).min(self.writes_per_min as f64);
-        bucket.read_tokens =
-            (bucket.read_tokens + elapsed * self.reads_per_min as f64).min(self.reads_per_min as f64);
+        bucket.write_tokens = (bucket.write_tokens + elapsed * self.writes_per_min as f64)
+            .min(self.writes_per_min as f64);
+        bucket.read_tokens = (bucket.read_tokens + elapsed * self.reads_per_min as f64)
+            .min(self.reads_per_min as f64);
         bucket.last = now;
-        let tokens = if select { &mut bucket.write_tokens } else { &mut bucket.read_tokens };
+        let tokens = if select {
+            &mut bucket.write_tokens
+        } else {
+            &mut bucket.read_tokens
+        };
         if *tokens >= 1.0 {
             *tokens -= 1.0;
             true
@@ -147,7 +151,11 @@ mod tests {
 
     #[test]
     fn bucket_burns_and_refills() {
-        let lim = RateLimit { writes_per_min: 2, reads_per_min: 100, ..RateLimit::default() };
+        let lim = RateLimit {
+            writes_per_min: 2,
+            reads_per_min: 100,
+            ..RateLimit::default()
+        };
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
         let t = Instant::now();
         assert!(lim.allows(ip, true, t));

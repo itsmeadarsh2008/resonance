@@ -45,7 +45,9 @@ pub async fn handle_read(
     match method {
         "user.getRecentTracks" => user_recent_tracks(state, caller, merged, as_json).await,
         "user.getInfo" => user_info(state, caller, merged, as_json).await,
-        "user.getTopArtists" => top_entities(state, caller, merged, as_json, TopKind::Artists).await,
+        "user.getTopArtists" => {
+            top_entities(state, caller, merged, as_json, TopKind::Artists).await
+        }
         "user.getTopAlbums" => top_entities(state, caller, merged, as_json, TopKind::Albums).await,
         "user.getTopTracks" => top_entities(state, caller, merged, as_json, TopKind::Tracks).await,
         "user.getLovedTracks" => user_loved(state, caller, merged, as_json).await,
@@ -63,7 +65,9 @@ pub async fn handle_read(
         "user.getWeeklyTrackChart" => {
             weekly_chart(state, caller, merged, as_json, TopKind::Tracks).await
         }
-        "library.getArtists" => top_entities(state, caller, merged, as_json, TopKind::Artists).await,
+        "library.getArtists" => {
+            top_entities(state, caller, merged, as_json, TopKind::Artists).await
+        }
         "artist.search" | "album.search" | "track.search" => {
             search(state, caller, method, merged, as_json).await
         }
@@ -81,26 +85,21 @@ pub async fn handle_read(
         "artist.getCorrection" | "album.getCorrection" | "track.getCorrection" => {
             get_correction(state, method, merged, as_json).await
         }
-        "track.getTopFans" | "track.getSimilar" | "artist.getSimilar"
-        | "tag.getSimilar" | "tag.getWeeklyChartList" => Ok(empty_ok(method, as_json)),
+        "track.getTopFans"
+        | "track.getSimilar"
+        | "artist.getSimilar"
+        | "tag.getSimilar"
+        | "tag.getWeeklyChartList" => Ok(empty_ok(method, as_json)),
         "tag.getInfo" => tag_info(state, merged, as_json).await,
         "tag.getTopTags" => tag_tops(state, merged, as_json).await,
         "tag.getTopArtists" => tagged_list(state, "artist", merged, as_json).await,
         "tag.getTopAlbums" => tagged_list(state, "album", merged, as_json).await,
         "tag.getTopTracks" => tagged_list(state, "track", merged, as_json).await,
-        "chart.getTopArtists" => {
-            instance_chart(state, merged, as_json, TopKind::Artists).await
-        }
-        "chart.getTopTracks" => {
-            instance_chart(state, merged, as_json, TopKind::Tracks).await
-        }
+        "chart.getTopArtists" => instance_chart(state, merged, as_json, TopKind::Artists).await,
+        "chart.getTopTracks" => instance_chart(state, merged, as_json, TopKind::Tracks).await,
         "chart.getTopTags" => Ok(empty_ok(method, as_json)),
-        "geo.getTopArtists" => {
-            instance_chart_geo(state, merged, as_json, TopKind::Artists).await
-        }
-        "geo.getTopTracks" => {
-            instance_chart_geo(state, merged, as_json, TopKind::Tracks).await
-        }
+        "geo.getTopArtists" => instance_chart_geo(state, merged, as_json, TopKind::Artists).await,
+        "geo.getTopTracks" => instance_chart_geo(state, merged, as_json, TopKind::Tracks).await,
         "tasteometer.compare" => taste_compare(state, caller, merged, as_json).await,
         _ => Err(ApiError::LastFm(LastFmError::invalid_method(format!(
             "No method with that name: {method}"
@@ -126,8 +125,7 @@ fn target_user(
     match merged.get("user") {
         Some(name) => resonance_db::users::find_user_by_name(conn, name)
             .map_err(|_| ApiError::LastFm(LastFmError::invalid_resource("User not found"))),
-        None => resonance_db::users::find_user_by_id(conn, &caller.user_id)
-            .map_err(ApiError::from),
+        None => resonance_db::users::find_user_by_id(conn, &caller.user_id).map_err(ApiError::from),
     }
 }
 
@@ -272,7 +270,9 @@ fn top_query(
     if to.is_some() {
         sql.push_str(" AND l.listened_at <= ?4");
     }
-    sql.push_str(&format!(" GROUP BY {group} ORDER BY plays DESC LIMIT {limit}"));
+    sql.push_str(&format!(
+        " GROUP BY {group} ORDER BY plays DESC LIMIT {limit}"
+    ));
     let mut stmt = conn.prepare(&sql).map_err(ApiError::from)?;
     let mut idx = 0usize;
     if let Some(u) = user_filter {
@@ -331,8 +331,10 @@ fn render_tops(
             xml_escape(&name),
             xml_escape(artist),
         ));
-        items.push(serde_json::json!({ "@attr": { "rank": (rank + 1).to_string() },
-            "name": name, "playcount": plays.to_string() }));
+        items.push(
+            serde_json::json!({ "@attr": { "rank": (rank + 1).to_string() },
+            "name": name, "playcount": plays.to_string() }),
+        );
     }
     xml.push_str(&format!("</{root}>"));
     let json_items = if items.len() == 1 {
@@ -439,7 +441,10 @@ async fn user_friends(
     let mut items = Vec::new();
     for fid in &friends {
         if let Ok(u) = resonance_db::users::find_user_by_id(&conn, fid) {
-            xml.push_str(&format!("<user><name>{}</name></user>", xml_escape(&u.username)));
+            xml.push_str(&format!(
+                "<user><name>{}</name></user>",
+                xml_escape(&u.username)
+            ));
             items.push(serde_json::json!({ "name": u.username }));
         }
     }
@@ -462,8 +467,16 @@ async fn search(
     as_json: bool,
 ) -> Result<Response, ApiError> {
     let conn = state.lock_db()?;
-    let q = merged.get(&method[..method.len() - 7].to_string()).cloned().unwrap_or_default();
-    let q = merged.get("artist").or(merged.get("album")).or(merged.get("track")).cloned().unwrap_or(q);
+    let q = merged
+        .get(&method[..method.len() - 7].to_string())
+        .cloned()
+        .unwrap_or_default();
+    let q = merged
+        .get("artist")
+        .or(merged.get("album"))
+        .or(merged.get("track"))
+        .cloned()
+        .unwrap_or(q);
     let limit = limit_of(merged, 30);
     let like = format!("%{q}%");
     let (sql, root, item) = match method {
@@ -494,7 +507,10 @@ async fn search(
     let mut xml = format!("<results><{root}>");
     let mut items = Vec::new();
     for name in &names {
-        xml.push_str(&format!("<{item}><name>{}</name></{item}>", xml_escape(name)));
+        xml.push_str(&format!(
+            "<{item}><name>{}</name></{item}>",
+            xml_escape(name)
+        ));
         items.push(serde_json::json!({ "name": name }));
     }
     xml.push_str(&format!("</{root}></results>"));
@@ -585,7 +601,10 @@ async fn weekly_list(
     let mut xml = format!("<weeklychartlist user=\"{}\">", xml_escape(&user.username));
     let mut items = Vec::new();
     for w in weeks.iter().rev() {
-        xml.push_str(&format!("<chart from=\"{w}\" to=\"{}\"></chart>", w + 7 * 86400 - 1));
+        xml.push_str(&format!(
+            "<chart from=\"{w}\" to=\"{}\"></chart>",
+            w + 7 * 86400 - 1
+        ));
         items.push(serde_json::json!({ "@attr": {
             "from": w.to_string(), "to": (w + 7 * 86400 - 1).to_string() } }));
     }
@@ -632,7 +651,10 @@ fn render_tag_list(root: &str, tags: &[(String, i64)], as_json: bool) -> Respons
     let mut xml = format!("<{root}>");
     let mut items = Vec::new();
     for (tag, count) in tags {
-        xml.push_str(&format!("<tag><name>{}</name><count>{count}</count></tag>", xml_escape(tag)));
+        xml.push_str(&format!(
+            "<tag><name>{}</name><count>{count}</count></tag>",
+            xml_escape(tag)
+        ));
         items.push(serde_json::json!({ "name": tag, "count": count.to_string() }));
     }
     xml.push_str(&format!("</{root}>"));
@@ -661,7 +683,8 @@ async fn entity_user_tags(
 ) -> Result<Response, ApiError> {
     let conn = state.lock_db()?;
     let (kind, artist, name) = tag_entity(merged, method);
-    let tags = social::entity_tags(&conn, &caller.user_id, &kind, &artist, &name).unwrap_or_default();
+    let tags =
+        social::entity_tags(&conn, &caller.user_id, &kind, &artist, &name).unwrap_or_default();
     let counts: Vec<(String, i64)> = tags.into_iter().map(|t| (t, 1)).collect();
     Ok(render_tag_list("tags", &counts, as_json))
 }
@@ -703,7 +726,11 @@ async fn get_correction(
             ("track", key, hit)
         }
         _ => {
-            let kind = if method.starts_with("album.") { "album" } else { "artist" };
+            let kind = if method.starts_with("album.") {
+                "album"
+            } else {
+                "artist"
+            };
             let hit: Option<String> = conn
                 .query_row(
                     "SELECT canonical FROM entity_aliases WHERE alias = ?1 AND kind = ?2",
@@ -770,8 +797,10 @@ async fn artist_tops(
                 xml_escape(&row.0),
                 row.1
             ));
-            items.push(serde_json::json!({ "@attr": { "rank": (rank + 1).to_string() },
-                "name": row.0, "playcount": row.1.to_string() }));
+            items.push(
+                serde_json::json!({ "@attr": { "rank": (rank + 1).to_string() },
+                "name": row.0, "playcount": row.1.to_string() }),
+            );
         }
     }
     xml.push_str(&format!("</{root}>"));
@@ -837,8 +866,10 @@ async fn tagged_list(
             xml_escape(name),
             xml_escape(artist),
         ));
-        items.push(serde_json::json!({ "@attr": { "rank": (rank + 1).to_string() },
-            "name": name, "count": count.to_string() }));
+        items.push(
+            serde_json::json!({ "@attr": { "rank": (rank + 1).to_string() },
+            "name": name, "count": count.to_string() }),
+        );
     }
     xml.push_str(&format!("</{root}>"));
     let json = serde_json::json!({ root: {

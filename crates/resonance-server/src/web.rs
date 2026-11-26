@@ -16,9 +16,9 @@ use axum::{
 use axum_login::{AuthManagerLayerBuilder, AuthUser, AuthnBackend, UserId};
 use rusqlite::{params, Connection};
 use serde::Deserialize;
-use tower_sessions::{Expiry, SessionManagerLayer, SessionStore};
 use tower_sessions::cookie::time::{Duration, OffsetDateTime};
 use tower_sessions::session::{Id, Record};
+use tower_sessions::{Expiry, SessionManagerLayer, SessionStore};
 
 use crate::state::AppState;
 
@@ -80,7 +80,11 @@ impl AuthnBackend for Backend {
             return Ok(None);
         };
         if resonance_core::auth::verify_password(&creds.password, &password_hash).is_ok() {
-            Ok(Some(DbUser { id, username, password_hash }))
+            Ok(Some(DbUser {
+                id,
+                username,
+                password_hash,
+            }))
         } else {
             Ok(None)
         }
@@ -95,7 +99,11 @@ impl AuthnBackend for Backend {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .ok();
-        Ok(row.map(|(id, username, password_hash)| DbUser { id, username, password_hash }))
+        Ok(row.map(|(id, username, password_hash)| DbUser {
+            id,
+            username,
+            password_hash,
+        }))
     }
 }
 
@@ -122,20 +130,30 @@ impl SessionStore for SqliteSessionStore {
     }
 
     async fn save(&self, record: &Record) -> tower_sessions::session_store::Result<()> {
-        let db = self.db.lock().map_err(|_| tower_sessions::session_store::Error::Decode("db lock".into()))?;
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| tower_sessions::session_store::Error::Decode("db lock".into()))?;
         let data = serde_json::to_string(&record.data)
             .map_err(|e| tower_sessions::session_store::Error::Encode(e.to_string()))?;
         db.execute(
             "INSERT INTO web_sessions (id, data, expiry) VALUES (?1,?2,?3)
              ON CONFLICT(id) DO UPDATE SET data=excluded.data, expiry=excluded.expiry",
-            params![record.id.to_string(), data, record.expiry_date.unix_timestamp()],
+            params![
+                record.id.to_string(),
+                data,
+                record.expiry_date.unix_timestamp()
+            ],
         )
         .map_err(|e| tower_sessions::session_store::Error::Backend(e.to_string()))?;
         Ok(())
     }
 
     async fn load(&self, session_id: &Id) -> tower_sessions::session_store::Result<Option<Record>> {
-        let db = self.db.lock().map_err(|_| tower_sessions::session_store::Error::Decode("db lock".into()))?;
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| tower_sessions::session_store::Error::Decode("db lock".into()))?;
         let row: Option<(String, i64)> = db
             .query_row(
                 "SELECT data, expiry FROM web_sessions WHERE id = ?1",
@@ -160,9 +178,15 @@ impl SessionStore for SqliteSessionStore {
     }
 
     async fn delete(&self, session_id: &Id) -> tower_sessions::session_store::Result<()> {
-        let db = self.db.lock().map_err(|_| tower_sessions::session_store::Error::Decode("db lock".into()))?;
-        db.execute("DELETE FROM web_sessions WHERE id = ?1", params![session_id.to_string()])
-            .map_err(|e| tower_sessions::session_store::Error::Backend(e.to_string()))?;
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| tower_sessions::session_store::Error::Decode("db lock".into()))?;
+        db.execute(
+            "DELETE FROM web_sessions WHERE id = ?1",
+            params![session_id.to_string()],
+        )
+        .map_err(|e| tower_sessions::session_store::Error::Backend(e.to_string()))?;
         Ok(())
     }
 }
@@ -175,7 +199,9 @@ pub fn auth_layer(state: &AppState) -> tower_sessions::SessionManagerLayer<Sqlit
 }
 
 pub fn backend(state: &AppState) -> Backend {
-    Backend { db: state.db.clone() }
+    Backend {
+        db: state.db.clone(),
+    }
 }
 
 pub fn manager_layer(
@@ -191,11 +217,18 @@ pub struct LoginForm {
 }
 
 pub async fn web_login(mut auth: AuthSession, Form(form): Form<LoginForm>) -> Response {
-    let creds = Credentials { username: form.username, password: form.password };
+    let creds = Credentials {
+        username: form.username,
+        password: form.password,
+    };
     match auth.authenticate(creds).await {
         Ok(Some(user)) => {
             if auth.login(&user).await.is_ok() {
-                (StatusCode::OK, Json(serde_json::json!({ "status": "ok", "user": user.username }))).into_response()
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "status": "ok", "user": user.username })),
+                )
+                    .into_response()
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR.into_response()
             }

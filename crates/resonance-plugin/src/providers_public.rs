@@ -12,7 +12,10 @@ use super::provider::{
 };
 
 fn str_field(v: &serde_json::Value, key: &str) -> String {
-    v.get(key).and_then(|x| x.as_str()).unwrap_or("").to_string()
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string()
 }
 
 fn parse_artist_radio(value: &serde_json::Value) -> Vec<Candidate> {
@@ -84,7 +87,13 @@ impl MetadataProvider for Itunes {
             .map_err(|e| ProviderError::Http(self.id().into(), e.to_string()))?;
         let value = bounded(body).map_err(|_| ProviderError::Parse(self.id().into()))?;
         let mut out = Vec::new();
-        for r in value.get("results").and_then(|x| x.as_array()).into_iter().flatten().take(10) {
+        for r in value
+            .get("results")
+            .and_then(|x| x.as_array())
+            .into_iter()
+            .flatten()
+            .take(10)
+        {
             let title = str_field(r, "trackName");
             if title.is_empty() {
                 continue;
@@ -99,11 +108,28 @@ impl MetadataProvider for Itunes {
                 artist: str_field(r, "artistName"),
                 album: {
                     let a = str_field(r, "collectionName");
-                    if a.is_empty() { None } else { Some(a) }
+                    if a.is_empty() {
+                        None
+                    } else {
+                        Some(a)
+                    }
                 },
                 duration_ms: r.get("trackTimeMillis").and_then(|x| x.as_u64()),
+                release_year: r
+                    .get("releaseDate")
+                    .and_then(|x| x.as_str())
+                    .and_then(|date| date.get(..4))
+                    .and_then(|year| year.parse().ok()),
+                genres: r
+                    .get("primaryGenreName")
+                    .and_then(|x| x.as_str())
+                    .map(|genre| vec![genre.to_lowercase()])
+                    .unwrap_or_default(),
                 ids,
-                cover_url: r.get("artworkUrl100").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                cover_url: r
+                    .get("artworkUrl100")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string()),
                 ..Default::default()
             });
         }
@@ -184,7 +210,13 @@ impl MetadataProvider for Deezer {
             .map_err(|e| ProviderError::Http(self.id().into(), e.to_string()))?;
         let value = bounded(body).map_err(|_| ProviderError::Parse(self.id().into()))?;
         let mut out = Vec::new();
-        for r in value.get("data").and_then(|x| x.as_array()).into_iter().flatten().take(10) {
+        for r in value
+            .get("data")
+            .and_then(|x| x.as_array())
+            .into_iter()
+            .flatten()
+            .take(10)
+        {
             let title = str_field(r, "title");
             if title.is_empty() {
                 continue;
@@ -199,8 +231,14 @@ impl MetadataProvider for Deezer {
             out.push(Candidate {
                 provider: self.id().into(),
                 title,
-                artist: r.get("artist").map(|a| str_field(a, "name")).unwrap_or_default(),
-                album: r.get("album").map(|a| str_field(a, "title")).filter(|a| !a.is_empty()),
+                artist: r
+                    .get("artist")
+                    .map(|a| str_field(a, "name"))
+                    .unwrap_or_default(),
+                album: r
+                    .get("album")
+                    .map(|a| str_field(a, "title"))
+                    .filter(|a| !a.is_empty()),
                 duration_ms: r.get("duration").and_then(|x| x.as_u64()).map(|s| s * 1000),
                 ids,
                 cover_url: r
@@ -241,9 +279,18 @@ impl MetadataProvider for Deezer {
         Ok(vec![Candidate {
             provider: self.id().into(),
             title,
-            artist: value.get("artist").map(|a| str_field(a, "name")).unwrap_or_default(),
-            album: value.get("album").map(|a| str_field(a, "title")).filter(|a| !a.is_empty()),
-            duration_ms: value.get("duration").and_then(|x| x.as_u64()).map(|s| s * 1000),
+            artist: value
+                .get("artist")
+                .map(|a| str_field(a, "name"))
+                .unwrap_or_default(),
+            album: value
+                .get("album")
+                .map(|a| str_field(a, "title"))
+                .filter(|a| !a.is_empty()),
+            duration_ms: value
+                .get("duration")
+                .and_then(|x| x.as_u64())
+                .map(|s| s * 1000),
             ids,
             cover_url: value
                 .get("album")
@@ -260,7 +307,9 @@ fn urlencoding(s: String) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
             b' ' => out.push('+'),
             _ => out.push_str(&format!("%{b:02X}")),
         }

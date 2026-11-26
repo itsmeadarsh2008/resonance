@@ -5,7 +5,7 @@ use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
 };
-use resonance_db::open;
+use resonance_db::{listens, open, users};
 use resonance_server::{router, AppState, ResConfig};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -22,7 +22,10 @@ fn state() -> AppState {
 async fn call(app: &axum::Router, req: Request<Body>) -> (StatusCode, Vec<u8>) {
     let resp = app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
-    let body = to_bytes(resp.into_body(), 10 * 1024 * 1024).await.unwrap().to_vec();
+    let body = to_bytes(resp.into_body(), 10 * 1024 * 1024)
+        .await
+        .unwrap()
+        .to_vec();
     (status, body)
 }
 
@@ -72,7 +75,10 @@ async fn full_loop_register_login_scrobble_read_export() {
             "POST",
             "/api/v1/users",
             None,
-            &serde_json::json!({"username": "harness", "password": "password123"}),
+            &serde_json::json!({
+                "username": "harness", "password": "password123",
+                "recommendation_seeds": {"genres": ["ambient", "indie"], "artists": []}
+            }),
         ),
     )
     .await;
@@ -98,13 +104,23 @@ async fn full_loop_register_login_scrobble_read_export() {
         &app,
         form_req(
             "/2.0/",
-            &signed("auth.getMobileSession", &[("username", "harness"), ("password", "password123")]),
+            &signed(
+                "auth.getMobileSession",
+                &[("username", "harness"), ("password", "password123")],
+            ),
         ),
     )
     .await;
     let text = String::from_utf8(body).unwrap();
     assert!(text.contains("<key>"), "{text}");
-    let sk = text.split("<key>").nth(1).unwrap().split('<').next().unwrap().to_string();
+    let sk = text
+        .split("<key>")
+        .nth(1)
+        .unwrap()
+        .split('<')
+        .next()
+        .unwrap()
+        .to_string();
 
     // Scrobble batch via 2.0 (golden response shape).
     let ts = chrono::Utc::now().timestamp();
@@ -126,7 +142,10 @@ async fn full_loop_register_login_scrobble_read_export() {
     .await;
     let text = String::from_utf8(body).unwrap();
     assert!(text.contains(r#"accepted="1" ignored="0""#), "{text}");
-    assert!(text.contains(r#"<ignoredMessage code="0"></ignoredMessage>"#), "{text}");
+    assert!(
+        text.contains(r#"<ignoredMessage code="0"></ignoredMessage>"#),
+        "{text}"
+    );
 
     // Duplicate retry converges (accepted, not error).
     let (_, body) = call(
@@ -152,7 +171,15 @@ async fn full_loop_register_login_scrobble_read_export() {
         &app,
         form_req(
             "/2.0/",
-            &signed("user.getRecentTracks", &[("sk", sk.as_str()), ("user", "harness"), ("format", "json"), ("limit", "5")]),
+            &signed(
+                "user.getRecentTracks",
+                &[
+                    ("sk", sk.as_str()),
+                    ("user", "harness"),
+                    ("format", "json"),
+                    ("limit", "5"),
+                ],
+            ),
         ),
     )
     .await;
@@ -161,19 +188,16 @@ async fn full_loop_register_login_scrobble_read_export() {
     assert_eq!(v["recenttracks"]["track"]["name"], "Alison");
 
     // Native export + wrapped.
-    let (_, body) = call(
-        &app,
-        {
-            let mut r = Request::builder()
-                .method("GET")
-                .uri("/api/v1/users/harness/export?format=csv")
-                .header("authorization", format!("Bearer {pat}"))
-                .body(Body::empty())
-                .unwrap();
-            let _ = &mut r;
-            r
-        },
-    )
+    let (_, body) = call(&app, {
+        let mut r = Request::builder()
+            .method("GET")
+            .uri("/api/v1/users/harness/export?format=csv")
+            .header("authorization", format!("Bearer {pat}"))
+            .body(Body::empty())
+            .unwrap();
+        let _ = &mut r;
+        r
+    })
     .await;
     assert!(String::from_utf8(body).unwrap().contains("Slowdive"));
 
@@ -220,38 +244,99 @@ async fn full_loop_register_login_scrobble_read_export() {
         ),
     )
     .await;
-    let (_, body) = call(
-        &app,
-        {
-            Request::builder()
-                .method("GET")
-                .uri("/api/v1/users/harness/listens?limit=1")
-                .header("authorization", format!("Bearer {pat}"))
-                .body(Body::empty())
-                .unwrap()
-        },
-    )
+    let (_, body) = call(&app, {
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/users/harness/listens?limit=1")
+            .header("authorization", format!("Bearer {pat}"))
+            .body(Body::empty())
+            .unwrap()
+    })
     .await;
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["items"][0]["track"], "Wonderwall");
     // And the earlier scrobble is untouched (rules apply at ingest only).
-    let (_, body) = call(
-        &app,
-        {
-            Request::builder()
-                .method("GET")
-                .uri("/api/v1/users/harness/listens?limit=5")
-                .header("authorization", format!("Bearer {pat}"))
-                .body(Body::empty())
-                .unwrap()
-        },
-    )
+    let (_, body) = call(&app, {
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/users/harness/listens?limit=5")
+            .header("authorization", format!("Bearer {pat}"))
+            .body(Body::empty())
+            .unwrap()
+    })
     .await;
     let v: Value = serde_json::from_slice(&body).unwrap();
-    let tracks: Vec<&str> = v["items"].as_array().unwrap().iter()
-        .map(|i| i["track"].as_str().unwrap()).collect();
+    let tracks: Vec<&str> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["track"].as_str().unwrap())
+        .collect();
     assert!(tracks.contains(&"Wonderwall"), "{tracks:?}");
     assert!(tracks.contains(&"Alison"), "{tracks:?}");
+}
+
+#[tokio::test]
+async fn recommendation_stream_emits_provisional_and_final_rankings() {
+    let conn = open(":memory:").unwrap();
+    let target =
+        users::create_user(&conn, "stream-target", "Stream Target", "password", "user").unwrap();
+    let neighbor = users::create_user(
+        &conn,
+        "stream-neighbor",
+        "Stream Neighbor",
+        "password",
+        "user",
+    )
+    .unwrap();
+    let token = users::mint_pat(&conn, &target.id, "stream test", "read").unwrap();
+    listens::insert_listen(
+        &conn,
+        &listens::ListenInsert {
+            user_id: neighbor.id,
+            listened_at: chrono::Utc::now().timestamp(),
+            raw_artist: "Public Artist".into(),
+            raw_track: "Fresh Track".into(),
+            raw_album: None,
+            raw_album_artist: None,
+            duration_ms: Some(180_000),
+            source: "test".into(),
+            client: None,
+            additional: "{}".into(),
+            visibility: 0,
+        },
+    )
+    .unwrap();
+    let app = router(AppState::new(
+        conn,
+        ResConfig {
+            relaxed_signature: true,
+            ..ResConfig::default()
+        },
+    ));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/users/stream-target/recommendations/stream?limit=50&refresh=true")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get("content-type").unwrap(),
+        "text/event-stream"
+    );
+    let body = to_bytes(response.into_body(), 10 * 1024 * 1024)
+        .await
+        .unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(body.contains(r#""stage":"provisional""#), "{body}");
+    assert!(body.contains(r#""stage":"final""#), "{body}");
+    assert!(body.contains("Fresh Track"), "{body}");
 }
 
 #[tokio::test]
@@ -263,7 +348,10 @@ async fn per_account_api_keys_authenticate_and_revoke() {
             "POST",
             "/api/v1/users",
             None,
-            &serde_json::json!({"username": "keyuser", "password": "password123"}),
+            &serde_json::json!({
+                "username": "keyuser", "password": "password123",
+                "recommendation_seeds": {"genres": ["ambient", "indie"], "artists": []}
+            }),
         ),
     )
     .await;
@@ -403,4 +491,260 @@ async fn openapi_document_is_served() {
     let html = String::from_utf8_lossy(&body);
     assert!(html.contains("@scalar/api-reference"));
     assert!(html.contains("/api/v1/openapi.json"));
+}
+
+#[tokio::test]
+async fn tidal_provider_configuration_and_status_lifecycle() {
+    let app = router(state());
+
+    // First registered user is admin; second is regular user.
+    let (status, _) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/users",
+            None,
+            &serde_json::json!({
+                "username": "tidaladmin",
+                "password": "password123",
+                "recommendation_seeds": {"genres": ["ambient", "indie"], "artists": []}
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, body) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/session/login",
+            None,
+            &serde_json::json!({"username": "tidaladmin", "password": "password123"}),
+        ),
+    )
+    .await;
+    let admin_token = serde_json::from_slice::<Value>(&body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (status, _) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/users",
+            None,
+            &serde_json::json!({
+                "username": "tidalmember",
+                "password": "password123",
+                "recommendation_seeds": {"genres": ["ambient", "indie"], "artists": []}
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, body) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/session/login",
+            None,
+            &serde_json::json!({"username": "tidalmember", "password": "password123"}),
+        ),
+    )
+    .await;
+    let member_token = serde_json::from_slice::<Value>(&body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Initially TIDAL is listed as disabled and internal_only.
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/metadata/providers")
+            .header("authorization", format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let providers: Value = serde_json::from_slice(&body).unwrap();
+    let tidal = providers["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "tidal")
+        .expect("tidal provider listed");
+    assert_eq!(tidal["enabled"], false);
+    assert_eq!(tidal["internal_only"], true);
+
+    // Non-admin cannot configure TIDAL.
+    let (status, _) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/metadata/providers/tidal",
+            Some(&member_token),
+            &serde_json::json!({
+                "enabled": true,
+                "config": {"client_id": "cid", "client_secret": "csec"}
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Enabling TIDAL without client_id/client_secret is rejected.
+    let (status, _) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/metadata/providers/tidal",
+            Some(&admin_token),
+            &serde_json::json!({"enabled": true, "config": {"client_id": "  "}}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Unconfigured provider=tidal search & lookup return empty candidates cleanly.
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/metadata/lookup?isrc=USRC17607839&provider=tidal")
+            .header("authorization", format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let lookup: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(lookup["candidates"].as_array().unwrap().len(), 0);
+
+    // Admin configures TIDAL credentials.
+    let (status, body) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/metadata/providers/tidal",
+            Some(&admin_token),
+            &serde_json::json!({
+                "enabled": true,
+                "config": {
+                    "client_id": "demo-client",
+                    "client_secret": "demo-secret",
+                    "refresh_token": "demo-refresh"
+                }
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let resp: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(resp["enabled"], true);
+
+    // Now TIDAL is listed as enabled.
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/metadata/providers")
+            .header("authorization", format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let providers: Value = serde_json::from_slice(&body).unwrap();
+    let tidal = providers["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "tidal")
+        .unwrap();
+    assert_eq!(tidal["enabled"], true);
+
+    // Disabling TIDAL preserves config and marks it disabled.
+    let (status, body) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/metadata/providers/tidal",
+            Some(&admin_token),
+            &serde_json::json!({"enabled": false}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let resp: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(resp["enabled"], false);
+
+    // Non-admin cannot rearrange metadata priority.
+    let (status, _) = call(
+        &app,
+        json_req(
+            "PUT",
+            "/api/v1/metadata/providers/priority",
+            Some(&member_token),
+            &serde_json::json!({"order": ["tidal", "musicbrainz"]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Unknown provider in priority list is rejected.
+    let (status, _) = call(
+        &app,
+        json_req(
+            "PUT",
+            "/api/v1/metadata/providers/priority",
+            Some(&admin_token),
+            &serde_json::json!({"order": ["unknown-provider"]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Admin rearranges metadata priority and list_providers reflects it.
+    let (status, body) = call(
+        &app,
+        json_req(
+            "PUT",
+            "/api/v1/metadata/providers/priority",
+            Some(&admin_token),
+            &serde_json::json!({"order": ["deezer", "tidal", "musicbrainz"]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let resp: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(resp["order"][0], "deezer");
+    assert_eq!(resp["order"][1], "tidal");
+    assert_eq!(resp["order"][2], "musicbrainz");
+
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/metadata/providers")
+            .header("authorization", format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let providers: Value = serde_json::from_slice(&body).unwrap();
+    let ids: Vec<&str> = providers["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["deezer", "tidal", "musicbrainz", "qobuz", "apple", "itunes"]
+    );
 }

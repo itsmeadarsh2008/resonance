@@ -72,11 +72,17 @@ pub async fn authorize(
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
     if !client.redirect_uris.iter().any(|u| u == &redirect_uri) {
-        return ApiError::BadRequest("redirect_uri not registered".into())
-            .into_problem_response();
+        return ApiError::BadRequest("redirect_uri not registered".into()).into_problem_response();
     }
     if q.get("approve").map(|a| a == "true").unwrap_or(false) {
-        match oauth::mint_code(&db, &client_id, &user_id, &redirect_uri, challenge.as_deref(), &scope) {
+        match oauth::mint_code(
+            &db,
+            &client_id,
+            &user_id,
+            &redirect_uri,
+            challenge.as_deref(),
+            &scope,
+        ) {
             Ok(code) => Json(serde_json::json!({ "code": code })).into_response(),
             Err(e) => ApiError::from(e).into_problem_response(),
         }

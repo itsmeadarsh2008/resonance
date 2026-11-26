@@ -80,9 +80,7 @@ impl AppState {
         out
     }
 
-    pub fn lock_db(
-        &self,
-    ) -> Result<std::sync::MutexGuard<'_, Connection>, crate::ApiError> {
+    pub fn lock_db(&self) -> Result<std::sync::MutexGuard<'_, Connection>, crate::ApiError> {
         self.db.lock().map_err(|_| crate::ApiError::Internal)
     }
 }

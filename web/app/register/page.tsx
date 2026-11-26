@@ -23,6 +23,8 @@ export default function RegisterPage() {
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [avatar, setAvatar] = useState<string | null>(null);
+  const [genres, setGenres] = useState("");
+  const [artists, setArtists] = useState("");
   const [avatarError, setAvatarError] = useState<string | null>(null);
   const [avatarBusy, setAvatarBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -50,6 +52,8 @@ export default function RegisterPage() {
   const usernameInvalid = username.length > 0 && !USERNAME_RE.test(cleanUsername);
   const tooShort = password.length > 0 && password.length < 8;
   const mismatch = confirm.length > 0 && password !== confirm;
+  const genreSeeds = [...new Set(genres.split(",").map((v) => v.trim().toLowerCase()).filter(Boolean))];
+  const artistSeeds = [...new Set(artists.split(",").map((v) => v.trim()).filter(Boolean))];
   const closed = setup?.registration_open === false;
   const canSubmit =
     !busy &&
@@ -57,7 +61,10 @@ export default function RegisterPage() {
     !closed &&
     USERNAME_RE.test(cleanUsername) &&
     password.length >= 8 &&
-    password === confirm;
+    password === confirm &&
+    genreSeeds.length >= 2 &&
+    genreSeeds.length <= 5 &&
+    artistSeeds.length <= 3;
 
   async function pickAvatar(file: File | undefined) {
     if (!file) return;
@@ -81,6 +88,7 @@ export default function RegisterPage() {
       await register(cleanUsername, password, {
         displayName: displayName.trim() || undefined,
         avatar,
+        recommendationSeeds: { genres: genreSeeds, artists: artistSeeds },
       });
       router.replace("/dashboard");
     } catch (err) {
@@ -127,6 +135,34 @@ export default function RegisterPage() {
                   ) : (
                     <FieldDescription>This is your @handle and login name.</FieldDescription>
                   )}
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="genres">Genres you enjoy</FieldLabel>
+                  <Input
+                    id="genres"
+                    value={genres}
+                    onChange={(e) => setGenres(e.target.value)}
+                    placeholder="shoegaze, ambient, indie rock"
+                    aria-describedby="genres-hint"
+                    required
+                  />
+                  <FieldDescription id="genres-hint">
+                    Enter 2–5 genres, separated by commas. This seeds your first recommendations.
+                  </FieldDescription>
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="artists">
+                    Favorite artists <span className="text-muted-foreground">(optional, up to 3)</span>
+                  </FieldLabel>
+                  <Input
+                    id="artists"
+                    value={artists}
+                    onChange={(e) => setArtists(e.target.value)}
+                    placeholder="Slowdive, Four Tet"
+                  />
+                  {artistSeeds.length > 3 && <FieldError>Enter no more than 3 artists.</FieldError>}
                 </Field>
 
                 <Field>

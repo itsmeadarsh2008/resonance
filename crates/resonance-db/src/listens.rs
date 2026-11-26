@@ -41,10 +41,7 @@ pub struct ListenRow {
 
 /// Insert a listen; on duplicate key returns the existing id with
 /// `inserted = false`.
-pub fn insert_listen(
-    conn: &Connection,
-    ins: &ListenInsert,
-) -> Result<(String, bool), DbError> {
+pub fn insert_listen(conn: &Connection, ins: &ListenInsert) -> Result<(String, bool), DbError> {
     let key = dedupe::dedupe_key(
         &Uuid::parse_str(&ins.user_id).map_err(|e| DbError::Auth(e.to_string()))?,
         ins.listened_at,
@@ -67,6 +64,23 @@ pub fn insert_listen(
                 "UPDATE users SET scrobble_count = scrobble_count + 1 WHERE id = ?1",
                 params![ins.user_id],
             )?;
+            conn.execute(
+                "DELETE FROM recommendation_cache WHERE user_id = ?1",
+                params![ins.user_id],
+            )?;
+            // The recommendation catalog is rebuildable from listens; a
+            // metadata write must not make scrobbling fail.
+            let _ = crate::recommendations::upsert_track(
+                conn,
+                &ins.raw_artist,
+                &ins.raw_track,
+                ins.raw_album.as_deref(),
+                ins.duration_ms,
+                &[],
+                &[],
+                None,
+                None,
+            );
             crate::stats::record_play(
                 conn,
                 &ins.user_id,
@@ -151,6 +165,10 @@ pub fn delete_listen(conn: &Connection, user_id: &str, listen_id: &str) -> Resul
         params![user_id],
     )?;
     crate::stats::unrecord_play(conn, user_id, listened_at, &artist, &track)?;
+    conn.execute(
+        "DELETE FROM recommendation_cache WHERE user_id = ?1",
+        params![user_id],
+    )?;
     Ok(true)
 }
 
@@ -172,6 +190,10 @@ pub fn set_love(
             params![user_id, artist, track],
         )?;
     }
+    conn.execute(
+        "DELETE FROM recommendation_cache WHERE user_id = ?1",
+        params![user_id],
+    )?;
     Ok(())
 }
 
@@ -184,9 +206,7 @@ pub fn loved_tracks(
         "SELECT artist, track FROM loves WHERE user_id = ?1 ORDER BY created_at DESC LIMIT ?2",
     )?;
     let mut out: Vec<(String, String)> = Vec::new();
-    for row in stmt.query_map(params![user_id, limit], |r| {
-        Ok((r.get(0)?, r.get(1)?))
-    })? {
+    for row in stmt.query_map(params![user_id, limit], |r| Ok((r.get(0)?, r.get(1)?)))? {
         out.push(row?);
     }
     Ok(out)

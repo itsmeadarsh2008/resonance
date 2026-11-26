@@ -10,7 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use resonance_core::listenbrainz::{ListenType, bearer_token};
+use resonance_core::listenbrainz::{bearer_token, ListenType};
 use resonance_db::{listens, users};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -18,11 +18,7 @@ use std::collections::HashMap;
 use crate::{errors::ApiError, state::AppState};
 
 #[allow(clippy::result_large_err)]
-fn pat_user(
-    state: &AppState,
-    headers: &HeaderMap,
-    need_scope: &str,
-) -> Result<String, Response> {
+fn pat_user(state: &AppState, headers: &HeaderMap, need_scope: &str) -> Result<String, Response> {
     let err = || {
         (
             axum::http::StatusCode::UNAUTHORIZED,
@@ -37,7 +33,10 @@ fn pat_user(
     let token = bearer_token(header).ok_or_else(err)?;
     let db = state.lock_db().map_err(|_| err())?;
     let (uid, scopes) = users::user_for_pat(&db, token).map_err(|_| err())?;
-    if !scopes.split(',').any(|s| s.trim() == need_scope || s.trim() == "*") {
+    if !scopes
+        .split(',')
+        .any(|s| s.trim() == need_scope || s.trim() == "*")
+    {
         return Err(err());
     }
     Ok(uid)
@@ -114,20 +113,14 @@ pub async fn submit_listens(
             continue; // skip malformed entries, accept the rest
         }
         let album = meta.and_then(|m| m.release_name.clone());
-        let (artist, track, album) = crate::hygiene::apply_user_rules(
-            &db,
-            &uid,
-            &artist,
-            &track,
-            album.as_deref(),
-        );
+        let (artist, track, album) =
+            crate::hygiene::apply_user_rules(&db, &uid, &artist, &track, album.as_deref());
         match listen_type {
             ListenType::PlayingNow => {
                 let _ = listens::set_nowplaying(&db, &uid, &artist, &track, album.as_deref(), 600);
-                state.hub.publish(
-                    format!("nowplaying:{uid}"),
-                    format!("{artist} - {track}"),
-                );
+                state
+                    .hub
+                    .publish(format!("nowplaying:{uid}"), format!("{artist} - {track}"));
             }
             ListenType::Single | ListenType::Import => {
                 let additional = meta
@@ -171,8 +164,16 @@ pub async fn submit_listens(
             }
         }
     }
-    state.hub.publish(format!("feed:{uid}"), "scrobbles:lb".to_string());
-    (axum::http::StatusCode::OK, Json(SubmitResponse { status: "ok".into() })).into_response()
+    state
+        .hub
+        .publish(format!("feed:{uid}"), "scrobbles:lb".to_string());
+    (
+        axum::http::StatusCode::OK,
+        Json(SubmitResponse {
+            status: "ok".into(),
+        }),
+    )
+        .into_response()
 }
 
 pub async fn validate_token(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -199,7 +200,11 @@ pub async fn user_listens(
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    let count: i64 = q.get("count").and_then(|c| c.parse().ok()).unwrap_or(25).clamp(1, 100);
+    let count: i64 = q
+        .get("count")
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(25)
+        .clamp(1, 100);
     let max_ts: Option<i64> = q.get("max_ts").and_then(|t| t.parse().ok());
     let min_ts: Option<i64> = q.get("min_ts").and_then(|t| t.parse().ok());
     let mut rows = match listens::recent_listens(&db, &user.id, count + 1, max_ts) {
@@ -294,7 +299,11 @@ pub async fn delete_listen(
         .map(|id| listens::delete_listen(&db, &uid, &id).unwrap_or(false))
         .unwrap_or(false);
     if deleted {
-        (axum::http::StatusCode::OK, Json(serde_json::json!({ "status": "ok" }))).into_response()
+        (
+            axum::http::StatusCode::OK,
+            Json(serde_json::json!({ "status": "ok" })),
+        )
+            .into_response()
     } else {
         ApiError::NotFound.into_problem_response()
     }

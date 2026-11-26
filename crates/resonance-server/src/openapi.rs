@@ -44,6 +44,9 @@ use utoipa::{Modify, OpenApi};
         crate::native::read_notifications,
         crate::native::list_friends,
         crate::native::recommendations,
+        crate::native::stream_recommendations,
+        crate::native::get_recommendation_seeds,
+        crate::native::set_recommendation_seeds,
         crate::native::wrapped,
         crate::native::user_profile,
         crate::native::update_profile,
@@ -70,6 +73,7 @@ use utoipa::{Modify, OpenApi};
             crate::native::CreateApiKeyBody,
             crate::native::RebuildBody,
             crate::native::FriendEntry,
+            crate::native::RecommendationSeedsBody,
         )
     ),
     modifiers(&SecuritySchemes),

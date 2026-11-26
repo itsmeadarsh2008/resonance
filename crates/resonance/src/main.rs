@@ -44,6 +44,11 @@ enum AdminJob {
         #[arg(long, default_value = "resonance.sqlite")]
         db: String,
     },
+    /// Generate missing Jina track vectors and rebuild taste profiles.
+    RebuildRecommendationEmbeddings {
+        #[arg(long, default_value = "resonance.sqlite")]
+        db: String,
+    },
     /// Pump the outbound delivery queue once (cron use).
     DeliverOnce {
         #[arg(long, default_value = "resonance.sqlite")]
@@ -135,8 +140,7 @@ async fn main() {
                     Some(name) => {
                         let u = resonance_db::users::find_user_by_name(&conn, &name)
                             .expect("user lookup");
-                        let n = resonance_db::stats::rebuild_user(&conn, &u.id)
-                            .expect("rebuild");
+                        let n = resonance_db::stats::rebuild_user(&conn, &u.id).expect("rebuild");
                         println!("rebuilt {n} aggregate cells for {name}");
                     }
                     None => {
@@ -156,13 +160,30 @@ async fn main() {
                     }
                 }
             }
-            AdminJob::CreateUser { username, password, db } => {
+            AdminJob::RebuildRecommendationEmbeddings { db } => {
+                match resonance_server::recommendation_engine::rebuild_embeddings_for_db(&db).await
+                {
+                    Ok((tracks, profiles)) => println!(
+                        "embedded {tracks} catalog tracks; rebuilt {profiles} taste profiles"
+                    ),
+                    Err(error) => {
+                        eprintln!("recommendation embedding rebuild failed: {error}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            AdminJob::CreateUser {
+                username,
+                password,
+                db,
+            } => {
                 let conn = resonance_db::open(&db).expect("open database");
                 let empty: i64 = conn
                     .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
                     .unwrap_or(0);
                 let role = if empty == 0 { "admin" } else { "user" };
-                match resonance_db::users::create_user(&conn, &username, &username, &password, role) {
+                match resonance_db::users::create_user(&conn, &username, &username, &password, role)
+                {
                     Ok(u) => println!("created user {} with role {role}", u.username),
                     Err(e) => {
                         eprintln!("error: {e}");

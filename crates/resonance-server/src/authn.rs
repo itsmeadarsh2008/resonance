@@ -73,8 +73,8 @@ pub fn authenticate(
     let sk = params
         .get("sk")
         .ok_or_else(|| ApiError::LastFm(LastFmError::invalid_session_key("Missing sk")))?;
-    let user_id =
-        users::user_for_session(conn, sk).map_err(|_| ApiError::LastFm(LastFmError::invalid_session_key("Invalid session key")))?;
+    let user_id = users::user_for_session(conn, sk)
+        .map_err(|_| ApiError::LastFm(LastFmError::invalid_session_key("Invalid session key")))?;
     Ok(Caller {
         user_id,
         api_key: api_key.clone(),

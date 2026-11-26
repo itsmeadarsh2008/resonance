@@ -279,7 +279,7 @@ The `$1` parameter is the user's taste profile embedding (not a single track emb
 
 **Important distinction from Taste Profile:** This signal directly queries track embeddings in vector space. The Taste Profile signal measures similarity to a centroid that represents the user's aggregate identity. This signal measures geometric proximity in embedding space — which is more sensitive to local clusters and clusters of similar-sounding tracks, while the taste profile is more sensitive to the overall shape of listening behaviour.
 
-**Embedding model:** `text-embedding-3-small` from OpenAI, fed with the concatenation of `{artist name} — {track title} [{genre tags}]`. Embeddings are generated at track creation time and refreshed nightly for any track whose metadata has changed. The background job batches requests to stay within API rate limits.
+**Embedding model:** `jina-embeddings-v5-text-small` from Jina, fed with the concatenation of `{artist name} — {track title} [{genre tags}]`. Embeddings are generated at track creation time and refreshed nightly for any track whose metadata has changed. The background job batches requests to stay within API rate limits.
 
 ---
 
@@ -820,7 +820,7 @@ These are not bugs — they are inherent constraints of the current design that 
 
 **Collaborative Filtering sparsity.** At small user counts (under ~10,000 active users), the neighbour graph is too sparse for collaborative filtering to add meaningful signal. The 4% weight is appropriate for a mature platform but negligible at launch. Consider reducing it to 1–2% for the first 12 months and increasing as the user base grows.
 
-**Embedding quality ceiling.** The recommendation quality for content signals is bounded by the quality of the track embeddings. `text-embedding-3-small` embeddings trained on track title + artist name + genre tags are good but not perfect. Tracks with minimal metadata, unusual names, or genres that are poorly represented in the training data will have lower-quality embeddings and appear less often in embedding-based results.
+**Embedding quality ceiling.** The recommendation quality for content signals is bounded by the quality of the track embeddings. Jina embeddings trained on track title + artist name + genre tags are good but not perfect. Tracks with minimal metadata, unusual names, or genres that are poorly represented in the training data will have lower-quality embeddings and appear less often in embedding-based results.
 
 **Cold start for tracks.** Newly added tracks have no play history, no user stats, and may have just-generated embeddings. They rely on Recency/Freshness (2%) to appear in recommendations at all before accumulating plays. This is intentional — the system should not aggressively promote unknown tracks — but it means a great track added to the catalogue today may take weeks to reach users who would love it.
 
@@ -852,4 +852,4 @@ These are not bugs — they are inherent constraints of the current design that 
 ---
 
 *Audra Recommendation Engine — v2 specification*  
-*Follows the three-pipeline architecture: pre-processing → deduplication → recommendation*  
+*Follows the three-pipeline architecture: pre-processing → deduplication → recommendation*

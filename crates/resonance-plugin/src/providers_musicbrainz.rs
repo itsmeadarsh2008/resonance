@@ -17,7 +17,9 @@ pub struct MusicBrainz {
 
 impl Default for MusicBrainz {
     fn default() -> Self {
-        Self { base_url: "https://musicbrainz.org".into() }
+        Self {
+            base_url: "https://musicbrainz.org".into(),
+        }
     }
 }
 
@@ -26,7 +28,11 @@ impl MusicBrainz {
         let mut out = Vec::new();
         let recs = value.get("recordings").and_then(|r| r.as_array());
         for rec in recs.into_iter().flatten().take(10) {
-            let title = rec.get("title").and_then(|t| t.as_str()).unwrap_or("").to_string();
+            let title = rec
+                .get("title")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .to_string();
             let artist = rec
                 .get("artist-credit")
                 .and_then(|c| c.as_array())
@@ -46,7 +52,24 @@ impl MusicBrainz {
             let duration_ms = length
                 .and_then(|l| l.as_u64())
                 .or_else(|| length.and_then(|l| l.as_str()).and_then(|l| l.parse().ok()));
-            let mbid = rec.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
+            let mbid = rec
+                .get("id")
+                .and_then(|i| i.as_str())
+                .unwrap_or("")
+                .to_string();
+            let release_year = rec
+                .get("first-release-date")
+                .and_then(|v| v.as_str())
+                .and_then(|date| date.get(..4))
+                .and_then(|year| year.parse().ok());
+            let genres = rec
+                .get("tags")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|tag| tag.get("name").and_then(|v| v.as_str()))
+                .map(str::to_lowercase)
+                .collect();
             if title.is_empty() {
                 continue;
             }
@@ -60,6 +83,8 @@ impl MusicBrainz {
                 artist,
                 album,
                 duration_ms,
+                release_year,
+                genres,
                 ids,
                 attribution: Some("Data from MusicBrainz".to_string()),
                 ..Default::default()
@@ -82,7 +107,7 @@ impl MetadataProvider for MusicBrainz {
             query.artist.replace('"', "")
         );
         let url = format!(
-            "{}/ws/2/recording?query={}&limit={}&fmt=json",
+            "{}/ws/2/recording?query={}&limit={}&fmt=json&inc=tags",
             self.base_url,
             urlencoding(q),
             query.limit.min(10)
@@ -95,7 +120,10 @@ impl MetadataProvider for MusicBrainz {
             .bytes()
             .await
             .map_err(|e| ProviderError::Http(self.id().into(), e.to_string()))?;
-        Ok(Self::parse(self.id(), &bounded(body).map_err(|_| ProviderError::Parse(self.id().into()))?))
+        Ok(Self::parse(
+            self.id(),
+            &bounded(body).map_err(|_| ProviderError::Parse(self.id().into()))?,
+        ))
     }
 }
 

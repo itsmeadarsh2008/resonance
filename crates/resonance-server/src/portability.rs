@@ -10,11 +10,7 @@ use resonance_db::social;
 use serde::Deserialize;
 use std::collections::HashMap;
 
-use crate::{
-    errors::ApiError,
-    native::native_auth,
-    state::AppState,
-};
+use crate::{errors::ApiError, native::native_auth, state::AppState};
 
 #[derive(Debug, Deserialize)]
 pub struct DestBody {
@@ -102,8 +98,11 @@ pub async fn remove_destination(
     if n == 0 {
         return ApiError::NotFound.into_problem_response();
     }
-    db.execute("DELETE FROM destinations WHERE id = ?1", rusqlite::params![id])
-        .ok();
+    db.execute(
+        "DELETE FROM destinations WHERE id = ?1",
+        rusqlite::params![id],
+    )
+    .ok();
     Json(serde_json::json!({ "status": "ok" })).into_response()
 }
 
@@ -165,7 +164,9 @@ pub async fn start_import(
                 return ApiError::BadRequest("lastfm needs username + api_key".into())
                     .into_problem_response();
             };
-            let base = body.base_url.unwrap_or_else(|| "https://ws.audioscrobbler.com".into());
+            let base = body
+                .base_url
+                .unwrap_or_else(|| "https://ws.audioscrobbler.com".into());
             // Page cap per request; checkpoint stored for resume (M3 scope).
             let mut all = Vec::new();
             let mut page = 1u32;

@@ -13,7 +13,6 @@ use axum::{
 };
 use chrono::{TimeZone, Utc};
 use resonance_db::{api_keys, listens, social, users};
-use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use utoipa::{IntoParams, ToSchema};
@@ -98,7 +97,10 @@ fn normalize_username(raw: &str) -> Option<String> {
 }
 
 fn normalize_display_name(raw: Option<&str>, fallback: &str) -> Result<String, String> {
-    let name = raw.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(fallback);
+    let name = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback);
     if name.chars().count() > 60 {
         return Err("display name is too long (max 60 characters)".into());
     }
@@ -145,6 +147,14 @@ pub struct RegisterBody {
     pub display_name: Option<String>,
     pub password: String,
     pub avatar: Option<String>,
+    pub recommendation_seeds: RecommendationSeedsBody,
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct RecommendationSeedsBody {
+    pub genres: Vec<String>,
+    #[serde(default)]
+    pub artists: Vec<String>,
 }
 
 #[utoipa::path(
@@ -184,6 +194,32 @@ pub async fn register(State(state): State<AppState>, Json(body): Json<RegisterBo
         Ok(a) => a,
         Err(e) => return ApiError::BadRequest(e).into_problem_response(),
     };
+    let seeds = resonance_db::recommendations::Seeds {
+        genres: body.recommendation_seeds.genres,
+        artists: body.recommendation_seeds.artists,
+    };
+    let clean_seeds = |values: Vec<String>, max_len: usize| {
+        let mut seen = HashSet::new();
+        values
+            .into_iter()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty() && value.len() <= max_len)
+            .filter(|value| seen.insert(value.to_lowercase()))
+            .collect::<Vec<_>>()
+    };
+    let seeds = resonance_db::recommendations::Seeds {
+        genres: clean_seeds(seeds.genres, 40)
+            .into_iter()
+            .map(|genre| genre.to_lowercase())
+            .collect(),
+        artists: clean_seeds(seeds.artists, 100),
+    };
+    if !(2..=5).contains(&seeds.genres.len()) || seeds.artists.len() > 3 {
+        return ApiError::BadRequest(
+            "choose 2–5 genres and no more than 3 favorite artists".into(),
+        )
+        .into_problem_response();
+    }
     let db = match state.lock_db() {
         Ok(db) => db,
         Err(e) => return e.into_problem_response(),
@@ -202,14 +238,19 @@ pub async fn register(State(state): State<AppState>, Json(body): Json<RegisterBo
         role,
         avatar.as_deref(),
     ) {
-        Ok(u) => (
-            axum::http::StatusCode::CREATED,
-            Json(serde_json::json!({
-                "id": u.id, "username": u.username, "display_name": u.display_name,
-                "avatar": u.avatar, "role": role,
-            })),
-        )
-            .into_response(),
+        Ok(u) => {
+            if resonance_db::recommendations::set_seeds(&db, &u.id, &seeds).is_err() {
+                return ApiError::Internal.into_problem_response();
+            }
+            (
+                axum::http::StatusCode::CREATED,
+                Json(serde_json::json!({
+                    "id": u.id, "username": u.username, "display_name": u.display_name,
+                    "avatar": u.avatar, "role": role,
+                })),
+            )
+                .into_response()
+        }
         Err(resonance_db::DbError::Conflict) => {
             ApiError::BadRequest("username taken".into()).into_problem_response()
         }
@@ -502,7 +543,9 @@ pub async fn create_listen(
                     private,
                 );
             }
-            state.hub.publish(format!("feed:{}", user.id), "scrobbles:1".to_string());
+            state
+                .hub
+                .publish(format!("feed:{}", user.id), "scrobbles:1".to_string());
             (
                 axum::http::StatusCode::CREATED,
                 Json(serde_json::json!({ "id": id })),
@@ -717,7 +760,10 @@ pub async fn search_native(
         return ApiError::BadRequest("q is required".into()).into_problem_response();
     }
     // Escape LIKE metacharacters so a literal % or _ can't widen the match.
-    let esc = term.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    let esc = term
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
     let like = format!("%{esc}%");
     let mut out: Vec<serde_json::Value> = Vec::new();
     if let Ok(mut stmt) = db.prepare(
@@ -863,8 +909,15 @@ pub async fn follow_user(
             let caller_name = users::find_user_by_id(&db, &caller)
                 .map(|u| u.username)
                 .unwrap_or_default();
-            let _ = social::notify(&db, &target.id, "follow", &format!("{caller_name} started following you"));
-            state.hub.publish(format!("feed:{}", target.id), "follow".to_string());
+            let _ = social::notify(
+                &db,
+                &target.id,
+                "follow",
+                &format!("{caller_name} started following you"),
+            );
+            state
+                .hub
+                .publish(format!("feed:{}", target.id), "follow".to_string());
             Json(serde_json::json!({ "status": "ok" })).into_response()
         }
         Err(_) => ApiError::BadRequest("cannot follow".into()).into_problem_response(),
@@ -1014,7 +1067,9 @@ pub async fn list_followers(
     let mut out = Vec::new();
     for fid in followers {
         if let Ok(u) = users::find_user_by_id(&db, &fid) {
-            out.push(FriendEntry { username: u.username });
+            out.push(FriendEntry {
+                username: u.username,
+            });
         }
     }
     Json(serde_json::json!({ "items": out })).into_response()
@@ -1135,10 +1190,12 @@ pub async fn list_notifications(
     }
     let unread_only = q.unread.unwrap_or(false);
     let rows = social::notifications(&db, &user.id, 100, unread_only).unwrap_or_default();
-    Json(serde_json::json!({ "items": rows.iter().map(|(id, kind, text, read_at, created)| {
+    Json(
+        serde_json::json!({ "items": rows.iter().map(|(id, kind, text, read_at, created)| {
         serde_json::json!({ "id": id, "kind": kind, "text": text,
             "read": read_at.is_some(), "created_at": created })
-    }).collect::<Vec<_>>() }))
+    }).collect::<Vec<_>>() }),
+    )
     .into_response()
 }
 
@@ -1214,16 +1271,124 @@ pub async fn list_friends(
     let mut out = Vec::new();
     for fid in friends {
         if let Ok(u) = users::find_user_by_id(&db, &fid) {
-            out.push(FriendEntry { username: u.username });
+            out.push(FriendEntry {
+                username: u.username,
+            });
         }
     }
     Json(serde_json::json!({ "items": out })).into_response()
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/users/{name}/recommendation-seeds",
+    tag = "stats",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username")),
+    responses((status = 200, description = "Saved cold-start taste seeds"))
+)]
+pub async fn get_recommendation_seeds(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "read") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(user) => user,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    if let Err(error) = self_only(&caller, &user.id) {
+        return error;
+    }
+    match resonance_db::recommendations::get_seeds(&db, &user.id) {
+        Ok(seeds) => Json(seeds).into_response(),
+        Err(_) => ApiError::Internal.into_problem_response(),
+    }
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/users/{name}/recommendation-seeds",
+    tag = "stats",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username")),
+    request_body = RecommendationSeedsBody,
+    responses((status = 200, description = "Taste seeds saved"))
+)]
+pub async fn set_recommendation_seeds(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<RecommendationSeedsBody>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "scrobble") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let genres = body
+        .genres
+        .into_iter()
+        .map(|v| v.trim().to_lowercase())
+        .filter(|v| !v.is_empty())
+        .collect::<Vec<_>>();
+    let artists = body
+        .artists
+        .into_iter()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .collect::<Vec<_>>();
+    let dedupe = |values: Vec<String>| {
+        let mut seen = HashSet::new();
+        values
+            .into_iter()
+            .filter(|value| seen.insert(value.to_lowercase()))
+            .collect::<Vec<_>>()
+    };
+    let genres = dedupe(genres);
+    let artists = dedupe(artists);
+    if !(2..=5).contains(&genres.len()) || artists.len() > 3 {
+        return ApiError::BadRequest(
+            "choose 2–5 genres and no more than 3 favorite artists".into(),
+        )
+        .into_problem_response();
+    }
+    if genres.iter().any(|v| v.len() > 40) || artists.iter().any(|v| v.len() > 100) {
+        return ApiError::BadRequest("taste seed values are too long".into())
+            .into_problem_response();
+    }
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(user) => user,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    if let Err(error) = self_only(&caller, &user.id) {
+        return error;
+    }
+    let seeds = resonance_db::recommendations::Seeds { genres, artists };
+    match resonance_db::recommendations::set_seeds(&db, &user.id, &seeds) {
+        Ok(()) => Json(seeds).into_response(),
+        Err(_) => ApiError::Internal.into_problem_response(),
+    }
+}
+
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct RecommendationsQuery {
-    /// Maximum recommendations, 1–100 (default 20).
+    /// Number of recommendations in a batch, 1–100 (default 50).
     pub limit: Option<usize>,
+    /// Number of ranked recommendations to skip (must leave room within the 500-item window).
+    pub offset: Option<usize>,
+    /// Bypass the short-lived result cache and recompute the ranked snapshot.
+    pub refresh: Option<bool>,
 }
 
 #[utoipa::path(
@@ -1244,13 +1409,14 @@ pub async fn recommendations(
     Path(name): Path<String>,
     Query(q): Query<RecommendationsQuery>,
 ) -> Response {
-    use resonance_recommender as rec;
-    let _ = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read") {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let limit: usize = q.limit.unwrap_or(20).clamp(1, 100);
-    let (count, profile, candidates, seed_artist, played) = {
+    let limit: usize = q.limit.unwrap_or(50).clamp(1, 100);
+    let offset = q.offset.unwrap_or(0).min(500usize.saturating_sub(limit));
+    let refresh = q.refresh.unwrap_or(false);
+    let user_id = {
         let db = match state.lock_db() {
             Ok(db) => db,
             Err(e) => return e.into_problem_response(),
@@ -1259,117 +1425,104 @@ pub async fn recommendations(
             Ok(u) => u,
             Err(_) => return ApiError::NotFound.into_problem_response(),
         };
-        let count = listens::listen_count(&db, &user.id).unwrap_or(0);
-        let profile = rec::profile_for(count as u64);
-        // Candidate pool from other listeners on this instance.
-        let mut stmt = db.prepare(
-            "SELECT DISTINCT raw_artist, raw_track FROM listens WHERE user_id != ?1 LIMIT 2000",
-        ).unwrap();
-        let mut candidates: Vec<(String, String)> = Vec::new();
-        if let Ok(rows) = stmt.query_map(rusqlite::params![user.id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        }) {
-            for row in rows.flatten().take(500) {
-                candidates.push(row);
-            }
+        if let Err(error) = self_only(&caller, &user.id) {
+            return error;
         }
-        drop(stmt);
-        let seed_artist = db
-            .query_row(
-                "SELECT raw_artist FROM listens WHERE user_id = ?1
-                 GROUP BY raw_artist ORDER BY COUNT(*) DESC, raw_artist COLLATE NOCASE LIMIT 1",
-                rusqlite::params![user.id],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        let played = db
-            .prepare("SELECT DISTINCT raw_artist, raw_track FROM listens WHERE user_id = ?1")
-            .ok()
-            .and_then(|mut stmt| {
-                stmt.query_map(rusqlite::params![user.id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .ok()
-                .map(|rows| rows.flatten().collect::<Vec<_>>())
-            })
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(artist, track)| {
-                format!(
-                    "{}\u{1f}{}",
-                    artist.trim().to_lowercase(),
-                    track.trim().to_lowercase()
-                )
-            })
-            .collect::<HashSet<_>>();
-        (count, profile, candidates, seed_artist, played)
+        user.id
     };
-    let mut scored: Vec<rec::ScoredTrack> = Vec::new();
-    for (i, (artist, track)) in candidates.iter().enumerate() {
-        let familiarity = (i % 3 == 0, i % 2 == 0);
-        let score = profile.listening_history * (if familiarity.0 { 0.8 } else { 0.2 })
-            + profile.exploration_factor * rec::exploration_base_score(familiarity.0, familiarity.1)
-            + profile.recency_freshness * (1.0 - i as f64 / candidates.len().max(1) as f64);
-        scored.push(rec::ScoredTrack {
-            track_id: track.clone(),
-            artist_id: artist.clone(),
-            genres: vec![],
-            score,
-            global_plays: 0,
-        });
+    match crate::recommendation_engine::build(&state, &user_id, limit, offset, refresh).await {
+        Ok(recommendations) => Json(recommendations).into_response(),
+        Err(error) => error.into_problem_response(),
     }
-    // A solo self-hosted instance has no other listeners to form a local
-    // candidate pool. Fall back to Deezer artist radio, seeded by the user's
-    // most-played artist, and filter out tracks already in their history.
-    let mut source = "community";
-    if scored.is_empty() {
-        if let Some(artist) = seed_artist {
-            let radio = tokio::time::timeout(
-                std::time::Duration::from_secs(12),
-                resonance_plugin::providers_public::Deezer.artist_radio(&artist, 50),
-            )
-            .await;
-            if let Ok(Ok(tracks)) = radio {
-                source = "deezer";
-                let fresh: Vec<_> = tracks
-                    .into_iter()
-                    .filter(|track| {
-                        let key = format!(
-                            "{}\u{1f}{}",
-                            track.artist.trim().to_lowercase(),
-                            track.title.trim().to_lowercase()
-                        );
-                        !played.contains(&key)
-                    })
-                    .collect();
-                let total = fresh.len().max(1);
-                scored.extend(fresh.into_iter().enumerate().map(|(i, track)| {
-                    rec::ScoredTrack {
-                        track_id: track.title,
-                        artist_id: track.artist,
-                        genres: vec![],
-                        score: 1.0 - i as f64 / total as f64,
-                        global_plays: 0,
-                    }
-                }));
-            } else {
-                source = "unavailable";
-            }
-        } else {
-            source = "needs_listens";
+}
+
+/// Stream provisional local recommendations followed by the final enriched
+/// ranking as server-sent events.
+#[utoipa::path(
+    get,
+    path = "/api/v1/users/{name}/recommendations/stream",
+    tag = "stats",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username"), RecommendationsQuery),
+    responses(
+        (status = 200, description = "Progressive Audra recommendation updates", content_type = "text/event-stream", body = String),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
+pub async fn stream_recommendations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(q): Query<RecommendationsQuery>,
+) -> Response {
+    use axum::response::sse::{Event, KeepAlive};
+    use std::{convert::Infallible, time::Duration};
+
+    let caller = match native_auth(&state, &headers, "read") {
+        Ok(user) => user,
+        Err(error) => return error,
+    };
+    let limit = q.limit.unwrap_or(50).clamp(1, 100);
+    let offset = q.offset.unwrap_or(0).min(500usize.saturating_sub(limit));
+    let refresh = q.refresh.unwrap_or(false);
+    let user_id = {
+        let db = match state.lock_db() {
+            Ok(db) => db,
+            Err(error) => return error.into_problem_response(),
+        };
+        let user = match users::find_user_by_name(&db, &name) {
+            Ok(user) => user,
+            Err(_) => return ApiError::NotFound.into_problem_response(),
+        };
+        if let Err(error) = self_only(&caller, &user.id) {
+            return error;
         }
-    }
-    let ranked = rec::apply_diversity_gate(&scored, limit);
-    Json(serde_json::json!({
-        "engine": "audra-v2",
-        "source": source,
-        "phase": format!("{:?}", rec::detect_phase(count as u64)).to_lowercase(),
-        "items": ranked.iter().map(|t| serde_json::json!({
-            "track": t.track_id, "artist": t.artist_id, "score": t.score })).collect::<Vec<_>>(),
-    }))
-    .into_response()
+        user.id
+    };
+
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, Infallible>>();
+    tokio::spawn(async move {
+        let update_tx = tx.clone();
+        let result = crate::recommendation_engine::build_with_updates(
+            &state,
+            &user_id,
+            limit,
+            offset,
+            refresh,
+            move |update| {
+                let Ok(data) = serde_json::to_string(&update) else {
+                    return false;
+                };
+                update_tx
+                    .send(Ok(Event::default().event("recommendations").data(data)))
+                    .is_ok()
+            },
+        )
+        .await;
+        if result.is_err() {
+            let _ = tx.send(Ok(Event::default()
+                .event("error")
+                .data(r#"{"detail":"recommendations could not be generated"}"#)));
+        }
+    });
+    let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
+    let mut response = axum::response::Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("recommendation-update"),
+        )
+        .into_response();
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache, no-transform"),
+    );
+    response.headers_mut().insert(
+        "x-accel-buffering",
+        axum::http::HeaderValue::from_static("no"),
+    );
+    response
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -1422,7 +1575,10 @@ pub async fn wrapped(
     let now_ts = chrono::Utc::now().timestamp();
     let since = if all_time { 0 } else { now_ts - days * 86400 };
     let rows = listens::recent_listens(&db, &user.id, i64::MAX, None).unwrap_or_default();
-    let in_period: Vec<_> = rows.into_iter().filter(|r| r.listened_at >= since).collect();
+    let in_period: Vec<_> = rows
+        .into_iter()
+        .filter(|r| r.listened_at >= since)
+        .collect();
     let total_plays = in_period.len() as i64;
     let mut minutes = 0i64;
     let mut by_artist: HashMap<String, i64> = HashMap::new();
@@ -1433,7 +1589,9 @@ pub async fn wrapped(
     let mut distinct_days: std::collections::HashSet<String> = std::collections::HashSet::new();
     for r in &in_period {
         *by_artist.entry(r.raw_artist.clone()).or_insert(0) += 1;
-        *by_track.entry((r.raw_artist.clone(), r.raw_track.clone())).or_insert(0) += 1;
+        *by_track
+            .entry((r.raw_artist.clone(), r.raw_track.clone()))
+            .or_insert(0) += 1;
         if let Some(album) = r.raw_album.clone().filter(|a| !a.trim().is_empty()) {
             *by_album.entry((r.raw_artist.clone(), album)).or_insert(0) += 1;
         }
@@ -1508,16 +1666,21 @@ pub async fn wrapped(
             minutes = ms / 60000;
         }
     }
-    if let Ok(mut stmt) = db.prepare(
-        "SELECT DISTINCT raw_artist FROM listens WHERE user_id = ?1 AND listened_at < ?2",
-    ) {
-        if let Ok(rows) = stmt.query_map(rusqlite::params![user.id, since], |r| r.get::<_, String>(0)) {
+    if let Ok(mut stmt) = db
+        .prepare("SELECT DISTINCT raw_artist FROM listens WHERE user_id = ?1 AND listened_at < ?2")
+    {
+        if let Ok(rows) =
+            stmt.query_map(rusqlite::params![user.id, since], |r| r.get::<_, String>(0))
+        {
             for a in rows.flatten() {
                 artists_before.insert(a);
             }
         }
     }
-    let new_artists = by_artist.keys().filter(|a| !artists_before.contains(*a)).count();
+    let new_artists = by_artist
+        .keys()
+        .filter(|a| !artists_before.contains(*a))
+        .count();
     let mut top_artists: Vec<_> = by_artist.into_iter().collect();
     top_artists.sort_by_key(|(_, plays)| std::cmp::Reverse(*plays));
     top_artists.truncate(5);
@@ -1700,16 +1863,13 @@ pub async fn user_obsessions(
          WHERE user_id = ?1 AND listened_at >= ?2 AND listened_at < ?3
          GROUP BY raw_artist, raw_track ORDER BY COUNT(*) DESC",
     ) {
-        if let Ok(rows) = stmt.query_map(
-            rusqlite::params![user.id, two_weeks_ago, week_ago],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            },
-        ) {
+        if let Ok(rows) = stmt.query_map(rusqlite::params![user.id, two_weeks_ago, week_ago], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        }) {
             for (rank, row) in rows.flatten().enumerate() {
                 prev_rank.entry((row.0, row.1)).or_insert(rank as i64 + 1);
             }
@@ -1724,18 +1884,15 @@ pub async fn user_obsessions(
          GROUP BY raw_artist, raw_track
          ORDER BY SUM(CASE WHEN listened_at >= ?2 THEN 1 ELSE 0 END) DESC LIMIT 10",
     ) {
-        if let Ok(rows) = stmt.query_map(
-            rusqlite::params![user.id, week_ago, two_weeks_ago],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                ))
-            },
-        ) {
+        if let Ok(rows) = stmt.query_map(rusqlite::params![user.id, week_ago, two_weeks_ago], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        }) {
             for (i, row) in rows.flatten().enumerate() {
                 let rank = i as i64 + 1;
                 let delta = prev_rank
@@ -1810,15 +1967,13 @@ pub async fn compare_taste(
         "SELECT user_id, raw_artist, COUNT(*) FROM listens
          WHERE user_id = ?1 OR user_id = ?2 GROUP BY user_id, raw_artist",
     ) {
-        if let Ok(rows) =
-            stmt.query_map(rusqlite::params![user.id, other.id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })
-        {
+        if let Ok(rows) = stmt.query_map(rusqlite::params![user.id, other.id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        }) {
             for row in rows.flatten() {
                 let entry = plays
                     .entry((row.0, row.1.to_lowercase()))
@@ -1830,7 +1985,11 @@ pub async fn compare_taste(
     let mut mine: HashMap<String, (String, i64)> = HashMap::new();
     let mut theirs: HashMap<String, (String, i64)> = HashMap::new();
     for ((uid, norm), (raw, count)) in plays {
-        let target = if uid == user.id { &mut mine } else { &mut theirs };
+        let target = if uid == user.id {
+            &mut mine
+        } else {
+            &mut theirs
+        };
         target
             .entry(norm)
             .and_modify(|e| e.1 += count)
@@ -1839,13 +1998,15 @@ pub async fn compare_taste(
     let mut shared: Vec<serde_json::Value> = mine
         .iter()
         .filter_map(|(norm, (raw, a))| {
-            theirs.get(norm).map(|(_, b)| {
-                serde_json::json!({"artist": raw, "plays_user": a, "plays_other": b})
-            })
+            theirs
+                .get(norm)
+                .map(|(_, b)| serde_json::json!({"artist": raw, "plays_user": a, "plays_other": b}))
         })
         .collect();
     shared.sort_by_key(|s| {
-        std::cmp::Reverse(s["plays_user"].as_i64().unwrap_or(0) + s["plays_other"].as_i64().unwrap_or(0))
+        std::cmp::Reverse(
+            s["plays_user"].as_i64().unwrap_or(0) + s["plays_other"].as_i64().unwrap_or(0),
+        )
     });
     shared.truncate(20);
     let union = mine.len() + theirs.len() - shared.len();
@@ -2196,8 +2357,12 @@ pub async fn sse_stream(
     let stream = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(move |msg| {
         let topic = topic.clone();
         match msg {
-            Ok((t, payload)) if topic.is_empty() || t == topic || t.starts_with(&format!("{topic}:")) => {
-                Some(Ok::<_, std::convert::Infallible>(Event::default().event(t).data(payload)))
+            Ok((t, payload))
+                if topic.is_empty() || t == topic || t.starts_with(&format!("{topic}:")) =>
+            {
+                Some(Ok::<_, std::convert::Infallible>(
+                    Event::default().event(t).data(payload),
+                ))
             }
             _ => None,
         }

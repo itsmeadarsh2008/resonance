@@ -34,6 +34,23 @@ interface ApiKey {
   last_used_at: number | null;
 }
 
+interface MetadataProvider {
+  id: string;
+  enabled: boolean;
+  internal_only: boolean;
+}
+
+const PROVIDER_LABELS: Record<string, string> = {
+  musicbrainz: "MusicBrainz",
+  tidal: "TIDAL",
+  qobuz: "Qobuz",
+  apple: "Apple Music",
+  itunes: "iTunes",
+  deezer: "Deezer",
+};
+
+const DEFAULT_PROVIDER_ORDER = ["musicbrainz", "tidal", "qobuz", "apple", "itunes", "deezer"];
+
 export default function SettingsPage() {
   const { session, updateSession } = useAuth();
   const router = useRouter();
@@ -58,6 +75,10 @@ export default function SettingsPage() {
   const [apiKeyLabel, setApiKeyLabel] = useState("");
   const [newApiKey, setNewApiKey] = useState<string | null>(null);
   const [apiKeyNote, setApiKeyNote] = useState<string | null>(null);
+  const [providerOrder, setProviderOrder] = useState<MetadataProvider[]>([]);
+  const [providerBusy, setProviderBusy] = useState(false);
+  const [providerNote, setProviderNote] = useState<string | null>(null);
+  const [providerError, setProviderError] = useState<string | null>(null);
   const avatarInput = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -81,6 +102,15 @@ export default function SettingsPage() {
     session ? `${base}/tokens` : null,
   );
   const apiKeys = useApi<{ items: ApiKey[] }>(session ? `${base}/api-keys` : null);
+  const metadataProviders = useApi<{ providers: MetadataProvider[] }>(
+    session ? "/api/v1/metadata/providers" : null,
+  );
+
+  useEffect(() => {
+    if (metadataProviders.data?.providers) {
+      setProviderOrder(metadataProviders.data.providers);
+    }
+  }, [metadataProviders.data]);
 
   if (!session) return null;
 
@@ -247,6 +277,45 @@ export default function SettingsPage() {
     } finally {
       setProfileBusy(false);
     }
+  }
+
+  function moveProvider(index: number, delta: -1 | 1) {
+    const target = index + delta;
+    if (target < 0 || target >= providerOrder.length) return;
+    const next = [...providerOrder];
+    const [item] = next.splice(index, 1);
+    next.splice(target, 0, item);
+    setProviderOrder(next);
+    setProviderNote(null);
+    setProviderError(null);
+  }
+
+  async function saveProviderOrder(order: string[]) {
+    if (!session) return;
+    setProviderBusy(true);
+    setProviderNote(null);
+    setProviderError(null);
+    try {
+      await api("/api/v1/metadata/providers/priority", session.token, {
+        method: "PUT",
+        body: JSON.stringify({ order }),
+      });
+      setProviderNote("Metadata priority saved.");
+      metadataProviders.reload();
+    } catch (err) {
+      setProviderError(err instanceof Error ? err.message : "Could not save metadata priority.");
+    } finally {
+      setProviderBusy(false);
+    }
+  }
+
+  function resetProviderOrder() {
+    const byId = new Map(providerOrder.map((p) => [p.id, p]));
+    const next = DEFAULT_PROVIDER_ORDER.map(
+      (id) => byId.get(id) ?? { id, enabled: false, internal_only: true },
+    );
+    setProviderOrder(next);
+    void saveProviderOrder(next.map((p) => p.id));
   }
 
   const hasBackdrop =
@@ -522,6 +591,84 @@ export default function SettingsPage() {
           <Button className="w-fit" onClick={addRule}>
             Add track rule
           </Button>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Metadata priority</CardTitle>
+          <CardDescription>
+            Order in which metadata providers are queried and preferred when resolving tracks.
+            Higher-ranked providers win ties.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-3 text-sm">
+          <div className="flex flex-col gap-1.5">
+            {providerOrder.map((p, index) => (
+              <div
+                key={p.id}
+                className="flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="w-5 text-xs font-mono text-muted-foreground">{index + 1}.</span>
+                  <span className="font-medium">{PROVIDER_LABELS[p.id] ?? p.id}</span>
+                  <span className="font-mono text-xs text-muted-foreground">({p.id})</span>
+                  <span className="text-xs text-muted-foreground">
+                    · {p.enabled ? "enabled" : "disabled"}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={index === 0 || providerBusy}
+                    onClick={() => moveProvider(index, -1)}
+                    aria-label={`Move ${PROVIDER_LABELS[p.id] ?? p.id} up`}
+                  >
+                    Up
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={index === providerOrder.length - 1 || providerBusy}
+                    onClick={() => moveProvider(index, 1)}
+                    aria-label={`Move ${PROVIDER_LABELS[p.id] ?? p.id} down`}
+                  >
+                    Down
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              disabled={providerBusy || providerOrder.length === 0}
+              onClick={() => void saveProviderOrder(providerOrder.map((p) => p.id))}
+            >
+              {providerBusy ? "Saving…" : "Save priority"}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={providerBusy || providerOrder.length === 0}
+              onClick={resetProviderOrder}
+            >
+              Reset default
+            </Button>
+          </div>
+          {providerError && (
+            <p role="alert" className="text-xs text-destructive">
+              {providerError}
+            </p>
+          )}
+          {providerNote && (
+            <p role="status" className="text-xs text-muted-foreground">
+              {providerNote}
+            </p>
+          )}
         </CardContent>
       </Card>
 

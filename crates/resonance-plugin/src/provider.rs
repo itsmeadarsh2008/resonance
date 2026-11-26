@@ -28,6 +28,8 @@ pub struct Candidate {
     pub album: Option<String>,
     pub duration_ms: Option<u64>,
     #[serde(default)]
+    pub release_year: Option<i32>,
+    #[serde(default)]
     pub ids: HashMap<String, String>,
     #[serde(default)]
     pub genres: Vec<String>,

@@ -29,6 +29,8 @@ Point clients at the host: Last.fm 2.0 → `/2.0/`, AS 1.2 → `/scrobbler/`,
 ListenBrainz → `/1/`, native REST+JSON → `/api/v1/*`, web login → `/web/*`.
 See [docs/OPERATORS.md](docs/OPERATORS.md) for clients, backups, and jobs.
 Self-hosters: see the [self-hosting guide](resonance-docs/self-hosting.md).
+Audra embeddings and recommendation profile rebuilds: see
+[docs/audra-recommendations.md](docs/audra-recommendations.md).
 Extension contributors: see the [Resonance developer docs](resonance-docs/README.md).
 
 ## Layout
@@ -36,13 +38,14 @@ Extension contributors: see the [Resonance developer docs](resonance-docs/README
 - `crates/resonance-core` — domain model, ingest validation, signatures,
   handshake math, password/token crypto
 - `crates/resonance-db` — Solo-profile SQLite storage (Postgres-compatible
-  SQL): users, sessions, listens, loves, social, delivery queue, OAuth
+  SQL): users, sessions, listens, loves, recommendation catalog and vectors,
+  social, delivery queue, OAuth
 - `crates/resonance-plugin` — plugin manifests, host (lifecycle, circuit
   breaker), declarative providers, metadata providers
   (MusicBrainz/iTunes/Deezer + bring-your-own-key TIDAL/Qobuz/Apple),
   resolver with confidence scoring
-- `crates/resonance-recommender` — Audra v2: phase system, weight profiles,
-  diversity gate
+- `crates/resonance-recommender` — Audra v2: phase-aware signal scoring,
+  weight profiles, diversity gate
 - `crates/resonance-sync` — importers (Last.fm pull, ListenBrainz,
   Spotify, CSV), exporters (JSONL/CSV/LB/Last.fm), destination fan-out
 - `crates/resonance-server` — protocol adapters + native API + OAuth2

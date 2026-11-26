@@ -101,6 +101,49 @@ CREATE TABLE IF NOT EXISTS listens (
 CREATE INDEX IF NOT EXISTS idx_listens_user_time ON listens (user_id, listened_at DESC);
 CREATE INDEX IF NOT EXISTS idx_listens_recording ON listens (recording_id, listened_at DESC);
 
+CREATE TABLE IF NOT EXISTS recommendation_seeds (
+    user_id       TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    genres_json   TEXT NOT NULL DEFAULT '[]',
+    artists_json  TEXT NOT NULL DEFAULT '[]',
+    updated_at    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS recommendation_tracks (
+    track_key       TEXT PRIMARY KEY,
+    artist          TEXT NOT NULL,
+    title           TEXT NOT NULL,
+    album           TEXT,
+    genres_json     TEXT NOT NULL DEFAULT '[]',
+    tags_json       TEXT NOT NULL DEFAULT '[]',
+    release_year    INTEGER,
+    duration_ms     INTEGER,
+    first_seen_at   INTEGER NOT NULL,
+    metadata_source TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_recommendation_tracks_artist
+    ON recommendation_tracks (artist COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS recommendation_embeddings (
+    track_key    TEXT PRIMARY KEY REFERENCES recommendation_tracks(track_key) ON DELETE CASCADE,
+    model        TEXT NOT NULL,
+    vector_json  TEXT NOT NULL,
+    updated_at   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS recommendation_profiles (
+    user_id          TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    model            TEXT NOT NULL,
+    vector_json      TEXT NOT NULL,
+    source_count     INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS recommendation_cache (
+    user_id       TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    response_json TEXT NOT NULL,
+    expires_at    INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS loves (
     user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     artist       TEXT NOT NULL,

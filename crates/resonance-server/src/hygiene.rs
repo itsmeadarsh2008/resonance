@@ -12,11 +12,7 @@ use resonance_db::social;
 use serde::Deserialize;
 use std::collections::HashMap;
 
-use crate::{
-    errors::ApiError,
-    native::native_auth,
-    state::AppState,
-};
+use crate::{errors::ApiError, native::native_auth, state::AppState};
 
 fn is_admin(state: &AppState, user_id: &str) -> bool {
     state
@@ -43,13 +39,19 @@ pub fn apply_user_rules(
             "album" => RuleField::Album,
             _ => RuleField::Track,
         };
-        let action = RuleAction::ReplaceMatch { replacement: r.replacement };
+        let action = RuleAction::ReplaceMatch {
+            replacement: r.replacement,
+        };
         if let Ok(rule) = Rule::compile(r.name, field, &r.pattern, action) {
             rules.push(rule);
         }
     }
     if rules.is_empty() {
-        return (artist.to_string(), track.to_string(), album.map(|s| s.to_string()));
+        return (
+            artist.to_string(),
+            track.to_string(),
+            album.map(|s| s.to_string()),
+        );
     }
     let mut fields = NormalizableFields {
         artist: artist.to_string(),
@@ -130,7 +132,9 @@ pub async fn add_rule(
         &body.name,
         RuleField::Track,
         &body.pattern,
-        RuleAction::ReplaceMatch { replacement: String::new() },
+        RuleAction::ReplaceMatch {
+            replacement: String::new(),
+        },
     )
     .is_err()
     {
@@ -141,8 +145,14 @@ pub async fn add_rule(
         Err(e) => return e.into_problem_response(),
     };
     match social::add_rule(
-        &db, &uid, &body.name, &body.field, &body.pattern, "replace",
-        body.replacement.as_deref().unwrap_or(""), body.position.unwrap_or(0),
+        &db,
+        &uid,
+        &body.name,
+        &body.field,
+        &body.pattern,
+        "replace",
+        body.replacement.as_deref().unwrap_or(""),
+        body.position.unwrap_or(0),
     ) {
         Ok(id) => (
             axum::http::StatusCode::CREATED,
@@ -232,7 +242,11 @@ pub async fn list_app_passwords(
     ).unwrap();
     let mut items = Vec::new();
     if let Ok(rows) = stmt.query_map(rusqlite::params![uid], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
     }) {
         for row in rows.flatten() {
             items.push(serde_json::json!({ "id": row.0, "label": row.1, "created_at": row.2 }));
@@ -359,7 +373,11 @@ pub async fn list_dlq(
         Ok(db) => db,
         Err(e) => return e.into_problem_response(),
     };
-    let limit: i64 = q.get("limit").and_then(|l| l.parse().ok()).unwrap_or(50).clamp(1, 200);
+    let limit: i64 = q
+        .get("limit")
+        .and_then(|l| l.parse().ok())
+        .unwrap_or(50)
+        .clamp(1, 200);
     let mut stmt = db.prepare(
         "SELECT id, destination_id, listen_id, last_error, created_at FROM delivery_dlq ORDER BY created_at DESC LIMIT ?1",
     ).unwrap();
@@ -395,7 +413,9 @@ pub async fn replay_dlq(State(state): State<AppState>, headers: HeaderMap) -> Re
         Ok(db) => db,
         Err(e) => return e.into_problem_response(),
     };
-    let mut stmt = db.prepare("SELECT id, destination_id, listen_id, payload FROM delivery_dlq").unwrap();
+    let mut stmt = db
+        .prepare("SELECT id, destination_id, listen_id, payload FROM delivery_dlq")
+        .unwrap();
     let mut replayed = 0i64;
     if let Ok(rows) = stmt.query_map([], |r| {
         Ok((
@@ -407,7 +427,11 @@ pub async fn replay_dlq(State(state): State<AppState>, headers: HeaderMap) -> Re
     }) {
         for row in rows.flatten() {
             if social::enqueue_delivery(&db, &row.1, row.2.as_deref(), &row.3).is_ok() {
-                db.execute("DELETE FROM delivery_dlq WHERE id = ?1", rusqlite::params![row.0]).ok();
+                db.execute(
+                    "DELETE FROM delivery_dlq WHERE id = ?1",
+                    rusqlite::params![row.0],
+                )
+                .ok();
                 replayed += 1;
             }
         }

@@ -29,3 +29,4 @@ async-trait = { workspace = true }
 time = { workspace = true }
 serde_urlencoded = { workspace = true }
 utoipa = { workspace = true }
+reqwest = { workspace = true }

@@ -88,27 +88,33 @@ pub async fn resolve(
             }
         }
     }
-    // Fuzzy search.
-    let query = SearchQuery {
-        artist: artist.to_string(),
-        track: track.to_string(),
-        album: album.map(|s| s.to_string()),
-        limit: 5,
-    };
-    for p in providers {
-        match p.search(&query).await {
-            Ok(hits) => {
-                for mut c in hits {
-                    c.confidence = confidence(artist, track, album, duration_ms, &c);
-                    if c.confidence >= RESOLVE_THRESHOLD {
-                        scored.push(c);
+    // Fuzzy search (skip when no artist/track was provided, e.g. ISRC-only lookup).
+    if !artist.trim().is_empty() || !track.trim().is_empty() {
+        let query = SearchQuery {
+            artist: artist.to_string(),
+            track: track.to_string(),
+            album: album.map(|s| s.to_string()),
+            limit: 5,
+        };
+        for p in providers {
+            match p.search(&query).await {
+                Ok(hits) => {
+                    for mut c in hits {
+                        c.confidence = confidence(artist, track, album, duration_ms, &c);
+                        if c.confidence >= RESOLVE_THRESHOLD {
+                            scored.push(c);
+                        }
                     }
                 }
+                Err(_) => continue, // breaker/governor counts it; chain continues (§8.4)
             }
-            Err(_) => continue, // breaker/governor counts it; chain continues (§8.4)
         }
     }
-    scored.sort_by(|a, b| b.confidence.partial_cmp(&a.confidence).unwrap_or(std::cmp::Ordering::Equal));
+    scored.sort_by(|a, b| {
+        b.confidence
+            .partial_cmp(&a.confidence)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     scored.dedup_by(|a, b| a.provider == b.provider && a.title == b.title && a.artist == b.artist);
     scored
 }
@@ -116,12 +122,21 @@ pub async fn resolve(
 /// Field-level merge with provenance: title from the top candidate,
 /// IDs unioned, genres unioned (SPEC §8.1 merge policy).
 pub fn merge(mut candidates: Vec<Candidate>) -> Option<ResolvedEntity> {
-    candidates.sort_by(|a, b| b.confidence.partial_cmp(&a.confidence).unwrap_or(std::cmp::Ordering::Equal));
+    candidates.sort_by(|a, b| {
+        b.confidence
+            .partial_cmp(&a.confidence)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     let top = candidates.first()?.clone();
     let mut ids = HashMap::new();
     let mut genres: HashSet<String> = HashSet::new();
     for c in &candidates {
-        ids.extend(c.ids.iter().map(|(k, v)| (k.clone(), v.clone())));
+        // Candidates are sorted by descending confidence, so the first value
+        // for an ID scheme comes from the best match. Keep it: a lower-ranked
+        // edition (e.g. an acoustic version) must not overwrite the top ISRC.
+        for (k, v) in &c.ids {
+            ids.entry(k.clone()).or_insert_with(|| v.clone());
+        }
         genres.extend(c.genres.iter().cloned());
     }
     let mut provenance = HashMap::new();
@@ -143,7 +158,11 @@ mod tests {
     use super::*;
 
     fn cand(title: &str, artist: &str) -> Candidate {
-        Candidate { title: title.into(), artist: artist.into(), ..Default::default() }
+        Candidate {
+            title: title.into(),
+            artist: artist.into(),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -158,7 +177,10 @@ mod tests {
 
     #[test]
     fn confidence_rejects_wrong_track() {
-        let c = cand("Completely Different Song Title Here", "Someone Else Entirely");
+        let c = cand(
+            "Completely Different Song Title Here",
+            "Someone Else Entirely",
+        );
         assert!(confidence("Slowdive", "Alison", None, None, &c) < RESOLVE_THRESHOLD);
     }
 
@@ -175,5 +197,19 @@ mod tests {
         let m = merge(vec![b, a]).unwrap();
         assert_eq!(m.ids.len(), 2);
         assert_eq!(m.provenance.get("title").unwrap(), "musicbrainz");
+    }
+
+    #[test]
+    fn merge_prefers_top_candidate_for_conflicting_ids() {
+        let mut top = cand("Azizam", "Ed Sheeran");
+        top.confidence = 0.9;
+        top.provider = "tidal".into();
+        top.ids.insert("isrc".into(), "GBAHS2500081".into());
+        let mut acoustic = cand("Azizam (Acoustic)", "Ed Sheeran");
+        acoustic.confidence = 0.7;
+        acoustic.provider = "tidal".into();
+        acoustic.ids.insert("isrc".into(), "GBAHS2500286".into());
+        let m = merge(vec![acoustic, top]).unwrap();
+        assert_eq!(m.ids.get("isrc").map(String::as_str), Some("GBAHS2500081"));
     }
 }
