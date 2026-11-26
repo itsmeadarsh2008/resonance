@@ -3,6 +3,7 @@
 use resonance_db::{listens, social};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -240,11 +241,48 @@ pub fn parse_csv(text: &str, source: &str) -> Result<Vec<Draft>, ImportError> {
 
 // --- Last.fm pull ----------------------------------------------------------
 
+const LASTFM_SERVER_ERROR_RETRIES: u32 = 3;
+const LASTFM_RETRY_BASE_DELAY_MS: u64 = 1_000;
+
 #[derive(Debug, Clone)]
 pub struct LastfmPage {
     pub drafts: Vec<Draft>,
     pub total_pages: u32,
     pub total_tracks: Option<u64>,
+}
+
+fn provider_http_error_message(
+    status: reqwest::StatusCode,
+    body: &str,
+    api_key: Option<&str>,
+) -> String {
+    let value = match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(value) => value,
+        Err(_) => return format!("provider returned HTTP {status}"),
+    };
+    let code = value.get("error").and_then(serde_json::Value::as_i64);
+    let mut message = value
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .map(|message| {
+            message
+                .chars()
+                .filter(|character| !character.is_control())
+                .take(300)
+                .collect::<String>()
+        });
+    if let (Some(key), Some(message)) = (api_key.filter(|key| !key.is_empty()), &mut message) {
+        *message = message.replace(key, "[redacted]");
+    }
+
+    match (code, message.filter(|message| !message.is_empty())) {
+        (Some(code), Some(message)) => {
+            format!("provider returned HTTP {status} (API error {code}: {message})")
+        }
+        (Some(code), None) => format!("provider returned HTTP {status} (API error {code})"),
+        (None, Some(message)) => format!("provider returned HTTP {status}: {message}"),
+        (None, None) => format!("provider returned HTTP {status}"),
+    }
 }
 
 /// Parse a `user.getRecentTracks` JSON response from Last.fm or Libre.fm.
@@ -353,34 +391,45 @@ pub async fn fetch_lastfm_page(
 ) -> Result<LastfmPage, ImportError> {
     let url = reqwest::Url::parse(&format!("{}/2.0/", base_url.trim_end_matches('/')))
         .map_err(|e| ImportError::Fetch(e.to_string()))?;
-    let request = client
-        .get(url)
-        .query(&[
-            ("method", "user.getRecentTracks"),
-            ("user", username),
-            ("format", "json"),
-        ])
-        .query(&[("page", page.to_string()), ("limit", "200".to_string())]);
-    let request = if let Some(api_key) = api_key {
-        request.query(&[("api_key", api_key)])
-    } else {
-        request
-    };
-    let response = request
-        .send()
-        .await
-        .map_err(|e| ImportError::Fetch(e.without_url().to_string()))?;
-    let status = response.status();
-    let value: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| ImportError::Fetch(e.without_url().to_string()))?;
-    if !status.is_success() {
-        return Err(ImportError::Fetch(format!(
-            "provider returned HTTP {status}"
-        )));
+    let mut attempt = 0u32;
+    loop {
+        let mut request = client
+            .get(url.clone())
+            .query(&[
+                ("method", "user.getRecentTracks"),
+                ("user", username),
+                ("format", "json"),
+            ])
+            .query(&[("page", page.to_string()), ("limit", "200".to_string())]);
+        if let Some(api_key) = api_key {
+            request = request.query(&[("api_key", api_key)]);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| ImportError::Fetch(e.without_url().to_string()))?;
+        let status = response.status();
+        if status.is_server_error() && attempt < LASTFM_SERVER_ERROR_RETRIES {
+            tokio::time::sleep(Duration::from_millis(
+                LASTFM_RETRY_BASE_DELAY_MS * (1u64 << attempt),
+            ))
+            .await;
+            attempt += 1;
+            continue;
+        }
+        let body = response
+            .text()
+            .await
+            .map_err(|e| ImportError::Fetch(e.without_url().to_string()))?;
+        if !status.is_success() {
+            return Err(ImportError::Fetch(provider_http_error_message(
+                status, &body, api_key,
+            )));
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&body).map_err(|e| ImportError::Fetch(e.to_string()))?;
+        return parse_lastfm_page(&value, source);
     }
-    parse_lastfm_page(&value, source)
 }
 
 #[cfg(test)]
@@ -471,6 +520,89 @@ mod tests {
 
         let malformed = serde_json::json!({"recenttracks": {"track": []}});
         assert!(parse_lastfm_page(&malformed, "lastfm").is_err());
+    }
+
+    #[test]
+    fn provider_http_error_includes_message_without_leaking_api_key() {
+        let error = provider_http_error_message(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"error":8,"message":"temporary failure for test-api-key"}"#,
+            Some("test-api-key"),
+        );
+        assert_eq!(
+            error,
+            "provider returned HTTP 500 Internal Server Error (API error 8: temporary failure for [redacted])"
+        );
+        assert!(!error.contains("test-api-key"));
+    }
+
+    #[tokio::test]
+    async fn lastfm_fetch_retries_server_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let responses = [
+                (
+                    "500 Internal Server Error",
+                    r#"{"message":"temporary provider error"}"#,
+                ),
+                (
+                    "500 Internal Server Error",
+                    r#"{"message":"temporary provider error"}"#,
+                ),
+                (
+                    "200 OK",
+                    r#"{"recenttracks":{"@attr":{"totalPages":"1","total":"0"},"track":[]}}"#,
+                ),
+            ];
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0; 512];
+                loop {
+                    let length = stream.read(&mut chunk).await.unwrap();
+                    if length == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..length]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
+                assert!(request.starts_with("GET /2.0/?"));
+                for parameter in [
+                    "method=user.getRecentTracks",
+                    "user=test-user",
+                    "page=1",
+                    "api_key=test-api-key",
+                ] {
+                    assert!(request.contains(parameter));
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let page = fetch_lastfm_page(
+            &client,
+            &format!("http://{address}"),
+            "test-user",
+            Some("test-api-key"),
+            1,
+            "lastfm",
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert!(page.drafts.is_empty());
+        assert_eq!(page.total_pages, 1);
     }
 
     #[test]
