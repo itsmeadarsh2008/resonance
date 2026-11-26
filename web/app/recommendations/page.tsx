@@ -60,9 +60,10 @@ export default function RecommendationsPage() {
   const streamPath = session
     ? `/api/v1/users/${encodeURIComponent(session.username)}/recommendations/stream?limit=${PAGE_SIZE}&offset=${offset}&refresh=${forceRefresh}`
     : null;
+  const sessionToken = session?.token;
 
   useEffect(() => {
-    if (!session || !streamPath) {
+    if (!sessionToken || !streamPath) {
       setLoading(false);
       return;
     }
@@ -76,7 +77,7 @@ export default function RecommendationsPage() {
       try {
         const response = await fetch(`${API_BASE}${streamPath}`, {
           headers: {
-            Authorization: `Bearer ${session.token}`,
+            Authorization: `Bearer ${sessionToken}`,
             Accept: "text/event-stream",
           },
           cache: "no-store",
@@ -152,7 +153,7 @@ export default function RecommendationsPage() {
 
     void readStream();
     return () => controller.abort();
-  }, [session?.token, streamPath, requestVersion]);
+  }, [sessionToken, streamPath, requestVersion]);
   const art = useArtworks(
     (data?.items ?? []).map((r) => ({ artist: r.artist, track: r.track })),
   );

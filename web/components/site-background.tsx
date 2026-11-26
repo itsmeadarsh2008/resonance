@@ -126,7 +126,6 @@ function LoopingVideo({ src }: { src: string }) {
     // Re-subscribes on every handoff (visible flips) so the chain always
     // follows the current leader; `leader` itself is a ref read at subscribe
     // time, which is why `visible` is the dep, not the ref.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [check, src, visible]);
 
   const onStall = React.useCallback(() => {
