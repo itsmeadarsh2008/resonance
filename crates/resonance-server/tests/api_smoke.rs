@@ -5,7 +5,7 @@ use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
 };
-use resonance_db::{listens, open, users};
+use resonance_db::{api_keys, listens, open, users};
 use resonance_server::{router, AppState, ResConfig};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -548,6 +548,18 @@ async fn per_account_api_keys_authenticate_and_revoke() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
+    let (status, _) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/users/keyuser/nowplaying",
+            Some(&key),
+            &serde_json::json!({"artist": "Dua Lipa", "track": "Houdini"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
     // Listing exposes only the prefix.
     let (status, body) = call(
         &app,
@@ -590,6 +602,132 @@ async fn per_account_api_keys_authenticate_and_revoke() {
 }
 
 #[tokio::test]
+async fn scrobble_api_key_can_set_nowplaying_without_creating_a_listen() {
+    let app_state = state();
+    let app = router(app_state.clone());
+    let (status, _) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/users",
+            None,
+            &serde_json::json!({
+                "username": "nowplayinguser", "password": "password123",
+                "recommendation_seeds": {"genres": ["ambient", "indie"], "artists": []}
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let api_key = {
+        let db = app_state.db.lock().unwrap();
+        let user = users::find_user_by_name(&db, "nowplayinguser").unwrap();
+        api_keys::mint_api_key(&db, &user.id, "now-playing test", "scrobble")
+            .unwrap()
+            .0
+    };
+
+    let (status, _) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/users/nowplayinguser/nowplaying",
+            Some(&api_key),
+            &serde_json::json!({"artist": "Dua Lipa", "track": "Houdini"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = call(
+        &app,
+        json_req(
+            "GET",
+            "/api/v1/users/nowplayinguser/nowplaying",
+            Some(&api_key),
+            &serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let response: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(response["now_playing"]["artist"], "Dua Lipa");
+    assert_eq!(response["now_playing"]["track"], "Houdini");
+
+    let db = app_state.db.lock().unwrap();
+    let user = users::find_user_by_name(&db, "nowplayinguser").unwrap();
+    assert_eq!(listens::listen_count(&db, &user.id).unwrap(), 0);
+    let ttl_secs: i64 = db
+        .query_row(
+            "SELECT expires_at - started_at FROM nowplaying WHERE user_id = ?1",
+            [&user.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(ttl_secs, 180);
+    drop(db);
+
+    let (status, _) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/users/nowplayinguser/nowplaying",
+            Some(&api_key),
+            &serde_json::json!({
+                "artist": "Portishead", "track": "Roads", "expires_in": 300
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/users/nowplayinguser/nowplaying",
+            Some(&api_key),
+            &serde_json::json!({
+                "artist": "Should not replace", "track": "Invalid", "expires_in": 0
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, body) = call(
+        &app,
+        json_req(
+            "GET",
+            "/api/v1/users/nowplayinguser/nowplaying",
+            Some(&api_key),
+            &serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let response: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(response["now_playing"]["artist"], "Portishead");
+    assert_eq!(response["now_playing"]["track"], "Roads");
+
+    let db = app_state.db.lock().unwrap();
+    let user = users::find_user_by_name(&db, "nowplayinguser").unwrap();
+    assert_eq!(listens::listen_count(&db, &user.id).unwrap(), 0);
+    let (row_count, artist, ttl_secs): (i64, String, i64) = db
+        .query_row(
+            "SELECT COUNT(*), MAX(artist), MAX(expires_at - started_at)
+             FROM nowplaying WHERE user_id = ?1",
+            [&user.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(row_count, 1);
+    assert_eq!(artist, "Portishead");
+    assert_eq!(ttl_secs, 300);
+}
+
+#[tokio::test]
 async fn openapi_document_is_served() {
     let app = router(state());
     let (status, body) = call(
@@ -605,6 +743,14 @@ async fn openapi_document_is_served() {
     let doc: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(doc["openapi"], "3.1.0");
     assert!(doc["paths"]["/api/v1/users/{name}/api-keys"].is_object());
+    assert!(doc["paths"]["/api/v1/users/{name}/nowplaying"]["post"].is_object());
+    assert_eq!(
+        doc["components"]["schemas"]["NowPlayingBody"]["properties"]["expires_in"]["type"],
+        serde_json::json!(["integer", "null"])
+    );
+    assert!(!doc["components"]["schemas"]["NowPlayingBody"]["required"]
+        .as_array()
+        .is_some_and(|required| required.contains(&serde_json::json!("expires_in"))));
     assert_eq!(
         doc["components"]["securitySchemes"]["apiKeyAuth"]["name"],
         "X-API-Key"
@@ -1456,4 +1602,104 @@ async fn account_privacy_password_deletion_and_admin_controls() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn taste_comparison_uses_coverage_rating_and_preserves_overlap_metrics() {
+    let app_state = state();
+    let (caller, other, token) = {
+        let db = app_state.lock_db().unwrap();
+        let caller = users::create_user(
+            &db,
+            "compare-caller",
+            "Compare Caller",
+            "password123",
+            "user",
+        )
+        .unwrap();
+        let other =
+            users::create_user(&db, "compare-other", "Compare Other", "password123", "user")
+                .unwrap();
+        let token = users::mint_pat(&db, &caller.id, "compare test", "read").unwrap();
+
+        for index in 0..25 {
+            let artist = format!("Shared Artist {index}");
+            for user_id in [&caller.id, &other.id] {
+                let play_count = if index == 0 {
+                    10
+                } else if index == 1 && user_id == &caller.id {
+                    3
+                } else if index == 1 {
+                    100
+                } else {
+                    2
+                };
+                for play in 0..play_count {
+                    listens::insert_listen(
+                        &db,
+                        &listens::ListenInsert {
+                            user_id: user_id.clone(),
+                            listened_at: 1_800_000_000 + index * 200 + play,
+                            raw_artist: artist.clone(),
+                            raw_track: format!("Shared Track {index}-{play}"),
+                            raw_album: None,
+                            raw_album_artist: None,
+                            duration_ms: None,
+                            source: "test".into(),
+                            client: None,
+                            additional: "{}".into(),
+                            visibility: 0,
+                        },
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        for index in 0..55 {
+            for (user_id, prefix) in [(&caller.id, "Caller-only"), (&other.id, "Other-only")] {
+                listens::insert_listen(
+                    &db,
+                    &listens::ListenInsert {
+                        user_id: user_id.clone(),
+                        listened_at: 1_800_000_100 + index,
+                        raw_artist: format!("{prefix} Artist {index}"),
+                        raw_track: format!("{prefix} Track {index}"),
+                        raw_album: None,
+                        raw_album_artist: None,
+                        duration_ms: None,
+                        source: "test".into(),
+                        client: None,
+                        additional: "{}".into(),
+                        visibility: 0,
+                    },
+                )
+                .unwrap();
+            }
+        }
+        (caller, other, token)
+    };
+    let app = router(app_state);
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri(format!(
+                "/api/v1/users/{}/compare?with={}",
+                caller.username, other.username
+            ))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let comparison: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(comparison["shared_count"], 25);
+    assert_eq!(comparison["shared_artists"].as_array().unwrap().len(), 20);
+    assert_eq!(comparison["shared_artists"][0]["artist"], "Shared Artist 0");
+    assert!((comparison["score"].as_f64().unwrap() - 18.5).abs() < 0.01);
+    assert!((comparison["compatibility_score"].as_f64().unwrap() - 50.0).abs() < 0.01);
+    assert!((comparison["coverage_score"].as_f64().unwrap() - 31.3).abs() < 0.01);
+    assert_eq!(comparison["rating"], "Super");
 }

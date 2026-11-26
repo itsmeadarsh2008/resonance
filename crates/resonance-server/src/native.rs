@@ -20,6 +20,9 @@ use utoipa::{IntoParams, ToSchema};
 use crate::errors::{ApiError, ProblemDetails};
 use crate::state::AppState;
 
+const DEFAULT_NOW_PLAYING_TTL_SECS: i64 = 180;
+const MAX_NOW_PLAYING_TTL_SECS: i64 = 86_400;
+
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get("authorization")?
@@ -792,6 +795,88 @@ pub async fn now_playing_native(
     Json(serde_json::json!({ "now_playing": np.map(|(a, t, al)| {
         serde_json::json!({ "artist": a, "track": t, "album": al,
             "started_at": started_at }) }) }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct NowPlayingBody {
+    pub artist: String,
+    pub track: String,
+    pub album: Option<String>,
+    /// Optional lifetime in seconds. Defaults to 60; valid range is 1–86400.
+    #[serde(default)]
+    pub expires_in: Option<i64>,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/users/{name}/nowplaying",
+    tag = "listens",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username")),
+    request_body = NowPlayingBody,
+    responses(
+        (status = 200, description = "Now-playing state updated", body = serde_json::Value),
+        (status = 400, description = "Artist and track are required; expires_in must be between 1 and 86400 seconds", body = ProblemDetails),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 403, description = "Not your account or missing scrobble scope", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
+pub async fn set_now_playing_native(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<NowPlayingBody>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "scrobble") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    if let Err(e) = self_only(&caller, &user.id) {
+        return e;
+    }
+    if body.artist.trim().is_empty() || body.track.trim().is_empty() {
+        return ApiError::BadRequest("artist and track are required".into())
+            .into_problem_response();
+    }
+    let expires_in = body.expires_in.unwrap_or(DEFAULT_NOW_PLAYING_TTL_SECS);
+    if !(1..=MAX_NOW_PLAYING_TTL_SECS).contains(&expires_in) {
+        return ApiError::BadRequest("expires_in must be between 1 and 86400 seconds".into())
+            .into_problem_response();
+    }
+    let (artist, track, album) = crate::hygiene::apply_user_rules(
+        &db,
+        &user.id,
+        &body.artist,
+        &body.track,
+        body.album.as_deref(),
+    );
+    if let Err(error) =
+        listens::set_nowplaying(&db, &user.id, &artist, &track, album.as_deref(), expires_in)
+    {
+        return ApiError::from(error).into_problem_response();
+    }
+    let started_at = match listens::nowplaying_started_at(&db, &user.id) {
+        Ok(started_at) => started_at,
+        Err(error) => return ApiError::from(error).into_problem_response(),
+    };
+    state.hub.publish(
+        format!("nowplaying:{}", user.id),
+        format!("{artist} - {track}"),
+    );
+    Json(serde_json::json!({ "now_playing": {
+        "artist": artist, "track": track, "album": album,
+        "started_at": started_at
+    }}))
     .into_response()
 }
 
@@ -2383,8 +2468,87 @@ pub struct CompareQuery {
     pub with: Option<String>,
 }
 
-/// Taste compatibility between two users (SPEC §10.2): Jaccard similarity
-/// over artist sets plus the shared artists ranked by combined plays.
+const COMPATIBILITY_TOP_ARTISTS: usize = 50;
+const MIN_ARTISTS_FOR_COMPATIBILITY: usize = 5;
+
+fn top_artist_set(artists: &HashMap<String, (String, i64)>) -> HashSet<String> {
+    let mut ranked = artists
+        .iter()
+        .map(|(name, (_, plays))| (name, *plays))
+        .collect::<Vec<_>>();
+    ranked.sort_by(|(left_name, left_plays), (right_name, right_plays)| {
+        right_plays
+            .cmp(left_plays)
+            .then_with(|| left_name.cmp(right_name))
+    });
+    ranked
+        .into_iter()
+        .take(COMPATIBILITY_TOP_ARTISTS)
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+fn artist_coverage_score(shared_count: usize, mine_count: usize, theirs_count: usize) -> f64 {
+    let smaller_library = mine_count.min(theirs_count);
+    if smaller_library == 0 {
+        return 0.0;
+    }
+    (shared_count as f64 / smaller_library as f64 * 100.0 * 10.0).round() / 10.0
+}
+
+fn compatibility_rating(score: f64, has_enough_data: bool) -> &'static str {
+    if !has_enough_data {
+        return "Not enough data";
+    }
+    if score >= 40.0 {
+        "Ultra"
+    } else if score >= 25.0 {
+        "Super"
+    } else if score >= 15.0 {
+        "Very High"
+    } else if score >= 10.0 {
+        "High"
+    } else if score >= 5.0 {
+        "Moderate"
+    } else if score >= 2.0 {
+        "Low"
+    } else {
+        "Very Low"
+    }
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::{artist_coverage_score, compatibility_rating};
+
+    #[test]
+    fn compatibility_ratings_cover_all_tiers_and_insufficient_data() {
+        for (score, expected) in [
+            (0.0, "Very Low"),
+            (2.0, "Low"),
+            (5.0, "Moderate"),
+            (10.0, "High"),
+            (15.0, "Very High"),
+            (25.0, "Super"),
+            (40.0, "Ultra"),
+        ] {
+            assert_eq!(compatibility_rating(score, true), expected);
+        }
+        assert_eq!(compatibility_rating(100.0, false), "Not enough data");
+    }
+
+    #[test]
+    fn coverage_normalizes_for_different_artist_library_sizes() {
+        let score = artist_coverage_score(91, 522, 1_782);
+
+        assert_eq!(score, 17.4);
+        assert_eq!(compatibility_rating(score, true), "Very High");
+        assert_eq!(artist_coverage_score(91, 1_782, 522), score);
+        assert_eq!(artist_coverage_score(0, 0, 0), 0.0);
+    }
+}
+
+/// Return full-library overlap, top-50 overlap, and normalized artist coverage.
 #[utoipa::path(
     get,
     path = "/api/v1/users/{name}/compare",
@@ -2392,7 +2556,7 @@ pub struct CompareQuery {
     security(("bearerAuth" = []), ("apiKeyAuth" = [])),
     params(("name" = String, Path, description = "Username"), CompareQuery),
     responses(
-        (status = 200, description = "Compatibility score and shared artists", body = serde_json::Value),
+        (status = 200, description = "Full-library overlap, top-50 overlap, and smaller-library artist coverage estimate", body = serde_json::Value),
         (status = 400, description = "Missing ?with=", body = ProblemDetails),
         (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
         (status = 403, description = "Not your account", body = ProblemDetails),
@@ -2474,21 +2638,46 @@ pub async fn compare_taste(
                 .map(|(_, b)| serde_json::json!({"artist": raw, "plays_user": a, "plays_other": b}))
         })
         .collect();
-    shared.sort_by_key(|s| {
-        std::cmp::Reverse(
-            s["plays_user"].as_i64().unwrap_or(0) + s["plays_other"].as_i64().unwrap_or(0),
-        )
+    shared.sort_by(|left, right| {
+        let left_mutual = left["plays_user"]
+            .as_i64()
+            .unwrap_or(0)
+            .min(left["plays_other"].as_i64().unwrap_or(0));
+        let right_mutual = right["plays_user"]
+            .as_i64()
+            .unwrap_or(0)
+            .min(right["plays_other"].as_i64().unwrap_or(0));
+        right_mutual
+            .cmp(&left_mutual)
+            .then_with(|| left["artist"].as_str().cmp(&right["artist"].as_str()))
     });
-    shared.truncate(20);
-    let union = mine.len() + theirs.len() - shared.len();
-    let score = if union == 0 {
+    let shared_count = shared.len();
+    let full_union_size = mine.len() + theirs.len() - shared_count;
+    let score = if full_union_size == 0 {
         0.0
     } else {
-        (shared.len() as f64 / union as f64 * 100.0 * 10.0).round() / 10.0
+        (shared_count as f64 / full_union_size as f64 * 100.0 * 10.0).round() / 10.0
     };
+    let mine_top = top_artist_set(&mine);
+    let theirs_top = top_artist_set(&theirs);
+    let top_union_size = mine_top.len() + theirs_top.len();
+    let compatibility_score = if top_union_size == 0 {
+        0.0
+    } else {
+        (mine_top.intersection(&theirs_top).count() as f64 * 200.0 / top_union_size as f64 * 10.0)
+            .round()
+            / 10.0
+    };
+    let coverage_score = artist_coverage_score(shared_count, mine.len(), theirs.len());
+    let has_enough_data = mine.len() >= MIN_ARTISTS_FOR_COMPATIBILITY
+        && theirs.len() >= MIN_ARTISTS_FOR_COMPATIBILITY;
+    let rating = compatibility_rating(coverage_score, has_enough_data);
+    shared.truncate(20);
     Json(serde_json::json!({
         "user": user.username, "other": other.username,
-        "score": score, "shared_count": shared.len(),
+        "score": score, "compatibility_score": compatibility_score,
+        "coverage_score": coverage_score, "rating": rating,
+        "shared_count": shared_count,
         "artists_user": mine.len(), "artists_other": theirs.len(),
         "shared_artists": shared,
     }))

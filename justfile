@@ -78,6 +78,21 @@ rebuild-stats user="":
 deliver-once:
     cargo run -q -p resonance -- admin deliver-once --db {{db}}
 
+# Set a temporary now-playing track using RESONANCE_TEST_API_KEY from .env.
+# Run with: just --dotenv-path .env test-now-playing
+@test-now-playing:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    : "${RESONANCE_TEST_API_KEY:?Set RESONANCE_TEST_API_KEY in .env}"
+    api_key="$RESONANCE_TEST_API_KEY"
+    unset RESONANCE_TEST_API_KEY
+    curl --fail-with-body --silent --show-error \
+        -X POST "{{api_url}}/api/v1/users/knucklehead/nowplaying" \
+        --config <(printf 'header = "Authorization: Bearer %s"\n' "$api_key") \
+        -H "Content-Type: application/json" \
+        --data '{"artist":"Dua Lipa","track":"Houdini"}'
+    printf '\n'
+
 # ---- demo seed (needs the backend running) --------------------------------
 
 # Create a demo user and scrobble a few tracks (idempotent).

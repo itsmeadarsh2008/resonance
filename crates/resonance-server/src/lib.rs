@@ -113,7 +113,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/users/{name}/nowplaying",
-            get(native::now_playing_native),
+            get(native::now_playing_native).post(native::set_now_playing_native),
         )
         .route("/api/v1/search", get(native::search_native))
         .route("/api/v1/users/{name}/stats/{kind}", get(native::user_stats))

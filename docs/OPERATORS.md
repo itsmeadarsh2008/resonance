@@ -33,6 +33,17 @@ curl -s /api/v1/users/<u>/api-keys -H "Authorization: Bearer <PAT>"
 curl -s -X DELETE /api/v1/users/<u>/api-keys/<id> -H "Authorization: Bearer <PAT>"
 ```
 
+API keys with the `scrobble` scope can set a temporary now-playing track.
+It defaults to a three-minute expiry; pass `expires_in` in seconds to override it
+(1–86400 seconds):
+
+```sh
+curl -X POST /api/v1/users/<u>/nowplaying \
+  -H "Authorization: Bearer <SCROBBLE_API_KEY>" \
+  -H "Content-Type: application/json" \
+  -d '{"artist":"Dua Lipa","track":"Houdini","expires_in":300}'
+```
+
 ## Backups
 
 SQLite file + nothing else:
