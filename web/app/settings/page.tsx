@@ -43,8 +43,11 @@ interface LoginSession {
 
 interface MetadataProvider {
   id: string;
+  name?: string;
   enabled: boolean;
+  configured?: boolean;
   internal_only: boolean;
+  custom?: boolean;
 }
 
 type Visibility = "public" | "followers" | "friends" | "private";
@@ -509,6 +512,29 @@ export default function SettingsPage() {
     }
   }
 
+  async function toggleProvider(target: MetadataProvider) {
+    if (!session) return;
+    setProviderBusy(true);
+    setProviderNote(null);
+    setProviderError(null);
+    try {
+      await api(`/api/v1/metadata/providers/${encodeURIComponent(target.id)}`, session.token, {
+        method: "POST",
+        body: JSON.stringify({ enabled: !target.enabled }),
+      });
+      setProviderNote(
+        `${target.enabled ? "Disabled" : "Enabled"} ${
+          PROVIDER_LABELS[target.id] ?? target.name ?? target.id
+        }.`,
+      );
+      metadataProviders.reload();
+    } catch (err) {
+      setProviderError(err instanceof Error ? err.message : "Could not update the provider.");
+    } finally {
+      setProviderBusy(false);
+    }
+  }
+
   function resetProviderOrder() {
     const byId = new Map(providerOrder.map((p) => [p.id, p]));
     const next = DEFAULT_PROVIDER_ORDER.map(
@@ -867,8 +893,8 @@ export default function SettingsPage() {
         <CardHeader>
           <CardTitle>Metadata priority</CardTitle>
           <CardDescription>
-            Order in which metadata providers are queried and preferred when resolving tracks.
-            Higher-ranked providers win ties.
+            Enable or disable providers, then order the ones in use. Higher-ranked providers win
+            ties when resolving tracks.
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-3 text-sm">
@@ -880,7 +906,7 @@ export default function SettingsPage() {
               >
                 <div className="flex min-w-0 items-center gap-2">
                   <span className="w-5 text-xs font-mono text-muted-foreground">{index + 1}.</span>
-                  <span className="font-medium">{PROVIDER_LABELS[p.id] ?? p.id}</span>
+                  <span className="font-medium">{PROVIDER_LABELS[p.id] ?? p.name ?? p.id}</span>
                   <span className="font-mono text-xs text-muted-foreground">({p.id})</span>
                   <span className="text-xs text-muted-foreground">
                     · {p.enabled ? "enabled" : "disabled"}
@@ -889,11 +915,20 @@ export default function SettingsPage() {
                 <div className="flex shrink-0 items-center gap-1">
                   <Button
                     type="button"
+                    variant={p.enabled ? "outline" : "default"}
+                    size="sm"
+                    disabled={providerBusy}
+                    onClick={() => void toggleProvider(p)}
+                  >
+                    {p.enabled ? "Disable" : "Enable"}
+                  </Button>
+                  <Button
+                    type="button"
                     variant="outline"
                     size="sm"
                     disabled={index === 0 || providerBusy}
                     onClick={() => moveProvider(index, -1)}
-                    aria-label={`Move ${PROVIDER_LABELS[p.id] ?? p.id} up`}
+                    aria-label={`Move ${PROVIDER_LABELS[p.id] ?? p.name ?? p.id} up`}
                   >
                     Up
                   </Button>
@@ -903,7 +938,7 @@ export default function SettingsPage() {
                     size="sm"
                     disabled={index === providerOrder.length - 1 || providerBusy}
                     onClick={() => moveProvider(index, 1)}
-                    aria-label={`Move ${PROVIDER_LABELS[p.id] ?? p.id} down`}
+                    aria-label={`Move ${PROVIDER_LABELS[p.id] ?? p.name ?? p.id} down`}
                   >
                     Down
                   </Button>

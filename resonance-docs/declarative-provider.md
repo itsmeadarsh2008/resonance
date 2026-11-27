@@ -1,13 +1,42 @@
 # Declarative metadata provider
 
 Resonance includes a YAML-based REST response mapper in
-`crates/resonance-plugin/src/declarative.rs`. It is a library component and is
-not automatically discovered from a plugin directory or `plugin.toml`.
+`crates/resonance-plugin/src/declarative.rs`. Operators can register a manifest
+at runtime through the admin API; the server stores it in `plugin_installs` and
+adds it to the metadata provider chain. No rebuild or restart is required.
+
+## Registering a provider
+
+`POST /api/v1/metadata/providers` with an administrator credential:
+
+```json
+{
+  "id": "acme",
+  "name": "Acme Music",
+  "manifest": "permissions:\n  network:\n    - api.acme.invalid\nendpoints:\n  search_recording:\n    ..."
+}
+```
+
+The `id` must be unique, start with a lowercase letter or digit, and contain
+only lowercase letters, digits, `.`, `-`, or `_`. Built-in provider ids are
+reserved. The server assigns this registry id to every candidate, so the
+`id` field inside the YAML is optional and informational.
+
+Saving an existing custom id replaces its manifest. Use
+`POST /api/v1/metadata/providers/{id}` with `{"enabled": false}` to disable it
+without deleting the manifest, or `DELETE /api/v1/metadata/providers/{id}` to
+remove it. Custom providers participate in
+`PUT /api/v1/metadata/providers/priority` like built-ins.
+
+The manifest is validated before it is stored: it must parse, contain a
+`search_recording` endpoint, and declare at least one host in
+`permissions.network`.
 
 ## Current YAML shape
 
 ```yaml
 id: community.metadata.example
+attribution: Data from Example
 permissions:
   network:
     - api.example.invalid
@@ -37,6 +66,7 @@ requires a `search_recording` endpoint. During search, the current implementatio
    `permissions.network`.
 4. Reads JSON and maps the `items` path into candidates.
 5. Returns at most 10 candidates with a non-empty `title`.
+6. Copies `attribution` onto every candidate, when present.
 
 Paths use a small subset of JSONPath: `$.a.b` for a field and `$.results[*]`
 for an array of items. Mapped fields are `title`, `artist`, `album`,
@@ -61,7 +91,8 @@ This is an early mapper, not a complete secure plugin runtime:
 - The host allow-list is a check in this mapper, not an OS-level network
   sandbox. Do not use it as proof that arbitrary plugin code cannot make other
   network requests.
-- YAML is not currently installed or run by the server's provider chain.
+- There is no per-provider circuit breaker in the declarative mapper yet; a
+  failing endpoint simply returns no candidates and the chain continues.
 
 When improving this path, add tests for URL encoding, hostname parsing,
 unexpected statuses, oversized responses, missing fields, and malformed JSON.

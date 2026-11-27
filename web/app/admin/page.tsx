@@ -7,10 +7,12 @@ import { api } from "@/lib/api";
 import { formatNumber } from "@/lib/format";
 import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/use-api";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 
 interface AdminAccount {
   id: string;
@@ -22,6 +24,32 @@ interface AdminAccount {
   is_current: boolean;
 }
 
+interface ProviderInfo {
+  id: string;
+  name: string;
+  enabled: boolean;
+  configured: boolean;
+  internal_only: boolean;
+  custom: boolean;
+  manifest?: string;
+}
+
+const DEFAULT_CUSTOM_MANIFEST = `permissions:
+  network:
+    - api.example.invalid
+endpoints:
+  search_recording:
+    request:
+      method: GET
+      url: "https://api.example.invalid/search?artist={{artist}}&track={{track}}&limit={{limit}}"
+    map:
+      items: "$.results[*]"
+      fields:
+        title: "$.title"
+        artist: "$.artist.name"
+        album: "$.album.title"
+`;
+
 export default function AdminPage() {
   const { session } = useAuth();
   const router = useRouter();
@@ -32,6 +60,15 @@ export default function AdminPage() {
   const [savingProvider, setSavingProvider] = useState(false);
   const [providerMessage, setProviderMessage] = useState<string | null>(null);
   const [providerError, setProviderError] = useState<string | null>(null);
+  const [providerBusyId, setProviderBusyId] = useState<string | null>(null);
+  const [providerActionNote, setProviderActionNote] = useState<string | null>(null);
+  const [providerActionError, setProviderActionError] = useState<string | null>(null);
+  const [customId, setCustomId] = useState("");
+  const [customName, setCustomName] = useState("");
+  const [customManifest, setCustomManifest] = useState(DEFAULT_CUSTOM_MANIFEST);
+  const [customBusy, setCustomBusy] = useState(false);
+  const [customNote, setCustomNote] = useState<string | null>(null);
+  const [customError, setCustomError] = useState<string | null>(null);
   const [user, setUser] = useState("");
   const [accountActionId, setAccountActionId] = useState<string | null>(null);
   const [accountError, setAccountError] = useState<string | null>(null);
@@ -40,7 +77,7 @@ export default function AdminPage() {
     if (session === null) router.replace("/login");
   }, [session, router]);
 
-  const providers = useApi<{ providers: { id: string; enabled: boolean; internal_only: boolean }[] }>(
+  const providers = useApi<{ providers: ProviderInfo[] }>(
     session ? "/api/v1/metadata/providers" : null,
   );
   const dlq = useApi<{ items: { id: string; destination_id: string; last_error: string }[] }>(
@@ -84,22 +121,85 @@ export default function AdminPage() {
     }
   }
 
-  async function disableProvider() {
-    setProviderMessage(null);
-    setProviderError(null);
-    setSavingProvider(true);
+  async function toggleProvider(target: ProviderInfo) {
+    setProviderActionNote(null);
+    setProviderActionError(null);
+    setProviderBusyId(target.id);
     try {
-      await api(`/api/v1/metadata/providers/${provider.trim()}`, session!.token, {
+      await api(`/api/v1/metadata/providers/${encodeURIComponent(target.id)}`, session!.token, {
         method: "POST",
-        body: JSON.stringify({ enabled: false }),
+        body: JSON.stringify({ enabled: !target.enabled }),
       });
-      setProviderMessage(`Disabled ${provider.trim()}.`);
+      setProviderActionNote(
+        `${target.enabled ? "Disabled" : "Enabled"} ${target.name || target.id}.`,
+      );
       providers.reload();
     } catch (cause) {
-      setProviderError(cause instanceof Error ? cause.message : "Could not disable provider.");
+      setProviderActionError(
+        cause instanceof Error ? cause.message : "Could not update the provider.",
+      );
     } finally {
-      setSavingProvider(false);
+      setProviderBusyId(null);
     }
+  }
+
+  async function saveCustomProvider() {
+    setCustomNote(null);
+    setCustomError(null);
+    const id = customId.trim();
+    if (!id) {
+      setCustomError("Provider ID is required.");
+      return;
+    }
+    setCustomBusy(true);
+    try {
+      await api("/api/v1/metadata/providers", session!.token, {
+        method: "POST",
+        body: JSON.stringify({
+          id,
+          name: customName.trim() || undefined,
+          manifest: customManifest,
+        }),
+      });
+      setCustomNote(`Saved ${id}.`);
+      setCustomId("");
+      setCustomName("");
+      setCustomManifest(DEFAULT_CUSTOM_MANIFEST);
+      providers.reload();
+    } catch (cause) {
+      setCustomError(
+        cause instanceof Error ? cause.message : "Could not save the custom provider.",
+      );
+    } finally {
+      setCustomBusy(false);
+    }
+  }
+
+  async function deleteCustomProvider(id: string) {
+    setProviderActionNote(null);
+    setProviderActionError(null);
+    setProviderBusyId(id);
+    try {
+      await api(`/api/v1/metadata/providers/${encodeURIComponent(id)}`, session!.token, {
+        method: "DELETE",
+      });
+      setProviderActionNote(`Deleted ${id}.`);
+      providers.reload();
+    } catch (cause) {
+      setProviderActionError(
+        cause instanceof Error ? cause.message : "Could not delete the provider.",
+      );
+    } finally {
+      setProviderBusyId(null);
+    }
+  }
+
+  function editCustomProvider(target: ProviderInfo) {
+    setCustomId(target.id);
+    setCustomName(target.name === target.id ? "" : target.name);
+    setCustomManifest(target.manifest ?? DEFAULT_CUSTOM_MANIFEST);
+    setCustomNote(null);
+    setCustomError(null);
   }
 
   async function replay() {
@@ -188,6 +288,138 @@ export default function AdminPage() {
       </Card>
       <Card>
         <CardHeader>
+          <CardTitle>Metadata providers</CardTitle>
+          <CardDescription>
+            Enable or disable providers in the resolution chain. Custom providers are declarative
+            YAML mappers; Resonance only fetches hosts listed in{" "}
+            <code>permissions.network</code>.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-4 text-sm">
+          <div className="flex flex-col gap-1.5">
+            {providers.data?.providers.map((p) => (
+              <div
+                key={p.id}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-border px-3 py-2"
+              >
+                <div className="min-w-0">
+                  <p className="flex flex-wrap items-center gap-2 font-medium">
+                    <span>{p.name && p.name !== p.id ? p.name : p.id}</span>
+                    <span className="font-mono text-xs text-muted-foreground">({p.id})</span>
+                    {p.custom && <Badge variant="secondary">custom</Badge>}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    {p.enabled ? "enabled" : p.configured ? "disabled" : "needs configuration"}
+                    {p.internal_only ? " · internal-only" : ""}
+                  </p>
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  {p.custom && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={providerBusyId !== null}
+                      onClick={() => editCustomProvider(p)}
+                    >
+                      Edit
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant={p.enabled ? "outline" : "default"}
+                    disabled={providerBusyId !== null}
+                    onClick={() => void toggleProvider(p)}
+                  >
+                    {providerBusyId === p.id ? "Saving…" : p.enabled ? "Disable" : "Enable"}
+                  </Button>
+                  {p.custom && (
+                    <Button
+                      size="sm"
+                      variant="destructive"
+                      disabled={providerBusyId !== null}
+                      onClick={() => void deleteCustomProvider(p.id)}
+                    >
+                      Delete
+                    </Button>
+                  )}
+                </div>
+              </div>
+            ))}
+            {providers.loading && <p className="text-xs text-muted-foreground">Loading providers…</p>}
+            {providers.error && (
+              <p className="text-xs text-muted-foreground">
+                Provider management requires an administrator account.
+              </p>
+            )}
+          </div>
+          {providerActionError && (
+            <p role="alert" className="text-xs text-destructive">
+              {providerActionError}
+            </p>
+          )}
+          {providerActionNote && (
+            <p role="status" className="text-xs text-muted-foreground">
+              {providerActionNote}
+            </p>
+          )}
+
+          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
+            <div>
+              <p className="font-medium">Add or update a custom provider</p>
+              <p className="text-xs text-muted-foreground">
+                Paste a declarative YAML manifest. Saving with an existing ID replaces its manifest.
+              </p>
+            </div>
+            <FieldGroup className="grid gap-2 sm:grid-cols-2">
+              <Field>
+                <FieldLabel htmlFor="custom-provider-id">ID</FieldLabel>
+                <Input
+                  id="custom-provider-id"
+                  value={customId}
+                  onChange={(e) => setCustomId(e.target.value)}
+                  placeholder="acme"
+                />
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="custom-provider-name">Name</FieldLabel>
+                <Input
+                  id="custom-provider-name"
+                  value={customName}
+                  onChange={(e) => setCustomName(e.target.value)}
+                  placeholder="Acme Music"
+                />
+              </Field>
+            </FieldGroup>
+            <Field>
+              <FieldLabel htmlFor="custom-provider-manifest">Manifest (YAML)</FieldLabel>
+              <Textarea
+                id="custom-provider-manifest"
+                className="min-h-56 font-mono text-xs"
+                spellCheck={false}
+                value={customManifest}
+                onChange={(e) => setCustomManifest(e.target.value)}
+              />
+            </Field>
+            <div className="flex justify-end">
+              <Button disabled={customBusy} onClick={() => void saveCustomProvider()}>
+                {customBusy ? "Saving…" : "Save provider"}
+              </Button>
+            </div>
+            {customError && (
+              <p role="alert" className="text-xs text-destructive">
+                {customError}
+              </p>
+            )}
+            {customNote && (
+              <p role="status" className="text-xs text-muted-foreground">
+                {customNote}
+              </p>
+            )}
+          </div>
+        </CardContent>
+      </Card>
+      <Card>
+        <CardHeader>
           <CardTitle>TIDAL API</CardTitle>
           <CardDescription>
             Add your TIDAL developer application credentials to enable ISRC lookups for tracks in
@@ -209,15 +441,6 @@ export default function AdminPage() {
             and refresh token. The refresh token is used for TIDAL&apos;s catalog routes.
             Credentials are stored in this instance&apos;s database; protect access to that file.
           </p>
-          {providers.data?.providers.map((p) => (
-            <div key={p.id} className="flex justify-between">
-              <span className="font-mono">{p.id}</span>
-              <span className="text-muted-foreground">
-                {p.enabled ? "enabled" : "disabled"}
-                {p.internal_only ? " · internal-only" : ""}
-              </span>
-            </div>
-          ))}
           <FieldGroup className="mt-2 grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
             <Field>
               <FieldLabel htmlFor="provider">Provider</FieldLabel>
@@ -247,12 +470,9 @@ export default function AdminPage() {
             </Field>
           </FieldGroup>
           <div className="flex flex-wrap justify-end gap-2">
-              <Button disabled={savingProvider} onClick={() => void saveProvider()}>
-                {savingProvider ? "Saving…" : "Save credentials"}
-              </Button>
-              <Button variant="outline" disabled={savingProvider} onClick={() => void disableProvider()}>
-                Disable
-              </Button>
+            <Button disabled={savingProvider} onClick={() => void saveProvider()}>
+              {savingProvider ? "Saving…" : "Save credentials"}
+            </Button>
           </div>
           {providerError && (
             <p role="alert" className="text-xs text-destructive">

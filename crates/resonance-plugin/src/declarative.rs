@@ -9,11 +9,17 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use serde::Deserialize;
 
-use super::provider::{bounded, http_client, Candidate, MetadataProvider, ProviderError, SearchQuery};
+use super::provider::{
+    bounded, http_client, Candidate, MetadataProvider, ProviderError, SearchQuery,
+};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DeclarativeManifest {
+    /// Optional when the host assigns the registry id (custom providers).
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
+    pub attribution: Option<String>,
     #[serde(default)]
     pub permissions: DeclarativePermissions,
     pub endpoints: HashMap<String, DeclarativeEndpoint>,
@@ -99,13 +105,16 @@ impl DeclarativeProvider {
     pub fn from_manifest(text: &str) -> Result<Self, String> {
         let m: DeclarativeManifest =
             serde_yaml::from_str(text).map_err(|e| format!("bad declarative manifest: {e}"))?;
-        let endpoint = m.endpoints.get("search_recording").ok_or("missing search_recording")?;
+        let endpoint = m
+            .endpoints
+            .get("search_recording")
+            .ok_or("missing search_recording")?;
         let _ = endpoint;
         Ok(Self {
             id: m.id,
             allowed_hosts: m.permissions.network,
             endpoints: m.endpoints,
-            attribution: None,
+            attribution: m.attribution,
             min_interval_ms: 100,
             last_call: std::sync::Mutex::new(None),
         })
@@ -114,8 +123,8 @@ impl DeclarativeProvider {
     fn throttle(&self) {
         if let Ok(mut last) = self.last_call.lock() {
             if let Some(t) = *last {
-                let wait = std::time::Duration::from_millis(self.min_interval_ms)
-                    .checked_sub(t.elapsed());
+                let wait =
+                    std::time::Duration::from_millis(self.min_interval_ms).checked_sub(t.elapsed());
                 if let Some(w) = wait {
                     std::thread::sleep(w);
                 }
@@ -179,11 +188,15 @@ impl MetadataProvider for DeclarativeProvider {
             for (name, spec) in &ep.map.fields {
                 let (path, multiply, scheme) = match spec {
                     FieldSpec::Path(p) => (p.as_str(), None, None),
-                    FieldSpec::Detailed { path, multiply, scheme } => {
-                        (path.as_str(), *multiply, scheme.clone())
-                    }
+                    FieldSpec::Detailed {
+                        path,
+                        multiply,
+                        scheme,
+                    } => (path.as_str(), *multiply, scheme.clone()),
                 };
-                let Some(v) = eval_path(&item, path) else { continue };
+                let Some(v) = eval_path(&item, path) else {
+                    continue;
+                };
                 let s = match &v {
                     serde_json::Value::String(s) => s.clone(),
                     serde_json::Value::Number(n) => n.to_string(),
@@ -195,9 +208,10 @@ impl MetadataProvider for DeclarativeProvider {
                     "album" => album = Some(s),
                     "cover_url" => cover_url = Some(s),
                     "duration_ms" => {
-                        duration_ms = s.parse::<f64>().ok().map(|n| {
-                            (n * multiply.unwrap_or(1.0)) as u64
-                        });
+                        duration_ms = s
+                            .parse::<f64>()
+                            .ok()
+                            .map(|n| (n * multiply.unwrap_or(1.0)) as u64);
                     }
                     "isrc" => {
                         ids.insert("isrc".to_string(), s);
@@ -258,10 +272,7 @@ endpoints:
             ("artist".to_string(), "Slowdive".to_string()),
             ("limit".to_string(), "5".to_string()),
         ]);
-        let url = render_template(
-            &p.endpoints["search_recording"].request.url,
-            &vars,
-        );
+        let url = render_template(&p.endpoints["search_recording"].request.url, &vars);
         assert!(url.contains("Slowdive"), "{url}");
     }
 
@@ -270,9 +281,23 @@ endpoints:
         let v: serde_json::Value =
             serde_json::from_str(r#"{"data": [{"title": "Alison"}]}"#).unwrap();
         assert_eq!(eval_items(&v, "$.data[*]").len(), 1);
-        assert_eq!(
-            eval_path(&v["data"][0], "$.title").unwrap(),
-            "Alison"
-        );
+        assert_eq!(eval_path(&v["data"][0], "$.title").unwrap(), "Alison");
+    }
+
+    #[test]
+    fn manifest_can_omit_id_and_carry_attribution() {
+        let yaml = r#"
+attribution: Data from Example
+permissions: { network: [api.example.invalid] }
+endpoints:
+  search_recording:
+    request: { method: GET, url: "https://api.example.invalid/search" }
+    map:
+      items: "$.results[*]"
+      fields: { title: "$.title" }
+"#;
+        let provider = DeclarativeProvider::from_manifest(yaml).unwrap();
+        assert_eq!(provider.id, "");
+        assert_eq!(provider.attribution.as_deref(), Some("Data from Example"));
     }
 }

@@ -139,14 +139,17 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/metadata/search", get(metadata::metadata_search))
         .route("/api/v1/metadata/lookup", get(metadata::metadata_lookup))
         .route("/api/v1/metadata/artwork", get(metadata::metadata_artwork))
-        .route("/api/v1/metadata/providers", get(metadata::list_providers))
+        .route(
+            "/api/v1/metadata/providers",
+            get(metadata::list_providers).post(metadata::create_custom_provider),
+        )
         .route(
             "/api/v1/metadata/providers/priority",
             post(metadata::set_provider_priority).put(metadata::set_provider_priority),
         )
         .route(
             "/api/v1/metadata/providers/{id}",
-            post(metadata::configure_provider),
+            post(metadata::configure_provider).delete(metadata::delete_custom_provider),
         )
         // Stats widgets: Wrapped for any period (§11.3)
         .route("/api/v1/users/{name}/wrapped", get(native::wrapped))

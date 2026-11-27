@@ -1035,6 +1035,424 @@ async fn tidal_provider_configuration_and_status_lifecycle() {
     );
 }
 
+const CUSTOM_PROVIDER_MANIFEST: &str = r#"
+permissions: { network: [api.example.invalid] }
+endpoints:
+  search_recording:
+    request: { method: GET, url: "https://api.example.invalid/search?artist={{artist}}&track={{track}}&limit={{limit}}" }
+    map:
+      items: "$.results[*]"
+      fields:
+        title: "$.title"
+        artist: "$.artist.name"
+        album: "$.album.title"
+"#;
+
+#[tokio::test]
+async fn metadata_provider_enable_disable_and_custom_registration() {
+    let app = router(state());
+
+    async fn register_and_login(app: &axum::Router, username: &str) -> String {
+        let (status, _) = call(
+            app,
+            json_req(
+                "POST",
+                "/api/v1/users",
+                None,
+                &serde_json::json!({
+                    "username": username,
+                    "password": "password123",
+                    "recommendation_seeds": {"genres": ["ambient", "indie"], "artists": []}
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (_, body) = call(
+            app,
+            json_req(
+                "POST",
+                "/api/v1/session/login",
+                None,
+                &serde_json::json!({"username": username, "password": "password123"}),
+            ),
+        )
+        .await;
+        serde_json::from_slice::<Value>(&body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    let admin_token = register_and_login(&app, "provideradmin").await;
+    let member_token = register_and_login(&app, "providermember").await;
+
+    async fn list(app: &axum::Router, token: &str) -> Vec<Value> {
+        let (status, body) = call(
+            app,
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/metadata/providers")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_slice::<Value>(&body).unwrap()["providers"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    // Public providers start enabled and can be switched off without losing
+    // their (empty) configuration.
+    let providers = list(&app, &admin_token).await;
+    let deezer = providers.iter().find(|p| p["id"] == "deezer").unwrap();
+    assert_eq!(deezer["enabled"], true);
+    assert_eq!(deezer["custom"], false);
+
+    let (status, body) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/metadata/providers/deezer",
+            Some(&admin_token),
+            &serde_json::json!({"enabled": false}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["enabled"],
+        false
+    );
+    let providers = list(&app, &admin_token).await;
+    assert_eq!(
+        providers.iter().find(|p| p["id"] == "deezer").unwrap()["enabled"],
+        false
+    );
+
+    // A disabled provider is dropped from an explicit lookup too.
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/metadata/search?artist=Slowdive&track=Alison&provider=deezer")
+            .header("authorization", format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["candidates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let (status, _) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/metadata/providers/deezer",
+            Some(&admin_token),
+            &serde_json::json!({"enabled": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Only admins may register custom providers.
+    let (status, _) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/metadata/providers",
+            Some(&member_token),
+            &serde_json::json!({
+                "id": "acme",
+                "manifest": CUSTOM_PROVIDER_MANIFEST,
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Reserved/invalid ids and broken manifests are rejected.
+    for body in [
+        serde_json::json!({"id": "Tidal", "manifest": CUSTOM_PROVIDER_MANIFEST}),
+        serde_json::json!({"id": "tidal", "manifest": CUSTOM_PROVIDER_MANIFEST}),
+        serde_json::json!({"id": "acme", "manifest": "id: broken"}),
+        serde_json::json!({"id": "acme", "manifest": "permissions: {}\nendpoints: {search_recording: {request: {method: GET, url: \"https://x.invalid\"}, map: {items: \"$.a[*]\", fields: {title: \"$.t\"}}}}"}),
+    ] {
+        let (status, _) = call(
+            &app,
+            json_req(
+                "POST",
+                "/api/v1/metadata/providers",
+                Some(&admin_token),
+                &body,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    }
+
+    // Register a custom declarative provider.
+    let (status, body) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/metadata/providers",
+            Some(&admin_token),
+            &serde_json::json!({
+                "id": "acme",
+                "name": "Acme Music",
+                "manifest": CUSTOM_PROVIDER_MANIFEST,
+                "enabled": true,
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let created: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(created["id"], "acme");
+    assert_eq!(created["enabled"], true);
+    assert_eq!(created["custom"], true);
+
+    // Admins can read the stored manifest; other users only see the provider.
+    let admin_view = list(&app, &admin_token).await;
+    let acme = admin_view
+        .iter()
+        .find(|p| p["id"] == "acme")
+        .expect("custom provider listed");
+    assert_eq!(acme["name"], "Acme Music");
+    assert_eq!(acme["enabled"], true);
+    assert_eq!(acme["custom"], true);
+    assert_eq!(acme["manifest"], CUSTOM_PROVIDER_MANIFEST);
+    let member_view = list(&app, &member_token).await;
+    let acme_member = member_view.iter().find(|p| p["id"] == "acme").unwrap();
+    assert!(acme_member.get("manifest").is_none());
+
+    // Custom providers participate in the priority order.
+    let (status, body) = call(
+        &app,
+        json_req(
+            "PUT",
+            "/api/v1/metadata/providers/priority",
+            Some(&admin_token),
+            &serde_json::json!({"order": ["acme", "deezer"]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let order: Vec<String> = serde_json::from_slice::<Value>(&body).unwrap()["order"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            "acme",
+            "deezer",
+            "musicbrainz",
+            "tidal",
+            "qobuz",
+            "apple",
+            "itunes"
+        ]
+    );
+
+    // Disabling and deleting custom providers works.
+    let (status, body) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/metadata/providers/acme",
+            Some(&admin_token),
+            &serde_json::json!({"enabled": false}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["enabled"],
+        false
+    );
+
+    // Re-saving the manifest without `enabled` keeps the provider disabled.
+    let (status, body) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/metadata/providers",
+            Some(&admin_token),
+            &serde_json::json!({
+                "id": "acme",
+                "name": "Acme Music",
+                "manifest": CUSTOM_PROVIDER_MANIFEST,
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["enabled"],
+        false
+    );
+
+    let (status, _) = call(
+        &app,
+        json_req(
+            "DELETE",
+            "/api/v1/metadata/providers/deezer",
+            Some(&admin_token),
+            &serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = call(
+        &app,
+        Request::builder()
+            .method("DELETE")
+            .uri("/api/v1/metadata/providers/acme")
+            .header("authorization", format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let providers = list(&app, &admin_token).await;
+    assert!(!providers.iter().any(|p| p["id"] == "acme"));
+
+    let (status, _) = call(
+        &app,
+        Request::builder()
+            .method("DELETE")
+            .uri("/api/v1/metadata/providers/acme")
+            .header("authorization", format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn custom_provider_is_queried_by_metadata_search() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut request = [0_u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let body = r#"{"results":[{"title":"Alison","artist":{"name":"Slowdive"},"album":{"title":"Souvlaki"}}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        }
+    });
+
+    let app = router(state());
+    let (status, _) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/users",
+            None,
+            &serde_json::json!({
+                "username": "customadmin",
+                "password": "password123",
+                "recommendation_seeds": {"genres": ["ambient", "indie"], "artists": []}
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, body) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/session/login",
+            None,
+            &serde_json::json!({"username": "customadmin", "password": "password123"}),
+        ),
+    )
+    .await;
+    let admin_token = serde_json::from_slice::<Value>(&body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let manifest = format!(
+        r#"
+permissions: {{ network: [127.0.0.1] }}
+endpoints:
+  search_recording:
+    request: {{ method: GET, url: "http://127.0.0.1:{}/search?artist={{{{artist}}}}&track={{{{track}}}}&limit={{{{limit}}}}" }}
+    map:
+      items: "$.results[*]"
+      fields:
+        title: "$.title"
+        artist: "$.artist.name"
+        album: "$.album.title"
+"#,
+        addr.port()
+    );
+    let (status, _) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/metadata/providers",
+            Some(&admin_token),
+            &serde_json::json!({
+                "id": "local",
+                "name": "Local fixture",
+                "manifest": manifest,
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/metadata/search?artist=Slowdive&track=Alison&provider=local")
+            .header("authorization", format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let result: Value = serde_json::from_slice(&body).unwrap();
+    let candidates = result["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1, "{result}");
+    assert_eq!(candidates[0]["provider"], "local");
+    assert_eq!(candidates[0]["title"], "Alison");
+    assert_eq!(candidates[0]["artist"], "Slowdive");
+    assert_eq!(candidates[0]["album"], "Souvlaki");
+    assert!(candidates[0]["confidence"].as_f64().unwrap() >= 0.5);
+
+    upstream.abort();
+}
+
 #[tokio::test]
 async fn import_status_reports_progress_only_to_its_owner() {
     let app_state = state();
@@ -1251,11 +1669,9 @@ async fn suspended_users_are_excluded_from_public_search() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        !String::from_utf8(body)
-            .unwrap()
-            .contains("suspended marker")
-    );
+    assert!(!String::from_utf8(body)
+        .unwrap()
+        .contains("suspended marker"));
 
     let (status, body) = call(
         &app,

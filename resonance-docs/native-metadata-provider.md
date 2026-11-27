@@ -57,9 +57,9 @@ This is only a trait skeleton; it does not make the provider discoverable.
 Complete the integration:
 
 1. Add `pub mod providers_example;` to `crates/resonance-plugin/src/lib.rs`.
-2. Add `Box::new(resonance_plugin::providers_example::ExampleProvider)` to
-   `provider_chain` in `crates/resonance-server/src/metadata.rs`, at the
-   intended position. The chain order determines call order.
+2. Add the provider to `provider_by_id` in
+   `crates/resonance-server/src/metadata.rs`, and add its id to
+   `DEFAULT_PROVIDER_ORDER`. The order determines call order.
 3. If configuration or credentials are needed, explicitly read and validate
    them when assembling the chain. Do not assume the manifest parser handles
    runtime configuration.
