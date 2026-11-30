@@ -33,11 +33,7 @@ pub fn api_sig(params: &BTreeMap<String, String>, shared_secret: &str) -> String
 /// Short-circuits on length mismatch (length is not secret); the byte
 /// comparison itself runs in constant time to avoid leaking the expected
 /// value via timing.
-pub fn verify_sig(
-    params: &BTreeMap<String, String>,
-    shared_secret: &str,
-    supplied: &str,
-) -> bool {
+pub fn verify_sig(params: &BTreeMap<String, String>, shared_secret: &str, supplied: &str) -> bool {
     let expected = api_sig(params, shared_secret);
     constant_time_eq(expected.as_bytes(), supplied.as_bytes())
 }
@@ -81,7 +77,9 @@ mod tests {
         // digest by hand to pin the construction order.
         let expected = format!(
             "{:x}",
-            md5::compute("api_keykey123artistChermethodtrack.scrobbletrackBelievesecret".as_bytes())
+            md5::compute(
+                "api_keykey123artistChermethodtrack.scrobbletrackBelievesecret".as_bytes()
+            )
         );
         assert_eq!(api_sig(&params(), "secret"), expected);
     }

@@ -51,7 +51,13 @@ impl InstalledPlugin {
 
     /// Minimum interval between calls, derived from `limits.rps`.
     pub fn min_interval(&self) -> Duration {
-        let rps = self.manifest.limits.as_ref().map(|l| l.rps).unwrap_or(5).max(1);
+        let rps = self
+            .manifest
+            .limits
+            .as_ref()
+            .map(|l| l.rps)
+            .unwrap_or(5)
+            .max(1);
         Duration::from_secs(1) / rps
     }
 

@@ -52,7 +52,10 @@ struct CacheEntry {
 /// "Slowdive / Alison" and "slowdive / alison" share one entry.
 fn cache_key(artist: &str, track: Option<&str>, album: Option<&str>) -> String {
     fn part(s: &str) -> String {
-        s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
     }
     format!(
         "{}|{}|{}",
@@ -121,7 +124,9 @@ async fn deezer_artist_picture(artist: &str) -> Option<Artwork> {
     }
     let q = urlencode(artist.to_string());
     let found: ArtistSearch = super::provider::http_client()
-        .get(format!("https://api.deezer.com/search/artist?q={q}&limit=5"))
+        .get(format!(
+            "https://api.deezer.com/search/artist?q={q}&limit=5"
+        ))
         .send()
         .await
         .ok()?
@@ -172,9 +177,7 @@ async fn track_cover(artist: &str, track: &str, album: Option<&str>) -> (Option<
             })
             .await
         {
-            let hit = hits
-                .into_iter()
-                .find(|c| same_artist(artist, &c.artist));
+            let hit = hits.into_iter().find(|c| same_artist(artist, &c.artist));
             if let Some(c) = hit {
                 if let Some(url) = c.cover_url {
                     return (
@@ -319,7 +322,11 @@ fn primary_artist(artist: &str) -> String {
 fn strip_hyphen_suffix(track: &str) -> Option<String> {
     let (head, _) = track.split_once(" - ")?;
     let head = head.trim_end();
-    if head.is_empty() { None } else { Some(head.to_string()) }
+    if head.is_empty() {
+        None
+    } else {
+        Some(head.to_string())
+    }
 }
 
 /// Shortest query-safe form: paren/bracket suffix off, then " - ..." tag.
@@ -391,13 +398,15 @@ async fn album_cover(artist: &str, album: &str) -> (Option<Artwork>, bool) {
     let exact_hit = |r: &AlbumHit| {
         r.title.as_deref().is_some_and(|t| {
             norm(&strip_edition_suffix(t)) == norm(&want)
-                && r.artist.as_deref().is_some_and(|a| shares_member(artist, a))
+                && r.artist
+                    .as_deref()
+                    .is_some_and(|a| shares_member(artist, a))
         })
     };
     let artist_hit = |r: &AlbumHit| {
-        r.artist.as_deref().is_some_and(|a| {
-            a.to_lowercase().contains(&al) || al.contains(&a.to_lowercase())
-        })
+        r.artist
+            .as_deref()
+            .is_some_and(|a| a.to_lowercase().contains(&al) || al.contains(&a.to_lowercase()))
     };
     let scoped = format!(
         "https://itunes.apple.com/search?term={}&entity=album&attribute=artistTerm&limit=25",
@@ -544,9 +553,7 @@ async fn caa_cover(artist: &str, track: Option<&str>, album: Option<&str>) -> Ca
                 words.join(" ")
             ));
             let (ids, down) = mb_releases_verified(
-                &format!(
-                    "https://musicbrainz.org/ws/2/release?query={q}&fmt=json&limit=5"
-                ),
+                &format!("https://musicbrainz.org/ws/2/release?query={q}&fmt=json&limit=5"),
                 &headliner,
             )
             .await;
@@ -633,9 +640,11 @@ async fn mb_releases_verified(url: &str, headliner: &str) -> (Vec<String>, bool)
                     r.get("artist-credit")
                         .and_then(|c| c.as_array())
                         .is_some_and(|credit| {
-                            credit.iter().filter_map(|a| a.get("name")).filter_map(|n| n.as_str()).any(
-                                |name| same_artist(headliner, name),
-                            )
+                            credit
+                                .iter()
+                                .filter_map(|a| a.get("name"))
+                                .filter_map(|n| n.as_str())
+                                .any(|name| same_artist(headliner, name))
                         })
                 })
                 .filter_map(|r| r.get("id")?.as_str().map(|s| s.to_string()))
@@ -791,7 +800,13 @@ fn tube_hits(body: &serde_json::Value) -> Vec<TubeHit> {
 fn match_words(s: &str) -> Vec<String> {
     norm(s)
         .chars()
-        .map(|c| if c.is_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .map(|c| {
+            if c.is_alphanumeric() || c.is_whitespace() {
+                c
+            } else {
+                ' '
+            }
+        })
         .collect::<String>()
         .split_whitespace()
         .filter(|w| w.len() > 2)
@@ -827,10 +842,7 @@ fn title_matches(query_title: &str, video_title: &str) -> bool {
     if need.is_empty() {
         return false;
     }
-    let hits = need
-        .iter()
-        .filter(|w| vv.iter().any(|x| x == **w))
-        .count();
+    let hits = need.iter().filter(|w| vv.iter().any(|x| x == **w)).count();
     hits * 2 >= need.len()
 }
 
@@ -923,8 +935,19 @@ fn strip_edition_suffix(title: &str) -> String {
 fn soundtrack_stoplist(w: &str) -> bool {
     matches!(
         w,
-        "original" | "soundtrack" | "motion" | "picture" | "ost" | "score" | "film" | "version"
-            | "music" | "the" | "and" | "arc" | "anime"
+        "original"
+            | "soundtrack"
+            | "motion"
+            | "picture"
+            | "ost"
+            | "score"
+            | "film"
+            | "version"
+            | "music"
+            | "the"
+            | "and"
+            | "arc"
+            | "anime"
     )
 }
 
@@ -993,7 +1016,10 @@ pub async fn artwork_for(artist: &str, track: Option<&str>, album: Option<&str>)
         },
         deezer_artist_picture(artist),
     );
-    let result = ArtworkResult { cover_url, artist_image };
+    let result = ArtworkResult {
+        cover_url,
+        artist_image,
+    };
     // Hits cache for a day. Definitive misses cache 30min. A transient
     // outage (MB/CAA down) caches only 60s: long enough to survive one
     // page of tiles, short enough that recovery shows up on its own.
@@ -1033,10 +1059,7 @@ mod artwork_tests {
             short_title("MIDDLE OF THE NIGHT - GTA Online: Arena War Tape"),
             "MIDDLE OF THE NIGHT"
         );
-        assert_eq!(
-            short_title("REACH OUT (From \"eFootball\")"),
-            "REACH OUT"
-        );
+        assert_eq!(short_title("REACH OUT (From \"eFootball\")"), "REACH OUT");
         assert_eq!(short_title("Alison"), "Alison");
     }
 
@@ -1130,7 +1153,10 @@ mod artwork_tests {
             "MIDDLE OF THE NIGHT",
             "Elley Duhé - Middle Of The Night (Official Video)"
         ));
-        assert!(!title_matches("Predator", "Anne-Marie x Aitch - PSYCHO (Official Video)"));
+        assert!(!title_matches(
+            "Predator",
+            "Anne-Marie x Aitch - PSYCHO (Official Video)"
+        ));
         assert!(!title_matches("REACH OUT", "milet「One Touch」MUSIC VIDEO"));
         assert!(!title_matches("", "Anything"));
     }
@@ -1169,9 +1195,15 @@ mod artwork_tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].video_id, "abc123");
         assert_eq!(hits[0].channel, "Slowdive - Topic");
-        assert_eq!(hits[0].thumb, "https://i.ytimg.com/vi/abc123/maxresdefault.jpg");
+        assert_eq!(
+            hits[0].thumb,
+            "https://i.ytimg.com/vi/abc123/maxresdefault.jpg"
+        );
         // Missing thumbnails fall back to the canonical hqdefault URL.
-        assert_eq!(hits[1].thumb, "https://i.ytimg.com/vi/nothumb1/hqdefault.jpg");
+        assert_eq!(
+            hits[1].thumb,
+            "https://i.ytimg.com/vi/nothumb1/hqdefault.jpg"
+        );
     }
 
     #[test]
@@ -1252,10 +1284,7 @@ mod artwork_tests {
             "Predator",
             "Anne-Marie x Aitch - PSYCHO (Official Video)"
         ));
-        assert!(!title_matches(
-            "REACH OUT",
-            "milet「One Touch」MUSIC VIDEO"
-        ));
+        assert!(!title_matches("REACH OUT", "milet「One Touch」MUSIC VIDEO"));
         // A query that is ONLY packaging words falls back to all words.
         assert!(title_matches("OST", "OST"));
         assert!(!title_matches("", "Anything"));

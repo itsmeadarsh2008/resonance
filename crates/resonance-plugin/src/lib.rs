@@ -249,10 +249,7 @@ attribution = "Data from TIDAL"
         assert_eq!(m.plugin.id, "dev.resonance.metadata.tidal");
         assert_eq!(m.plugin.tier, Some(Tier::Wasm));
         assert_eq!(m.provides.len(), 1);
-        assert_eq!(
-            m.provides[0].capability,
-            Capability::MetadataProvider
-        );
+        assert_eq!(m.provides[0].capability, Capability::MetadataProvider);
         assert!(m.allows_host("openapi.tidal.com"));
         assert!(!m.allows_host("evil.example.com"));
         assert!(!m.cache_policy.as_ref().unwrap().store_metadata);

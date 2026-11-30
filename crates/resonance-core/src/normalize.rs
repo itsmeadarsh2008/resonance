@@ -111,7 +111,10 @@ pub fn apply_rules(fields: &mut NormalizableFields, rules: &[Rule]) -> Vec<Strin
         }
         match &rule.action {
             RuleAction::ReplaceMatch { replacement } => {
-                let updated = rule.matcher.replace(&current, replacement.as_str()).to_string();
+                let updated = rule
+                    .matcher
+                    .replace(&current, replacement.as_str())
+                    .to_string();
                 fields.set(rule.field, updated);
                 fired.push(rule.name.clone());
             }
@@ -170,9 +173,14 @@ mod tests {
 
     #[test]
     fn bad_regex_is_an_error() {
-        assert!(Rule::compile("x", RuleField::Track, "(", RuleAction::ReplaceMatch {
-            replacement: String::new()
-        })
+        assert!(Rule::compile(
+            "x",
+            RuleField::Track,
+            "(",
+            RuleAction::ReplaceMatch {
+                replacement: String::new()
+            }
+        )
         .is_err());
     }
 }

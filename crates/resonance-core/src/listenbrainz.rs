@@ -37,10 +37,7 @@ impl ListenType {
     }
 
     /// Validate the timestamp contract for this listen type.
-    pub fn check_timestamp(
-        &self,
-        listened_at: Option<i64>,
-    ) -> Result<(), ListenBrainzError> {
+    pub fn check_timestamp(&self, listened_at: Option<i64>) -> Result<(), ListenBrainzError> {
         match (self, listened_at) {
             (Self::PlayingNow, Some(_)) => Err(ListenBrainzError::PlayingNowHasTimestamp),
             (Self::Single | Self::Import, None) => Err(ListenBrainzError::MissingTimestamp),
