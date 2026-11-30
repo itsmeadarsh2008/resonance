@@ -1,6 +1,7 @@
 "use client";
 
 import { useAuth } from "@/lib/auth";
+import { ArtworkImage } from "@/components/artwork-image";
 import { formatNumber } from "@/lib/format";
 import { useApi } from "@/lib/use-api";
 import { useArtworks } from "@/lib/use-artwork";
@@ -69,12 +70,10 @@ export function Obsessions({ username }: { username: string }) {
             {String(o.rank).padStart(2, "0")}
           </span>
           {art[artKey(o.artist, o.track, o.album)]?.cover ? (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
+            <ArtworkImage
               src={art[artKey(o.artist, o.track, o.album)]!.cover!.url}
               alt=""
-              className="size-11 shrink-0 rounded-md object-cover"
-              loading="lazy"
+              className="size-11 shrink-0 rounded-md"
             />
           ) : (
             <span className="size-11 shrink-0 rounded-md bg-muted" />

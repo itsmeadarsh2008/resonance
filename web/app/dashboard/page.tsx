@@ -9,6 +9,7 @@ import { IconDisc, IconHeart } from "@tabler/icons-react";
 import { api } from "@/lib/api";
 import { formatNumber } from "@/lib/format";
 import { useAlbumAccent } from "@/components/accent";
+import { ArtworkImage } from "@/components/artwork-image";
 import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/use-api";
 import { Button } from "@/components/ui/button";
@@ -139,12 +140,11 @@ function FeatureCard({
   return (
     <div className="relative overflow-hidden rounded-lg border bg-muted">
       {image ? (
-        // eslint-disable-next-line @next/next/no-img-element
-        <img
+        <ArtworkImage
           src={image}
           alt={title}
-          className="aspect-square w-full object-cover"
-          fetchPriority="high"
+          eager
+          className="aspect-square w-full"
         />
       ) : (
         <div className="flex aspect-square w-full items-center justify-center font-mono text-4xl font-bold text-muted-foreground">
@@ -429,12 +429,10 @@ export default function DashboardPage() {
             {wrapped.data?.top_albums.slice(1).map((a, i) => (
               <li key={`${a.artist}-${a.album}`} className="flex items-center gap-3">
                 {art[artKey(a.artist, undefined, a.album)]?.cover ? (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img
+                  <ArtworkImage
                     src={art[artKey(a.artist, undefined, a.album)]!.cover!.url}
                     alt=""
-                    className="size-10 shrink-0 rounded-md object-cover"
-                    loading="lazy"
+                    className="size-10 shrink-0 rounded-md"
                   />
                 ) : (
                   <span className="flex size-10 shrink-0 items-center justify-center rounded-md bg-muted font-mono text-[10px] text-muted-foreground">
@@ -471,12 +469,10 @@ export default function DashboardPage() {
                   {String(i + 1).padStart(2, "0")}
                 </span>
                 {art[artKey(t.artist, t.track)]?.cover ? (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img
+                  <ArtworkImage
                     src={art[artKey(t.artist, t.track)]!.cover!.url}
                     alt=""
-                    className="size-11 shrink-0 rounded-md object-cover"
-                    loading="lazy"
+                    className="size-11 shrink-0 rounded-md"
                   />
                 ) : (
                   <span className="size-11 shrink-0 rounded-md bg-muted" />
@@ -520,12 +516,11 @@ export default function DashboardPage() {
                 <li className="flex min-w-0 items-center gap-3 rounded-lg border border-primary/25 bg-primary/5 p-2.5">
                   <span aria-hidden="true" className="w-1 self-stretch rounded-full bg-primary" />
                   {featuredCover ? (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img
+                    <ArtworkImage
                       src={featuredCover}
                       alt=""
-                      className="size-11 shrink-0 rounded-md object-cover"
-                      fetchPriority="high"
+                      eager
+                      className="size-11 shrink-0 rounded-md"
                     />
                   ) : (
                     <span className="grid size-11 shrink-0 place-items-center rounded-md bg-muted">
@@ -566,12 +561,10 @@ export default function DashboardPage() {
               {visibleRecentItems.map((l) => (
                 <li key={l.id} className="flex min-w-0 items-center gap-3">
                   {art[artKey(l.artist, l.track, l.album)]?.cover ? (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img
+                    <ArtworkImage
                       src={art[artKey(l.artist, l.track, l.album)]!.cover!.url}
                       alt=""
-                      className="size-10 shrink-0 rounded-md object-cover"
-                      loading="lazy"
+                      className="size-10 shrink-0 rounded-md"
                     />
                   ) : (
                     <span className="size-10 shrink-0 rounded-md bg-muted" />

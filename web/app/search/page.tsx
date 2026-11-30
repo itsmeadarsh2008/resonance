@@ -7,6 +7,7 @@ import { IconSearch } from "@tabler/icons-react";
 import { api } from "@/lib/api";
 import { formatNumber } from "@/lib/format";
 import { useAuth } from "@/lib/auth";
+import { ArtworkImage } from "@/components/artwork-image";
 import { TrackText } from "@/components/track-text";
 import { useArtworks } from "@/lib/use-artwork";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -241,12 +242,10 @@ export default function SearchPage() {
                 {results.map((r, i) => (
                   <div key={`${r.artist}-${r.track}-${i}`} className="flex min-w-0 items-center gap-3 px-2 py-3">
                     {art[artKey(r.artist, r.track, r.album)]?.cover ? (
-                      // eslint-disable-next-line @next/next/no-img-element
-                      <img
+                      <ArtworkImage
                         src={art[artKey(r.artist, r.track, r.album)]!.cover!.url}
                         alt=""
-                        className="size-11 shrink-0 rounded-lg object-cover"
-                        loading="lazy"
+                        className="size-11 shrink-0 rounded-lg"
                       />
                     ) : (
                       <span className="size-11 shrink-0 rounded-lg bg-muted" />
@@ -320,12 +319,10 @@ export default function SearchPage() {
                     {meta.candidates.map((c, i) => (
                       <div key={`${c.provider}-${i}`} className="flex min-w-0 items-center gap-3 px-2 py-3 text-sm">
                         {c.cover_url ? (
-                          // eslint-disable-next-line @next/next/no-img-element
-                          <img
+                          <ArtworkImage
                             src={c.cover_url}
                             alt=""
-                            className="size-12 shrink-0 rounded-lg object-cover"
-                            loading="lazy"
+                            className="size-12 shrink-0 rounded-lg"
                           />
                         ) : (
                           <span className="size-12 shrink-0 rounded-lg bg-muted" />

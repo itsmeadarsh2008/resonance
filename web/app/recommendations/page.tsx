@@ -7,6 +7,7 @@ import { useEffect, useState } from "react";
 import { IconRefresh, IconSparkles } from "@tabler/icons-react";
 
 import { useAuth } from "@/lib/auth";
+import { ArtworkImage } from "@/components/artwork-image";
 import { TrackText } from "@/components/track-text";
 import { TrackDetails } from "@/components/track-details";
 import { API_BASE, problemDetail } from "@/lib/api";
@@ -267,12 +268,10 @@ export default function RecommendationsPage() {
                         {String(offset + i + 1).padStart(2, "0")}
                       </span>
                       {art[artKey(r.artist, r.track)]?.cover ? (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img
+                        <ArtworkImage
                           src={art[artKey(r.artist, r.track)]!.cover!.url}
                           alt=""
-                          className="size-10 shrink-0 rounded-md object-cover"
-                          loading="lazy"
+                          className="size-10 shrink-0 rounded-md"
                         />
                       ) : (
                         <span className="size-10 shrink-0 rounded-md bg-muted" />

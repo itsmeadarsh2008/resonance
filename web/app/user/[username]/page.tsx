@@ -7,6 +7,7 @@ import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import { formatNumber } from "@/lib/format";
 import { useAlbumAccent } from "@/components/accent";
+import { ArtworkImage } from "@/components/artwork-image";
 import { NowPlayingCard } from "@/components/now-playing-card";
 import { useAuth } from "@/lib/auth";
 import type { ListenItem } from "@/lib/api";
@@ -323,12 +324,10 @@ export default function ProfilePage() {
                     {String(i + 1).padStart(2, "0")}
                   </span>
                   {art[artKey(t.artist, t.track)]?.cover ? (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img
+                    <ArtworkImage
                       src={art[artKey(t.artist, t.track)]!.cover!.url}
                       alt=""
-                      className="size-11 shrink-0 rounded-md object-cover"
-                      loading="lazy"
+                      className="size-11 shrink-0 rounded-md"
                     />
                   ) : (
                     <span className="size-11 shrink-0 rounded-md bg-muted" />
@@ -356,12 +355,10 @@ export default function ProfilePage() {
             {recent.data?.items.map((l) => (
               <li key={l.id} className="flex items-center gap-3">
                 {art[artKey(l.artist, l.track, l.album)]?.cover ? (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img
+                  <ArtworkImage
                     src={art[artKey(l.artist, l.track, l.album)]!.cover!.url}
                     alt=""
-                    className="size-10 shrink-0 rounded-md object-cover"
-                    loading="lazy"
+                    className="size-10 shrink-0 rounded-md"
                   />
                 ) : (
                   <span className="size-10 shrink-0 rounded-md bg-muted" />

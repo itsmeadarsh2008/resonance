@@ -6,6 +6,7 @@ import { IconHeart, IconHistory, IconTrash } from "@tabler/icons-react";
 
 import { api, type ListenItem } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { ArtworkImage } from "@/components/artwork-image";
 import { TrackText } from "@/components/track-text";
 import { TrackDetails } from "@/components/track-details";
 import { useApi } from "@/lib/use-api";
@@ -182,12 +183,10 @@ export default function HistoryPage() {
                           token={session.token}
                         >
                           {art[artKey(l.artist, l.track, l.album)]?.cover ? (
-                            // eslint-disable-next-line @next/next/no-img-element
-                            <img
+                            <ArtworkImage
                               src={art[artKey(l.artist, l.track, l.album)]!.cover!.url}
                               alt=""
-                              className="size-11 shrink-0 rounded-md object-cover"
-                              loading="lazy"
+                              className="size-11 shrink-0 rounded-md"
                             />
                           ) : (
                             <span className="size-11 shrink-0 rounded-md bg-muted" />

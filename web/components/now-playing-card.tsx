@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 
 import { IconDisc } from "@tabler/icons-react";
 
+import { ArtworkImage } from "@/components/artwork-image";
 import { Card, CardContent } from "@/components/ui/card";
 import { Visualiser } from "@/components/visualiser";
 
@@ -29,47 +30,24 @@ export function NowPlayingCard({
   const isNowPlaying = state === "now-playing";
 
   return (
-    <Card className="relative overflow-hidden border-border/70">
-      {/* Backdrop: blurred cover wash, or an accent wash without art. */}
-      {cover ? (
-        <>
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src={cover}
-            alt=""
-            aria-hidden="true"
-            className="absolute inset-0 size-full scale-110 object-cover opacity-40 blur-2xl"
-          />
-          <div
-            aria-hidden="true"
-            className="absolute inset-0 bg-gradient-to-r from-background via-background/80 to-background/40"
-          />
-        </>
-      ) : (
-        <div
-          aria-hidden="true"
-          className="absolute inset-0 bg-gradient-to-r from-primary/15 via-primary/5 to-transparent"
-        />
-      )}
-
+    <Card className="border-border/70 bg-card shadow-sm">
       <CardContent
-        className={`relative flex items-center ${
+        className={`flex items-center ${
           compact ? "gap-3 p-3 sm:gap-3 sm:p-3" : "gap-4 p-4 sm:gap-5 sm:p-5"
         }`}
       >
-        {/* Artwork with a live glow while playing. */}
+        {/* Artwork with a soft accent ring while playing. */}
         <div
-          className={`relative shrink-0 overflow-hidden rounded-2xl bg-muted ring-1 ring-white/20 ${
-            isNowPlaying ? "shadow-[0_0_36px_-8px_var(--primary)]" : "shadow-md ring-border/70"
+          className={`relative shrink-0 overflow-hidden rounded-2xl bg-muted ring-1 ${
+            isNowPlaying ? "shadow-[0_0_28px_-10px_var(--primary)] ring-primary/40" : "ring-border"
           } ${compact ? "size-14 sm:size-16" : "size-20 sm:size-24"}`}
         >
           {cover ? (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
+            <ArtworkImage
               src={cover}
               alt=""
-              className="size-full object-cover"
-              fetchPriority="high"
+              eager
+              className="size-full rounded-2xl"
             />
           ) : (
             <div aria-hidden="true" className="grid size-full place-items-center">
@@ -79,16 +57,19 @@ export function NowPlayingCard({
               />
             </div>
           )}
+          {isNowPlaying && (
+            <span className="absolute bottom-1.5 left-1.5 flex items-center gap-1 rounded-full bg-primary px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-primary-foreground shadow">
+              <span className="relative flex size-1.5" aria-hidden="true">
+                <span className="absolute inline-flex size-full animate-ping rounded-full bg-current opacity-75" />
+                <span className="relative inline-flex size-1.5 rounded-full bg-current" />
+              </span>
+              Live
+            </span>
+          )}
         </div>
 
         <div className="min-w-0 flex-1">
-          <p className="mb-1.5 flex items-center gap-2">
-            {isNowPlaying && (
-              <span className="relative flex size-2 shrink-0" aria-hidden="true">
-                <span className="absolute inline-flex size-full animate-ping rounded-full bg-primary opacity-70" />
-                <span className="relative inline-flex size-2 rounded-full bg-primary" />
-              </span>
-            )}
+          <p className="mb-1 flex items-center gap-2">
             <span
               className={`text-[11px] font-semibold uppercase tracking-[0.16em] ${
                 isNowPlaying ? "text-primary" : "text-muted-foreground"
