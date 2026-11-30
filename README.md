@@ -1,9 +1,16 @@
 # resonance
 
+[![Discord](https://img.shields.io/badge/Discord-Join%20the%20server-5865F2?logo=discord&logoColor=white)](https://discord.gg/eEtpb2pzCM)
+
 Your last music scrobbler. A self-hostable, plugin-based listening-history
 platform: a drop-in server for existing scrobbling clients (Last.fm,
 Libre.fm/GNU FM, ListenBrainz), written in Rust. Full specification lives in
 [references/SPEC.md](references/SPEC.md).
+
+## Community
+
+Questions, self-hosting help, and development chat: join the
+[Resonance Discord Server](https://discord.gg/eEtpb2pzCM).
 
 ## Run it
 
