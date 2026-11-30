@@ -7,7 +7,6 @@ use chrono::{Datelike, TimeZone, Timelike, Utc};
 use resonance_db::recommendations::{self, Seeds, Track};
 use resonance_plugin::{providers_public::Deezer, Candidate};
 use resonance_recommender as audra;
-use rusqlite::params;
 
 use crate::{embeddings, errors::ApiError, state::AppState, typesafe};
 
@@ -153,195 +152,232 @@ fn embedding_text(artist: &str, title: &str, genres: &[String], tags: &[String])
     }
 }
 
-fn read_context(state: &AppState, user_id: &str) -> Result<UserContext, ApiError> {
-    let db = state.lock_db()?;
-    let count = listens::listen_count(&db, user_id).unwrap_or(0).max(0) as u64;
-    let session_track_count = db
-        .query_row(
-            "SELECT COUNT(*) FROM listens WHERE user_id = ?1 AND listened_at >= ?2",
-            params![user_id, Utc::now().timestamp() - 30 * 60],
-            |row| row.get::<_, u64>(0),
-        )
-        .unwrap_or(0);
-    let seeds = recommendations::get_seeds(&db, user_id).unwrap_or_default();
-    let mut history_stmt = db
-        .prepare(
-            "SELECT l.raw_artist, l.raw_track, COUNT(*) AS plays, MAX(l.listened_at),
-                EXISTS(SELECT 1 FROM loves v WHERE v.user_id = l.user_id
-                       AND lower(trim(v.artist)) = lower(trim(l.raw_artist))
-                       AND lower(trim(v.track)) = lower(trim(l.raw_track))) AS loved,
+async fn read_context(state: &AppState, user_id: &str) -> Result<UserContext, ApiError> {
+    use resonance_db::recommendations::TrackUpsert;
+    let db = &state.db;
+    let count = listens::listen_count(db, user_id).await.unwrap_or(0).max(0) as u64;
+    let session_track_count: u64 = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM listens WHERE user_id = $1 AND listened_at >= $2",
+    )
+    .bind(user_id)
+    .bind(Utc::now().timestamp() - 30 * 60)
+    .fetch_one(db.pool())
+    .await
+    .unwrap_or(0)
+    .max(0) as u64;
+    let seeds = recommendations::get_seeds(db, user_id)
+        .await
+        .unwrap_or_default();
+    // One grouped pass (plan §9: no per-item round trips).
+    let raw_history: Vec<(String, String, i64, i64, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT l.raw_artist, l.raw_track, COUNT(*), MAX(l.listened_at),
+                MAX(CASE WHEN v.user_id IS NOT NULL THEN 1 ELSE 0 END),
                 MAX(l.duration_ms)
-         FROM listens l WHERE l.user_id = ?1
+         FROM listens l LEFT JOIN loves v ON v.user_id = l.user_id
+               AND lower(trim(v.artist)) = lower(trim(l.raw_artist))
+               AND lower(trim(v.track)) = lower(trim(l.raw_track))
+         WHERE l.user_id = $1
          GROUP BY lower(trim(l.raw_artist)), lower(trim(l.raw_track))
          ORDER BY MAX(l.listened_at) DESC LIMIT 500",
-        )
-        .map_err(|_| ApiError::Internal)?;
-    let raw_history = history_stmt
-        .query_map(params![user_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, u64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, bool>(4)?,
-                row.get::<_, Option<i64>>(5)?,
-            ))
+    )
+    .bind(user_id)
+    .fetch_all(db.pool())
+    .await
+    .map_err(|_| ApiError::Internal)?;
+
+    // Batch catalog upsert + batch catalog/embedding read.
+    let batch: Vec<TrackUpsert> = raw_history
+        .iter()
+        .map(|(artist, title, _, _, _, duration_ms)| TrackUpsert {
+            artist,
+            title,
+            album: None,
+            duration_ms: *duration_ms,
+            genres: &[],
+            tags: &[],
+            release_year: None,
+            metadata_source: None,
         })
-        .map_err(|_| ApiError::Internal)?
-        .filter_map(Result::ok)
-        .collect::<Vec<_>>();
-    drop(history_stmt);
+        .collect();
+    recommendations::upsert_tracks_batch(db, &batch).await.ok();
+    let keys: Vec<String> = raw_history
+        .iter()
+        .map(|(artist, title, _, _, _, _)| key(artist, title))
+        .collect();
+    let catalog = recommendations::get_tracks_batch(db, &keys, embeddings::MODEL)
+        .await
+        .unwrap_or_default();
+    // All of the user's tags in one pass, grouped by entity (plan §9).
+    let tag_rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT entity_type, entity_artist, entity_name, tag FROM user_tags
+         WHERE user_id = $1 AND (entity_type = 'track' OR entity_type = 'artist')",
+    )
+    .bind(user_id)
+    .fetch_all(db.pool())
+    .await
+    .unwrap_or_default();
+    let mut user_tags: HashMap<String, Vec<String>> = HashMap::new();
+    for (entity_type, entity_artist, entity_name, tag) in tag_rows {
+        let entry_key = if entity_type == "track" {
+            format!(
+                "t\x1f{}\x1f{}",
+                entity_artist.trim().to_lowercase(),
+                entity_name.trim().to_lowercase()
+            )
+        } else {
+            format!("a\x1f{}", entity_name.trim().to_lowercase())
+        };
+        user_tags.entry(entry_key).or_default().push(tag);
+    }
 
     let mut history = Vec::with_capacity(raw_history.len());
     let mut played_keys = HashSet::new();
     let mut artist_plays: HashMap<String, u64> = HashMap::new();
-    for (artist, title, plays, last_played, loved, duration_ms) in raw_history {
+    for (artist, title, plays, last_played, loved, _) in raw_history {
         let track_key = key(&artist, &title);
         played_keys.insert(track_key.clone());
-        *artist_plays.entry(normalize(&artist)).or_default() += plays;
-        let _ = recommendations::upsert_track(
-            &db,
-            &artist,
-            &title,
-            None,
-            duration_ms,
-            &[],
-            &[],
-            None,
-            None,
-        );
-        let catalog = recommendations::get_track(&db, &track_key, embeddings::MODEL)
-            .ok()
-            .flatten();
-        let tags = track_tags(&db, user_id, &artist, &title);
+        *artist_plays.entry(normalize(&artist)).or_default() += plays as u64;
+        let catalog_track = catalog.get(&track_key);
+        let fallback_tags = user_tags
+            .get(&format!(
+                "t\x1f{}\x1f{}",
+                artist.trim().to_lowercase(),
+                title.trim().to_lowercase()
+            ))
+            .cloned()
+            .unwrap_or_default();
         history.push(History {
             artist,
             title,
-            plays,
+            plays: plays as u64,
             last_played,
-            loved,
-            tags: catalog.as_ref().map(|t| t.tags.clone()).unwrap_or(tags),
-            genres: catalog
-                .as_ref()
-                .map(|t| t.genres.clone())
-                .unwrap_or_default(),
-            release_year: catalog.as_ref().and_then(|t| t.release_year),
-            embedding: catalog.and_then(|t| t.embedding),
+            loved: loved != 0,
+            tags: catalog_track
+                .map(|t| t.tags.clone())
+                .filter(|tags| !tags.is_empty())
+                .unwrap_or(fallback_tags),
+            genres: catalog_track.map(|t| t.genres.clone()).unwrap_or_default(),
+            release_year: catalog_track.and_then(|t| t.release_year),
+            embedding: catalog_track.and_then(|t| t.embedding.clone()),
         });
     }
-    let mut top_artists_stmt = db
-        .prepare(
-            "SELECT raw_artist FROM listens WHERE user_id = ?1
+    let top_artists: Vec<String> = sqlx::query_scalar(
+        "SELECT raw_artist FROM listens WHERE user_id = $1
          GROUP BY lower(trim(raw_artist)) ORDER BY COUNT(*) DESC LIMIT 3",
-        )
-        .map_err(|_| ApiError::Internal)?;
-    let top_artists = top_artists_stmt
-        .query_map(params![user_id], |r| r.get::<_, String>(0))
-        .map_err(|_| ApiError::Internal)?
-        .filter_map(Result::ok)
-        .collect::<Vec<_>>();
-    drop(top_artists_stmt);
+    )
+    .bind(user_id)
+    .fetch_all(db.pool())
+    .await
+    .unwrap_or_default();
 
     let mut picks = Vec::new();
     let mut source = "community";
-    let mut candidate_stmt = db
-        .prepare(
-            "SELECT l.raw_artist, l.raw_track, COUNT(*) AS plays,
+    let rows: Vec<(String, String, i64, Option<i64>, i64)> = sqlx::query_as(
+        "SELECT l.raw_artist, l.raw_track, COUNT(*) AS plays,
                 MAX(l.duration_ms), MIN(l.listened_at)
          FROM listens l
-         WHERE l.user_id != ?1
+         WHERE l.user_id != $1
            AND l.visibility = 0
            AND NOT EXISTS (
-               SELECT 1 FROM listens mine WHERE mine.user_id = ?1
+               SELECT 1 FROM listens mine WHERE mine.user_id = $1
                  AND lower(trim(mine.raw_artist)) = lower(trim(l.raw_artist))
                  AND lower(trim(mine.raw_track)) = lower(trim(l.raw_track))
            )
          GROUP BY lower(trim(l.raw_artist)), lower(trim(l.raw_track))
-         ORDER BY plays DESC, l.raw_artist COLLATE NOCASE, l.raw_track COLLATE NOCASE
+         ORDER BY plays DESC, lower(l.raw_artist), lower(l.raw_track)
          LIMIT 500",
-        )
-        .map_err(|_| ApiError::Internal)?;
-    let rows = candidate_stmt
-        .query_map(params![user_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, u64>(2)?,
-                r.get::<_, Option<i64>>(3)?,
-                r.get::<_, i64>(4)?,
-            ))
+    )
+    .bind(user_id)
+    .fetch_all(db.pool())
+    .await
+    .map_err(|_| ApiError::Internal)?;
+    // Batch the candidate catalog writes + reads (plan §9).
+    let candidate_batch: Vec<TrackUpsert> = rows
+        .iter()
+        .map(|(artist, title, _, duration, _)| TrackUpsert {
+            artist,
+            title,
+            album: None,
+            duration_ms: *duration,
+            genres: &[],
+            tags: &[],
+            release_year: None,
+            metadata_source: None,
         })
-        .map_err(|_| ApiError::Internal)?
-        .filter_map(Result::ok)
-        .collect::<Vec<_>>();
-    drop(candidate_stmt);
-    for (artist, title, global_plays, duration, first_seen) in rows {
-        let track_key = recommendations::upsert_track(
-            &db,
-            &artist,
-            &title,
-            None,
-            duration,
-            &[],
-            &[],
-            None,
-            None,
-        )
-        .map_err(|_| ApiError::Internal)?;
-        if let Some(track) = recommendations::get_track(&db, &track_key, embeddings::MODEL)
-            .map_err(|_| ApiError::Internal)?
-        {
+        .collect();
+    recommendations::upsert_tracks_batch(db, &candidate_batch)
+        .await
+        .ok();
+    let candidate_keys: Vec<String> = rows
+        .iter()
+        .map(|(artist, title, _, _, _)| key(artist, title))
+        .collect();
+    let candidate_tracks =
+        recommendations::get_tracks_batch(db, &candidate_keys, embeddings::MODEL)
+            .await
+            .unwrap_or_default();
+    for (artist, title, global_plays, _, first_seen) in rows {
+        let track_key = key(&artist, &title);
+        if let Some(track) = candidate_tracks.get(&track_key) {
             picks.push(Pick {
                 track: Track {
                     first_seen_at: first_seen.min(track.first_seen_at),
-                    ..track
+                    ..track.clone()
                 },
-                global_plays,
+                global_plays: global_plays as u64,
             });
         }
     }
     if !seeds.genres.is_empty() {
-        let mut genre_stmt = db
-            .prepare(
-                "SELECT t.track_key, COUNT(l.id) AS global_plays
+        let mut genre_keys = HashMap::new();
+        for genre in seeds.genres.iter().take(5) {
+            let rows: Vec<(String, i64)> = sqlx::query_as(
+                "SELECT t.track_key, CAST(COUNT(l.id) AS BIGINT) AS global_plays
                  FROM recommendation_tracks t
                  LEFT JOIN listens l
                    ON lower(trim(l.raw_artist)) = lower(trim(t.artist))
                    AND lower(trim(l.raw_track)) = lower(trim(t.title))
                    AND l.visibility = 0
-                 WHERE lower(t.genres_json) LIKE '%' || lower(?1) || '%'
-                    OR lower(t.tags_json) LIKE '%' || lower(?1) || '%'
+                 WHERE lower(t.genres_json) LIKE '%' || lower($1) || '%'
+                    OR lower(t.tags_json) LIKE '%' || lower($1) || '%'
                  GROUP BY t.track_key
                  HAVING COUNT(l.id) > 0
                  ORDER BY global_plays DESC, t.first_seen_at DESC
                  LIMIT 100",
             )
-            .map_err(|_| ApiError::Internal)?;
-        let mut genre_keys = HashMap::new();
-        for genre in seeds.genres.iter().take(5) {
-            if let Ok(rows) = genre_stmt.query_map(params![genre], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
-            }) {
-                for (track_key, plays) in rows.flatten() {
-                    genre_keys
-                        .entry(track_key)
-                        .and_modify(|current: &mut u64| *current = (*current).max(plays))
-                        .or_insert(plays);
-                }
+            .bind(genre)
+            .fetch_all(db.pool())
+            .await
+            .unwrap_or_default();
+            for (track_key, plays) in rows {
+                genre_keys
+                    .entry(track_key)
+                    .and_modify(|current: &mut u64| *current = (*current).max(plays as u64))
+                    .or_insert(plays as u64);
             }
         }
-        drop(genre_stmt);
+        // Batch the genre-pick catalog reads (plan §9).
+        let genre_pick_keys: Vec<String> = genre_keys
+            .keys()
+            .filter(|track_key| {
+                !played_keys.contains(*track_key)
+                    && !picks.iter().any(|pick| &pick.track.key == *track_key)
+            })
+            .cloned()
+            .collect();
+        let genre_tracks =
+            recommendations::get_tracks_batch(db, &genre_pick_keys, embeddings::MODEL)
+                .await
+                .unwrap_or_default();
         for (track_key, global_plays) in genre_keys {
             if played_keys.contains(&track_key)
                 || picks.iter().any(|pick| pick.track.key == track_key)
             {
                 continue;
             }
-            if let Some(track) = recommendations::get_track(&db, &track_key, embeddings::MODEL)
-                .map_err(|_| ApiError::Internal)?
-            {
+            if let Some(track) = genre_tracks.get(&track_key) {
                 picks.push(Pick {
-                    track,
+                    track: track.clone(),
                     global_plays,
                 });
             }
@@ -356,33 +392,34 @@ fn read_context(state: &AppState, user_id: &str) -> Result<UserContext, ApiError
     }
     let max_artist_plays = artist_plays.values().copied().max().unwrap_or(0);
     let mut collaborative_scores = HashMap::new();
-    let mut collaborative_stmt = db.prepare(
+    // Portable: the unit separator arrives as a bound parameter (plan §5.4).
+    let collab_rows: Vec<(String, f64)> = sqlx::query_as(
         "WITH my_tracks AS (
-             SELECT DISTINCT lower(trim(raw_artist)) || char(31) || lower(trim(raw_track)) AS track_key
-             FROM listens WHERE user_id = ?1 AND visibility = 0
+             SELECT DISTINCT lower(trim(raw_artist)) || $2 || lower(trim(raw_track)) AS track_key
+             FROM listens WHERE user_id = $1 AND visibility = 0
          ),
          my_count AS (SELECT COUNT(*) AS n FROM my_tracks),
          neighbor_stats AS (
              SELECT l.user_id,
-                    COUNT(DISTINCT lower(trim(l.raw_artist)) || char(31) || lower(trim(l.raw_track))) AS total,
+                    COUNT(DISTINCT lower(trim(l.raw_artist)) || $2 || lower(trim(l.raw_track))) AS total,
                     COUNT(DISTINCT CASE WHEN m.track_key IS NOT NULL
-                        THEN lower(trim(l.raw_artist)) || char(31) || lower(trim(l.raw_track)) END) AS overlap
+                        THEN lower(trim(l.raw_artist)) || $2 || lower(trim(l.raw_track)) END) AS overlap
              FROM listens l
              LEFT JOIN my_tracks m ON m.track_key =
-                 lower(trim(l.raw_artist)) || char(31) || lower(trim(l.raw_track))
-              WHERE l.user_id != ?1 AND l.visibility = 0
+                 lower(trim(l.raw_artist)) || $2 || lower(trim(l.raw_track))
+              WHERE l.user_id != $1 AND l.visibility = 0
              GROUP BY l.user_id HAVING overlap > 0
              ORDER BY overlap DESC LIMIT 50
          ),
          neighbor_track_plays AS (
              SELECT l.user_id,
-                    lower(trim(l.raw_artist)) || char(31) || lower(trim(l.raw_track)) AS track_key,
+                    lower(trim(l.raw_artist)) || $2 || lower(trim(l.raw_track)) AS track_key,
                     COUNT(*) AS plays
              FROM listens l
              JOIN neighbor_stats n ON n.user_id = l.user_id
               WHERE l.visibility = 0 AND NOT EXISTS (
                  SELECT 1 FROM my_tracks m WHERE m.track_key =
-                     lower(trim(l.raw_artist)) || char(31) || lower(trim(l.raw_track))
+                     lower(trim(l.raw_artist)) || $2 || lower(trim(l.raw_track))
              )
              GROUP BY l.user_id, lower(trim(l.raw_artist)), lower(trim(l.raw_track))
          )
@@ -392,15 +429,12 @@ fn read_context(state: &AppState, user_id: &str) -> Result<UserContext, ApiError
          JOIN neighbor_stats n ON n.user_id = p.user_id
          CROSS JOIN my_count
          GROUP BY p.track_key",
-    ).map_err(|_| ApiError::Internal)?;
-    let collab_rows = collaborative_stmt
-        .query_map(params![user_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
-        })
-        .map_err(|_| ApiError::Internal)?
-        .filter_map(Result::ok)
-        .collect::<Vec<_>>();
-    drop(collaborative_stmt);
+    )
+    .bind(user_id)
+    .bind("\u{1f}")
+    .fetch_all(db.pool())
+    .await
+    .unwrap_or_default();
     for (track_key, score) in collab_rows {
         collaborative_scores.insert(track_key, score);
     }
@@ -422,29 +456,15 @@ fn read_context(state: &AppState, user_id: &str) -> Result<UserContext, ApiError
         collaborative_scores,
         max_collaborative_score,
         taste_profile: recommendations::get_profile_embedding(
-            &db,
+            db,
             user_id,
             embeddings::MODEL,
             count as i64,
         )
+        .await
         .ok()
         .flatten(),
     })
-}
-
-fn track_tags(db: &rusqlite::Connection, user_id: &str, artist: &str, title: &str) -> Vec<String> {
-    let mut stmt = match db.prepare(
-        "SELECT tag FROM user_tags WHERE user_id = ?1 AND
-         ((entity_type = 'track' AND lower(trim(entity_artist)) = lower(trim(?2))
-                               AND lower(trim(entity_name)) = lower(trim(?3)))
-          OR (entity_type = 'artist' AND lower(trim(entity_name)) = lower(trim(?2))))",
-    ) {
-        Ok(stmt) => stmt,
-        Err(_) => return Vec::new(),
-    };
-    stmt.query_map(params![user_id, artist, title], |r| r.get::<_, String>(0))
-        .map(|rows| rows.filter_map(Result::ok).collect())
-        .unwrap_or_default()
 }
 
 async fn add_deezer_candidates(state: &AppState, context: &mut UserContext) {
@@ -483,25 +503,29 @@ async fn add_deezer_candidates(state: &AppState, context: &mut UserContext) {
         }
         return;
     }
-    let Ok(db) = state.lock_db() else {
-        return;
-    };
-    for (track_key, item) in found {
-        let genres = item.genres.clone();
-        let _ = recommendations::upsert_track(
-            &db,
-            &item.artist,
-            &item.title,
-            item.album.as_deref(),
-            item.duration_ms.map(|d| d as i64),
-            &genres,
-            &[],
-            item.release_year,
-            Some("deezer"),
-        );
-        if let Ok(Some(track)) = recommendations::get_track(&db, &track_key, embeddings::MODEL) {
+    let db = &state.db;
+    let batch: Vec<resonance_db::recommendations::TrackUpsert> = found
+        .values()
+        .map(|item| resonance_db::recommendations::TrackUpsert {
+            artist: &item.artist,
+            title: &item.title,
+            album: item.album.as_deref(),
+            duration_ms: item.duration_ms.map(|d| d as i64),
+            genres: &item.genres,
+            tags: &[],
+            release_year: item.release_year,
+            metadata_source: Some("deezer"),
+        })
+        .collect();
+    recommendations::upsert_tracks_batch(db, &batch).await.ok();
+    let found_keys: Vec<String> = found.keys().cloned().collect();
+    let found_tracks = recommendations::get_tracks_batch(db, &found_keys, embeddings::MODEL)
+        .await
+        .unwrap_or_default();
+    for (track_key, _item) in found {
+        if let Some(track) = found_tracks.get(&track_key) {
             context.picks.push(Pick {
-                track,
+                track: track.clone(),
                 global_plays: 0,
             });
         }
@@ -552,10 +576,9 @@ async fn fill_embeddings(state: &AppState, context: &mut UserContext) {
                 .map(|((track_key, _), vector)| (track_key.clone(), vector)),
         );
     }
-    if let Ok(db) = state.lock_db() {
-        for (track_key, vector) in &generated {
-            let _ = recommendations::set_embedding(&db, track_key, embeddings::MODEL, vector);
-        }
+    let db = &state.db;
+    for (track_key, vector) in &generated {
+        let _ = recommendations::set_embedding(db, track_key, embeddings::MODEL, vector).await;
     }
     for item in &mut context.history {
         if item.embedding.is_none() {
@@ -654,7 +677,7 @@ async fn judge_candidates(
             .cmp(&left.global_plays)
             .then_with(|| left.track.key.cmp(&right.track.key))
     });
-    shortlist.truncate(requested_limit.max(10).min(40));
+    shortlist.truncate(requested_limit.clamp(10, 40));
 
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
     let mut tasks = tokio::task::JoinSet::new();
@@ -1015,16 +1038,18 @@ where
     let limit = limit.clamp(1, 100);
     let offset = offset.min(500usize.saturating_sub(limit));
     let cached = {
-        let db = state.lock_db()?;
+        let db = &state.db;
         let now = Utc::now().timestamp();
-        let cached_json: Option<String> = db
-            .query_row(
-                "SELECT response_json FROM recommendation_cache
-                 WHERE user_id = ?1 AND expires_at > ?2",
-                params![user_id, now],
-                |row| row.get(0),
-            )
-            .ok();
+        let cached_json: Option<String> = sqlx::query_scalar(
+            "SELECT response_json FROM recommendation_cache
+             WHERE user_id = $1 AND expires_at > $2",
+        )
+        .bind(user_id)
+        .bind(now)
+        .fetch_optional(db.pool())
+        .await
+        .ok()
+        .flatten();
         cached_json
             .and_then(|value| serde_json::from_str::<RecommendationSnapshot>(&value).ok())
             .filter(|snapshot| snapshot.version == 1)
@@ -1037,7 +1062,7 @@ where
         emit_in_chunks(page.clone(), "final", &mut stream_started, &mut emit);
         return Ok(page);
     }
-    let mut context = read_context(state, user_id)?;
+    let mut context = read_context(state, user_id).await?;
     let mut provisional_sent = false;
     let mut stream_started = false;
     if context.picks.len() >= 20 {
@@ -1086,14 +1111,15 @@ where
     if context.taste_profile.is_none() {
         context.taste_profile = weighted_centroid(&context.history);
         if let Some(profile) = context.taste_profile.as_ref() {
-            if let Ok(db) = state.lock_db() {
+            {
                 let _ = recommendations::set_profile_embedding(
-                    &db,
+                    &state.db,
                     &context.user_id,
                     embeddings::MODEL,
                     profile,
                     context.scrobble_count as i64,
-                );
+                )
+                .await;
             }
         }
     }
@@ -1116,16 +1142,20 @@ where
         version: 1,
         recommendations,
     }) {
-        if let Ok(db) = state.lock_db() {
+        {
             let now = Utc::now().timestamp();
-            let _ = db.execute(
+            let _ = sqlx::query(
                 "INSERT INTO recommendation_cache (user_id, response_json, expires_at)
-                 VALUES (?1, ?2, ?3)
+                 VALUES ($1, $2, $3)
                  ON CONFLICT(user_id) DO UPDATE SET
                    response_json = excluded.response_json,
                    expires_at = excluded.expires_at",
-                params![user_id, response_json, now + 30 * 60],
-            );
+            )
+            .bind(user_id)
+            .bind(&response_json)
+            .bind(now + 30 * 60)
+            .execute(state.db.pool())
+            .await;
         }
     }
     Ok(page)
@@ -1133,37 +1163,36 @@ where
 
 /// Batch-fill the Jina track-vector cache and refresh user taste centroids.
 /// The live recommendation path also fills a bounded missing-vector batch.
-pub async fn rebuild_embeddings_for_db(db_path: &str) -> Result<(usize, usize), String> {
+pub async fn rebuild_embeddings_for_db(
+    db: &resonance_db::db::Db,
+) -> Result<(usize, usize), String> {
     let api_key =
         std::env::var("JINA_API_KEY").map_err(|_| "JINA_API_KEY is required".to_string())?;
-    let db = resonance_db::open(db_path).map_err(|_| "could not open database".to_string())?;
-    let missing = {
-        let mut statement = db
-            .prepare(
-                "SELECT t.track_key, t.artist, t.title, t.genres_json, t.tags_json
-                 FROM recommendation_tracks t
-                 LEFT JOIN recommendation_embeddings e ON e.track_key = t.track_key
-                 WHERE e.track_key IS NULL OR e.model != ?1
-                 ORDER BY t.first_seen_at",
+    type CatalogRow = (String, String, String, String, String);
+    let missing: Vec<CatalogRow> = sqlx::query_as(
+        "SELECT t.track_key, t.artist, t.title, t.genres_json, t.tags_json
+         FROM recommendation_tracks t
+         LEFT JOIN recommendation_embeddings e ON e.track_key = t.track_key
+         WHERE e.track_key IS NULL OR e.model != $1
+         ORDER BY t.first_seen_at",
+    )
+    .bind(embeddings::MODEL)
+    .fetch_all(db.pool())
+    .await
+    .map_err(|_| "could not query catalog".to_string())?;
+    type MissingTrack = (String, String, String, Vec<String>, Vec<String>);
+    let missing: Vec<MissingTrack> = missing
+        .into_iter()
+        .map(|(key, artist, title, genres, tags)| {
+            (
+                key,
+                artist,
+                title,
+                serde_json::from_str(&genres).unwrap_or_default(),
+                serde_json::from_str(&tags).unwrap_or_default(),
             )
-            .map_err(|_| "could not query catalog".to_string())?;
-        let rows = statement
-            .query_map(params![embeddings::MODEL], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    serde_json::from_str::<Vec<String>>(&row.get::<_, String>(3)?)
-                        .unwrap_or_default(),
-                    serde_json::from_str::<Vec<String>>(&row.get::<_, String>(4)?)
-                        .unwrap_or_default(),
-                ))
-            })
-            .map_err(|_| "could not read catalog".to_string())?
-            .filter_map(Result::ok)
-            .collect::<Vec<_>>();
-        rows
-    };
+        })
+        .collect();
     let mut embedded = 0;
     for batch in missing.chunks(EMBEDDING_BATCH) {
         let texts = batch
@@ -1172,77 +1201,61 @@ pub async fn rebuild_embeddings_for_db(db_path: &str) -> Result<(usize, usize), 
             .collect::<Vec<_>>();
         let vectors = embeddings::embed_batch(&api_key, &texts).await?;
         for ((track_key, _, _, _, _), vector) in batch.iter().zip(vectors) {
-            recommendations::set_embedding(&db, track_key, embeddings::MODEL, &vector)
+            recommendations::set_embedding(db, track_key, embeddings::MODEL, &vector)
+                .await
                 .map_err(|_| "could not save track embedding".to_string())?;
             embedded += 1;
         }
     }
-    let users = {
-        let mut statement = db
-            .prepare("SELECT id, scrobble_count FROM users")
-            .map_err(|_| "could not query users".to_string())?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })
-            .map_err(|_| "could not read users".to_string())?
-            .filter_map(Result::ok)
-            .collect::<Vec<_>>();
-        rows
-    };
+    let users: Vec<(String, i64)> = sqlx::query_as("SELECT id, scrobble_count FROM users")
+        .fetch_all(db.pool())
+        .await
+        .map_err(|_| "could not query users".to_string())?;
     let mut profiles = 0;
     for (user_id, source_count) in users {
-        let rows = {
-            let mut statement = db
-                .prepare(
-                    "SELECT raw_artist, raw_track, COUNT(*), MAX(listened_at)
-                     FROM listens WHERE user_id = ?1
-                     GROUP BY lower(trim(raw_artist)), lower(trim(raw_track))
-                     ORDER BY MAX(listened_at) DESC LIMIT 500",
-                )
-                .map_err(|_| "could not query listening history".to_string())?;
-            let rows = statement
-                .query_map(params![user_id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, u64>(2)?,
-                        row.get::<_, i64>(3)?,
-                    ))
-                })
-                .map_err(|_| "could not read listening history".to_string())?
-                .filter_map(Result::ok)
-                .collect::<Vec<_>>();
-            rows
-        };
+        let rows: Vec<(String, String, i64, i64)> = sqlx::query_as(
+            "SELECT raw_artist, raw_track, CAST(COUNT(*) AS BIGINT), MAX(listened_at)
+             FROM listens WHERE user_id = $1
+             GROUP BY lower(trim(raw_artist)), lower(trim(raw_track))
+             ORDER BY MAX(listened_at) DESC LIMIT 500",
+        )
+        .bind(&user_id)
+        .fetch_all(db.pool())
+        .await
+        .map_err(|_| "could not query listening history".to_string())?;
+        let words: Vec<String> = rows
+            .iter()
+            .map(|(artist, title, _, _)| key(artist, title))
+            .collect();
+        let catalog = recommendations::get_tracks_batch(db, &words, embeddings::MODEL)
+            .await
+            .unwrap_or_default();
         let history = rows
             .into_iter()
             .filter_map(|(artist, title, plays, last_played)| {
-                let track =
-                    recommendations::get_track(&db, &key(&artist, &title), embeddings::MODEL)
-                        .ok()
-                        .flatten()?;
+                let track = catalog.get(&key(&artist, &title))?;
                 Some(History {
                     artist,
                     title,
-                    plays,
+                    plays: plays as u64,
                     last_played,
                     loved: false,
-                    tags: track.tags,
-                    genres: track.genres,
+                    tags: track.tags.clone(),
+                    genres: track.genres.clone(),
                     release_year: track.release_year,
-                    embedding: track.embedding,
+                    embedding: track.embedding.clone(),
                 })
             })
             .collect::<Vec<_>>();
         if let Some(profile) = weighted_centroid(&history) {
             recommendations::set_profile_embedding(
-                &db,
+                db,
                 &user_id,
                 embeddings::MODEL,
                 &profile,
                 source_count,
             )
+            .await
             .map_err(|_| "could not save taste profile".to_string())?;
             profiles += 1;
         }
@@ -1255,9 +1268,15 @@ use resonance_db::listens;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_db::{listens::ListenInsert, users};
+    use resonance_db::{db::Db, listens::ListenInsert, schema, users};
 
-    fn add_listen(db: &rusqlite::Connection, user_id: &str, artist: &str, title: &str, at: i64) {
+    async fn test_db() -> Db {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        schema::setup_sqlite(&db).await.unwrap();
+        db
+    }
+
+    async fn add_listen(db: &Db, user_id: &str, artist: &str, title: &str, at: i64) {
         listens::insert_listen(
             db,
             &ListenInsert {
@@ -1274,6 +1293,7 @@ mod tests {
                 visibility: 0,
             },
         )
+        .await
         .unwrap();
     }
 
@@ -1361,19 +1381,22 @@ mod tests {
         );
     }
 
-    #[test]
-    fn context_builds_unheard_community_candidates_and_neighbour_scores() {
-        let conn = resonance_db::open(":memory:").unwrap();
-        let target = users::create_user(&conn, "target", "Target", "password", "user").unwrap();
-        let neighbour =
-            users::create_user(&conn, "neighbour", "Neighbour", "password", "user").unwrap();
+    #[tokio::test]
+    async fn context_builds_unheard_community_candidates_and_neighbour_scores() {
+        let db = test_db().await;
+        let target = users::create_user(&db, "target", "Target", "password", "user")
+            .await
+            .unwrap();
+        let neighbour = users::create_user(&db, "neighbour", "Neighbour", "password", "user")
+            .await
+            .unwrap();
         let now = Utc::now().timestamp();
-        add_listen(&conn, &target.id, "Shared", "Played", now - 60);
-        add_listen(&conn, &neighbour.id, "Shared", "Played", now - 50);
-        add_listen(&conn, &neighbour.id, "New Artist", "New Track", now - 40);
-        let state = AppState::new(conn, Default::default());
+        add_listen(&db, &target.id, "Shared", "Played", now - 60).await;
+        add_listen(&db, &neighbour.id, "Shared", "Played", now - 50).await;
+        add_listen(&db, &neighbour.id, "New Artist", "New Track", now - 40).await;
+        let state = AppState::new(db, Default::default());
 
-        let context = read_context(&state, &target.id).unwrap();
+        let context = read_context(&state, &target.id).await.unwrap();
         assert_eq!(context.source, "community");
         assert!(context
             .picks

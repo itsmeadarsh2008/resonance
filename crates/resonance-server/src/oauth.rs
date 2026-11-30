@@ -28,7 +28,7 @@ pub async fn register_app(
     headers: HeaderMap,
     Json(body): Json<RegisterAppBody>,
 ) -> Response {
-    let owner = match native_auth(&state, &headers, "scrobble") {
+    let owner = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
@@ -36,11 +36,8 @@ pub async fn register_app(
         return ApiError::BadRequest("name and redirect_uris are required".into())
             .into_problem_response();
     }
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    match oauth::register_client(&db, &owner, &body.name, &body.redirect_uris) {
+    let db = &state.db;
+    match oauth::register_client(db, &owner, &body.name, &body.redirect_uris).await {
         Ok((client_id, secret)) => (
             axum::http::StatusCode::CREATED,
             Json(serde_json::json!({ "client_id": client_id, "client_secret": secret })),
@@ -55,19 +52,16 @@ pub async fn authorize(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let user_id = match native_auth(&state, &headers, "scrobble") {
+    let user_id = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
+    let db = &state.db;
     let client_id = q.get("client_id").cloned().unwrap_or_default();
     let redirect_uri = q.get("redirect_uri").cloned().unwrap_or_default();
     let scope = q.get("scope").cloned().unwrap_or_else(|| "scrobble".into());
     let challenge = q.get("code_challenge").cloned();
-    let client = match oauth::find_client(&db, &client_id) {
+    let client = match oauth::find_client(db, &client_id).await {
         Ok(c) => c,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
@@ -76,13 +70,15 @@ pub async fn authorize(
     }
     if q.get("approve").map(|a| a == "true").unwrap_or(false) {
         match oauth::mint_code(
-            &db,
+            db,
             &client_id,
             &user_id,
             &redirect_uri,
             challenge.as_deref(),
             &scope,
-        ) {
+        )
+        .await
+        {
             Ok(code) => Json(serde_json::json!({ "code": code })).into_response(),
             Err(e) => ApiError::from(e).into_problem_response(),
         }
@@ -111,22 +107,22 @@ pub async fn token(State(state): State<AppState>, Json(body): Json<TokenBody>) -
     if body.grant_type != "authorization_code" {
         return ApiError::BadRequest("unsupported grant_type".into()).into_problem_response();
     }
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let client = match oauth::find_client(&db, &body.client_id) {
+    let db = &state.db;
+    let client = match oauth::find_client(db, &body.client_id).await {
         Ok(c) => c,
         Err(_) => return ApiError::Unauthorized.into_problem_response(),
     };
     // Confidential clients authenticate; PKCE-only public clients skip it.
     if let Some(secret) = &body.client_secret {
-        if oauth::verify_client_secret(&db, &body.client_id, secret).is_err() {
+        if oauth::verify_client_secret(db, &body.client_id, secret)
+            .await
+            .is_err()
+        {
             return ApiError::Unauthorized.into_problem_response();
         }
     }
     let _ = client;
-    let grant = match oauth::consume_code(&db, &body.code, &body.redirect_uri) {
+    let grant = match oauth::consume_code(db, &body.code, &body.redirect_uri).await {
         Ok(g) => g,
         Err(_) => return ApiError::BadRequest("invalid grant".into()).into_problem_response(),
     };
@@ -142,7 +138,7 @@ pub async fn token(State(state): State<AppState>, Json(body): Json<TokenBody>) -
             }
         }
     }
-    match users::mint_pat(&db, &grant.user_id, "oauth", &grant.scopes) {
+    match users::mint_pat(db, &grant.user_id, "oauth", &grant.scopes).await {
         Ok(token) => Json(serde_json::json!({
             "access_token": token,
             "token_type": "Bearer",

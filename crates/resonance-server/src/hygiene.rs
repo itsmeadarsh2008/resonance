@@ -8,30 +8,28 @@ use axum::{
     Json,
 };
 use resonance_core::normalize::{apply_rules, NormalizableFields, Rule, RuleAction, RuleField};
-use resonance_db::social;
+use resonance_db::{db::Db, social, users};
 use serde::Deserialize;
 use std::collections::HashMap;
 
 use crate::{errors::ApiError, native::native_auth, state::AppState};
 
-fn is_admin(state: &AppState, user_id: &str) -> bool {
-    state
-        .lock_db()
-        .ok()
-        .and_then(|db| resonance_db::users::find_user_by_id(&db, user_id).ok())
+async fn is_admin(db: &Db, user_id: &str) -> bool {
+    users::find_user_by_id(db, user_id)
+        .await
         .map(|u| u.role == "admin")
         .unwrap_or(false)
 }
 
 /// Apply a user's enabled rules in order; returns normalized fields.
-pub fn apply_user_rules(
-    conn: &rusqlite::Connection,
+pub async fn apply_user_rules(
+    db: &Db,
     user_id: &str,
     artist: &str,
     track: &str,
     album: Option<&str>,
 ) -> (String, String, Option<String>) {
-    let rows = social::list_rules(conn, user_id).unwrap_or_default();
+    let rows = social::list_rules(db, user_id).await.unwrap_or_default();
     let mut rules = Vec::new();
     for r in rows.into_iter().filter(|r| r.enabled) {
         let field = match r.field.as_str() {
@@ -75,15 +73,15 @@ pub struct RuleBody {
 }
 
 #[allow(clippy::result_large_err)]
-fn self_user(
+async fn self_user(
     state: &AppState,
     headers: &HeaderMap,
     name: &str,
     need: &str,
 ) -> Result<String, Response> {
-    let caller = native_auth(state, headers, need)?;
-    let db = state.lock_db().map_err(|e| e.into_problem_response())?;
-    let user = resonance_db::users::find_user_by_name(&db, name)
+    let caller = native_auth(state, headers, need).await?;
+    let user = users::find_user_by_name(&state.db, name)
+        .await
         .map_err(|_| ApiError::NotFound.into_problem_response())?;
     if caller != user.id {
         return Err(ApiError::Forbidden.into_problem_response());
@@ -96,15 +94,12 @@ pub async fn list_rules(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let uid = match self_user(&state, &headers, &name, "read") {
+    let uid = match self_user(&state, &headers, &name, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let rules = social::list_rules(&db, &uid).unwrap_or_default();
+    let db = &state.db;
+    let rules = social::list_rules(db, &uid).await.unwrap_or_default();
     Json(serde_json::json!({ "items": rules.iter().map(|r| {
         serde_json::json!({ "id": r.id, "name": r.name, "field": r.field,
             "pattern": r.pattern, "replacement": r.replacement, "position": r.position,
@@ -119,7 +114,7 @@ pub async fn add_rule(
     Path(name): Path<String>,
     Json(body): Json<RuleBody>,
 ) -> Response {
-    let uid = match self_user(&state, &headers, &name, "scrobble") {
+    let uid = match self_user(&state, &headers, &name, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
@@ -140,12 +135,9 @@ pub async fn add_rule(
     {
         return ApiError::BadRequest("invalid regex".into()).into_problem_response();
     }
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
+    let db = &state.db;
     match social::add_rule(
-        &db,
+        db,
         &uid,
         &body.name,
         &body.field,
@@ -153,7 +145,9 @@ pub async fn add_rule(
         "replace",
         body.replacement.as_deref().unwrap_or(""),
         body.position.unwrap_or(0),
-    ) {
+    )
+    .await
+    {
         Ok(id) => (
             axum::http::StatusCode::CREATED,
             Json(serde_json::json!({ "id": id })),
@@ -168,15 +162,12 @@ pub async fn delete_rule(
     headers: HeaderMap,
     Path((name, id)): Path<(String, String)>,
 ) -> Response {
-    let uid = match self_user(&state, &headers, &name, "scrobble") {
+    let uid = match self_user(&state, &headers, &name, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    match social::delete_rule(&db, &uid, &id) {
+    let db = &state.db;
+    match social::delete_rule(db, &uid, &id).await {
         Ok(true) => Json(serde_json::json!({ "status": "ok" })).into_response(),
         _ => ApiError::NotFound.into_problem_response(),
     }
@@ -196,22 +187,19 @@ pub async fn upsert_alias(
     headers: HeaderMap,
     Json(body): Json<AliasBody>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    if !is_admin(&state, &caller) {
+    if !is_admin(&state.db, &caller).await {
         return ApiError::Forbidden.into_problem_response();
     }
     if !["artist", "track", "album"].contains(&body.kind.as_str()) {
         return ApiError::BadRequest("kind must be artist, track or album".into())
             .into_problem_response();
     }
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    match social::upsert_alias(&db, &body.canonical, &body.alias, &body.kind) {
+    let db = &state.db;
+    match social::upsert_alias(db, &body.canonical, &body.alias, &body.kind).await {
         Ok(()) => Json(serde_json::json!({ "status": "ok" })).into_response(),
         Err(e) => ApiError::from(e).into_problem_response(),
     }
@@ -229,29 +217,19 @@ pub async fn list_app_passwords(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let uid = match self_user(&state, &headers, &name, "read") {
+    let uid = match self_user(&state, &headers, &name, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let mut stmt = db.prepare(
-        "SELECT id, label, created_at FROM app_passwords WHERE user_id = ?1 AND revoked_at IS NULL ORDER BY created_at",
-    ).unwrap();
-    let mut items = Vec::new();
-    if let Ok(rows) = stmt.query_map(rusqlite::params![uid], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, i64>(2)?,
-        ))
-    }) {
-        for row in rows.flatten() {
-            items.push(serde_json::json!({ "id": row.0, "label": row.1, "created_at": row.2 }));
-        }
-    }
+    let db = &state.db;
+    let items = social::list_app_passwords(db, &uid)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, label, created_at)| {
+            serde_json::json!({ "id": id, "label": label, "created_at": created_at })
+        })
+        .collect::<Vec<_>>();
     Json(serde_json::json!({ "items": items })).into_response()
 }
 
@@ -261,15 +239,12 @@ pub async fn create_app_password(
     Path(name): Path<String>,
     Json(body): Json<AppPasswordBody>,
 ) -> Response {
-    let uid = match self_user(&state, &headers, &name, "scrobble") {
+    let uid = match self_user(&state, &headers, &name, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    match resonance_db::users::create_app_password(&db, &uid, &body.label) {
+    let db = &state.db;
+    match users::create_app_password(db, &uid, &body.label).await {
         // Returned once: never stored, never logged.
         Ok(pw) => (
             axum::http::StatusCode::CREATED,
@@ -285,24 +260,15 @@ pub async fn revoke_app_password(
     headers: HeaderMap,
     Path((name, id)): Path<(String, String)>,
 ) -> Response {
-    let uid = match self_user(&state, &headers, &name, "scrobble") {
+    let uid = match self_user(&state, &headers, &name, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let updated = db
-        .execute(
-            "UPDATE app_passwords SET revoked_at = ?1 WHERE id = ?2 AND user_id = ?3 AND revoked_at IS NULL",
-            rusqlite::params![chrono::Utc::now().timestamp(), id, uid],
-        )
-        .unwrap_or(0);
-    if updated == 0 {
-        return ApiError::NotFound.into_problem_response();
+    let db = &state.db;
+    match social::revoke_app_password(db, &uid, &id).await {
+        Ok(true) => Json(serde_json::json!({ "status": "ok" })).into_response(),
+        _ => ApiError::NotFound.into_problem_response(),
     }
-    Json(serde_json::json!({ "status": "ok" })).into_response()
 }
 
 // --- backfill (§12.3) --------------------------------------------------------
@@ -318,38 +284,27 @@ pub async fn backfill_destination(
     Path((name, id)): Path<(String, String)>,
     Json(body): Json<BackfillBody>,
 ) -> Response {
-    let uid = match self_user(&state, &headers, &name, "scrobble") {
+    let uid = match self_user(&state, &headers, &name, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
+    let db = &state.db;
     let since = body.since.unwrap_or(0);
-    let mut stmt = db.prepare(
-        "SELECT id, raw_artist, raw_track, raw_album, listened_at FROM listens
-         WHERE user_id = ?1 AND listened_at >= ?2 AND visibility < 3 ORDER BY listened_at LIMIT 5000",
-    ).unwrap();
+    let rows = social::backfill_listens(db, &uid, since)
+        .await
+        .unwrap_or_default();
     let mut queued = 0i64;
-    if let Ok(rows) = stmt.query_map(rusqlite::params![uid, since], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, Option<String>>(3)?,
-            r.get::<_, i64>(4)?,
-        ))
-    }) {
-        for row in rows.flatten() {
-            let payload = serde_json::json!({
-                "id": row.0, "artist": row.1, "track": row.2,
-                "album": row.3, "listened_at": row.4, "source": "backfill",
-                "private": false,
-            });
-            if social::enqueue_delivery(&db, &id, Some(&row.0), &payload.to_string()).is_ok() {
-                queued += 1;
-            }
+    for row in rows {
+        let payload = serde_json::json!({
+            "id": row.0, "artist": row.1, "track": row.2,
+            "album": row.3, "listened_at": row.4, "source": "backfill",
+            "private": false,
+        });
+        if social::enqueue_delivery(db, &id, Some(&row.0), &payload.to_string())
+            .await
+            .is_ok()
+        {
+            queued += 1;
         }
     }
     Json(serde_json::json!({ "queued": queued })).into_response()
@@ -362,78 +317,51 @@ pub async fn list_dlq(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    if !is_admin(&state, &caller) {
+    if !is_admin(&state.db, &caller).await {
         return ApiError::Forbidden.into_problem_response();
     }
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
+    let db = &state.db;
     let limit: i64 = q
         .get("limit")
         .and_then(|l| l.parse().ok())
         .unwrap_or(50)
         .clamp(1, 200);
-    let mut stmt = db.prepare(
-        "SELECT id, destination_id, listen_id, last_error, created_at FROM delivery_dlq ORDER BY created_at DESC LIMIT ?1",
-    ).unwrap();
-    let mut items = Vec::new();
-    if let Ok(rows) = stmt.query_map(rusqlite::params![limit], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, Option<String>>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, i64>(4)?,
-        ))
-    }) {
-        for row in rows.flatten() {
-            items.push(serde_json::json!({
+    let items = social::dlq_list(db, limit)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|row| {
+            serde_json::json!({
                 "id": row.0, "destination_id": row.1, "listen_id": row.2,
                 "last_error": row.3, "created_at": row.4,
-            }));
-        }
-    }
+            })
+        })
+        .collect::<Vec<_>>();
     Json(serde_json::json!({ "items": items })).into_response()
 }
 
 pub async fn replay_dlq(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    if !is_admin(&state, &caller) {
+    if !is_admin(&state.db, &caller).await {
         return ApiError::Forbidden.into_problem_response();
     }
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let mut stmt = db
-        .prepare("SELECT id, destination_id, listen_id, payload FROM delivery_dlq")
-        .unwrap();
+    let db = &state.db;
+    let rows = social::dlq_all(db).await.unwrap_or_default();
     let mut replayed = 0i64;
-    if let Ok(rows) = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, Option<String>>(2)?,
-            r.get::<_, String>(3)?,
-        ))
-    }) {
-        for row in rows.flatten() {
-            if social::enqueue_delivery(&db, &row.1, row.2.as_deref(), &row.3).is_ok() {
-                db.execute(
-                    "DELETE FROM delivery_dlq WHERE id = ?1",
-                    rusqlite::params![row.0],
-                )
-                .ok();
-                replayed += 1;
-            }
+    for row in rows {
+        if social::enqueue_delivery(db, &row.1, row.2.as_deref(), &row.3)
+            .await
+            .is_ok()
+        {
+            social::dlq_remove(db, &row.0).await.ok();
+            replayed += 1;
         }
     }
     Json(serde_json::json!({ "replayed": replayed })).into_response()

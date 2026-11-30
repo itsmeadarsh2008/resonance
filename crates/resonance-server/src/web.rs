@@ -4,8 +4,6 @@
 //! password auth is the stable-crate path from day one. Sessions persist
 //! in the `web_sessions` table so logins survive restarts.
 
-use std::sync::{Arc, Mutex};
-
 use async_trait::async_trait;
 use axum::{
     extract::State,
@@ -14,7 +12,6 @@ use axum::{
     Form, Json,
 };
 use axum_login::{AuthManagerLayerBuilder, AuthUser, AuthnBackend, UserId};
-use rusqlite::{params, Connection};
 use serde::Deserialize;
 use tower_sessions::cookie::time::{Duration, OffsetDateTime};
 use tower_sessions::session::{Id, Record};
@@ -43,7 +40,7 @@ impl AuthUser for DbUser {
 
 #[derive(Debug, Clone)]
 pub struct Backend {
-    pub db: Arc<Mutex<Connection>>,
+    pub db: resonance_db::db::Db,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -68,20 +65,28 @@ impl AuthnBackend for Backend {
         &self,
         creds: Self::Credentials,
     ) -> Result<Option<Self::User>, Self::Error> {
-        let db = self.db.lock().map_err(|_| BackendError::Db)?;
-        let row: Option<(String, String, String)> = db
-            .query_row(
-                "SELECT id, username, password_hash FROM users
-                 WHERE username = ?1 AND suspended_at IS NULL
-                   AND approved_at IS NOT NULL",
-                params![creds.username],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .ok();
+        let row: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT id, username, password_hash FROM users
+             WHERE lower(username) = lower($1) AND suspended_at IS NULL
+               AND approved_at IS NOT NULL",
+        )
+        .bind(&creds.username)
+        .fetch_optional(self.db.pool())
+        .await
+        .map_err(|_| BackendError::Db)?;
         let Some((id, username, password_hash)) = row else {
             return Ok(None);
         };
-        if resonance_core::auth::verify_password(&creds.password, &password_hash).is_ok() {
+        // Argon2 verification runs on the blocking pool so login bursts
+        // cannot stall the async reactor.
+        let password = creds.password.clone();
+        let hash = password_hash.clone();
+        let verified = tokio::task::spawn_blocking(move || {
+            resonance_core::auth::verify_password(&password, &hash).is_ok()
+        })
+        .await
+        .map_err(|_| BackendError::Db)?;
+        if verified {
             Ok(Some(DbUser {
                 id,
                 username,
@@ -93,16 +98,14 @@ impl AuthnBackend for Backend {
     }
 
     async fn get_user(&self, user_id: &UserId<Self>) -> Result<Option<Self::User>, Self::Error> {
-        let db = self.db.lock().map_err(|_| BackendError::Db)?;
-        let row: Option<(String, String, String)> = db
-            .query_row(
-                "SELECT id, username, password_hash FROM users
-                 WHERE id = ?1 AND suspended_at IS NULL
-                   AND approved_at IS NOT NULL",
-                params![user_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .ok();
+        let row: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT id, username, password_hash FROM users
+             WHERE id = $1 AND suspended_at IS NULL AND approved_at IS NOT NULL",
+        )
+        .bind(user_id)
+        .fetch_optional(self.db.pool())
+        .await
+        .map_err(|_| BackendError::Db)?;
         Ok(row.map(|(id, username, password_hash)| DbUser {
             id,
             username,
@@ -113,58 +116,61 @@ impl AuthnBackend for Backend {
 
 pub type AuthSession = axum_login::AuthSession<Backend>;
 
-/// SQLite-backed `tower-sessions` store over `web_sessions`.
+/// Database-backed `tower-sessions` store over `web_sessions`.
 #[derive(Debug, Clone)]
-pub struct SqliteSessionStore {
-    db: Arc<Mutex<Connection>>,
+pub struct DbSessionStore {
+    db: resonance_db::db::Db,
 }
 
-impl SqliteSessionStore {
-    pub fn new(db: Arc<Mutex<Connection>>) -> Self {
+impl DbSessionStore {
+    pub fn new(db: resonance_db::db::Db) -> Self {
         Self { db }
     }
-}
 
-#[async_trait]
-impl SessionStore for SqliteSessionStore {
-    async fn create(&self, record: &mut Record) -> tower_sessions::session_store::Result<()> {
-        record.id = Id::default();
-        record.expiry_date = OffsetDateTime::now_utc() + Duration::days(30);
-        self.save(record).await
+    async fn save_inner(&self, record: &Record) -> tower_sessions::session_store::Result<()> {
+        // `create` assigns a fresh id/expiry client-side first.
+        self.save_record(record).await
     }
 
-    async fn save(&self, record: &Record) -> tower_sessions::session_store::Result<()> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| tower_sessions::session_store::Error::Decode("db lock".into()))?;
+    async fn save_record(&self, record: &Record) -> tower_sessions::session_store::Result<()> {
         let data = serde_json::to_string(&record.data)
             .map_err(|e| tower_sessions::session_store::Error::Encode(e.to_string()))?;
-        db.execute(
-            "INSERT INTO web_sessions (id, data, expiry) VALUES (?1,?2,?3)
-             ON CONFLICT(id) DO UPDATE SET data=excluded.data, expiry=excluded.expiry",
-            params![
-                record.id.to_string(),
-                data,
-                record.expiry_date.unix_timestamp()
-            ],
+        sqlx::query(
+            "INSERT INTO web_sessions (id, data, expiry) VALUES ($1, $2, $3)
+             ON CONFLICT(id) DO UPDATE SET data = excluded.data, expiry = excluded.expiry",
         )
+        .bind(record.id.to_string())
+        .bind(data)
+        .bind(record.expiry_date.unix_timestamp())
+        .execute(self.db.pool())
+        .await
         .map_err(|e| tower_sessions::session_store::Error::Backend(e.to_string()))?;
         Ok(())
     }
+}
+
+/// Kept under the old name so `lib.rs` route wiring is untouched.
+pub type SqliteSessionStore = DbSessionStore;
+
+#[async_trait]
+impl SessionStore for DbSessionStore {
+    async fn create(&self, record: &mut Record) -> tower_sessions::session_store::Result<()> {
+        record.id = Id::default();
+        record.expiry_date = OffsetDateTime::now_utc() + Duration::days(30);
+        self.save_inner(record).await
+    }
+
+    async fn save(&self, record: &Record) -> tower_sessions::session_store::Result<()> {
+        self.save_record(record).await
+    }
 
     async fn load(&self, session_id: &Id) -> tower_sessions::session_store::Result<Option<Record>> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| tower_sessions::session_store::Error::Decode("db lock".into()))?;
-        let row: Option<(String, i64)> = db
-            .query_row(
-                "SELECT data, expiry FROM web_sessions WHERE id = ?1",
-                params![session_id.to_string()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .ok();
+        let row: Option<(String, i64)> =
+            sqlx::query_as("SELECT data, expiry FROM web_sessions WHERE id = $1")
+                .bind(session_id.to_string())
+                .fetch_optional(self.db.pool())
+                .await
+                .map_err(|e| tower_sessions::session_store::Error::Backend(e.to_string()))?;
         let Some((data, expiry)) = row else {
             return Ok(None);
         };
@@ -182,21 +188,17 @@ impl SessionStore for SqliteSessionStore {
     }
 
     async fn delete(&self, session_id: &Id) -> tower_sessions::session_store::Result<()> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| tower_sessions::session_store::Error::Decode("db lock".into()))?;
-        db.execute(
-            "DELETE FROM web_sessions WHERE id = ?1",
-            params![session_id.to_string()],
-        )
-        .map_err(|e| tower_sessions::session_store::Error::Backend(e.to_string()))?;
+        sqlx::query("DELETE FROM web_sessions WHERE id = $1")
+            .bind(session_id.to_string())
+            .execute(self.db.pool())
+            .await
+            .map_err(|e| tower_sessions::session_store::Error::Backend(e.to_string()))?;
         Ok(())
     }
 }
 
-pub fn auth_layer(state: &AppState) -> tower_sessions::SessionManagerLayer<SqliteSessionStore> {
-    let store = SqliteSessionStore::new(state.db.clone());
+pub fn auth_layer(state: &AppState) -> tower_sessions::SessionManagerLayer<DbSessionStore> {
+    let store = DbSessionStore::new(state.db.clone());
     SessionManagerLayer::new(store)
         .with_secure(false)
         .with_expiry(Expiry::OnInactivity(Duration::days(30)))
@@ -208,9 +210,7 @@ pub fn backend(state: &AppState) -> Backend {
     }
 }
 
-pub fn manager_layer(
-    state: &AppState,
-) -> axum_login::AuthManagerLayer<Backend, SqliteSessionStore> {
+pub fn manager_layer(state: &AppState) -> axum_login::AuthManagerLayer<Backend, DbSessionStore> {
     AuthManagerLayerBuilder::new(backend(state), auth_layer(state)).build()
 }
 

@@ -80,7 +80,10 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/admin/users/{id}/approval",
             patch(native::admin_set_approval),
         )
-        .route("/api/v1/admin/users/{id}/role", patch(native::admin_set_role))
+        .route(
+            "/api/v1/admin/users/{id}/role",
+            patch(native::admin_set_role),
+        )
         .route(
             "/api/v1/admin/users/{id}",
             delete(native::admin_delete_user),

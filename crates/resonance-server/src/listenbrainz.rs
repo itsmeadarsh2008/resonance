@@ -18,7 +18,11 @@ use std::collections::HashMap;
 use crate::{errors::ApiError, state::AppState};
 
 #[allow(clippy::result_large_err)]
-fn pat_user(state: &AppState, headers: &HeaderMap, need_scope: &str) -> Result<String, Response> {
+async fn pat_user(
+    state: &AppState,
+    headers: &HeaderMap,
+    need_scope: &str,
+) -> Result<String, Response> {
     let err = || {
         (
             axum::http::StatusCode::UNAUTHORIZED,
@@ -31,8 +35,9 @@ fn pat_user(state: &AppState, headers: &HeaderMap, need_scope: &str) -> Result<S
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
     let token = bearer_token(header).ok_or_else(err)?;
-    let db = state.lock_db().map_err(|_| err())?;
-    let (uid, scopes) = users::user_for_pat(&db, token).map_err(|_| err())?;
+    let (uid, scopes) = users::user_for_pat(&state.db, token)
+        .await
+        .map_err(|_| err())?;
     if !scopes
         .split(',')
         .any(|s| s.trim() == need_scope || s.trim() == "*")
@@ -73,7 +78,7 @@ pub async fn submit_listens(
     headers: HeaderMap,
     Json(body): Json<SubmitBody>,
 ) -> Response {
-    let uid = match pat_user(&state, &headers, "scrobble") {
+    let uid = match pat_user(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
@@ -94,10 +99,7 @@ pub async fn submit_listens(
         )
             .into_response();
     }
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
+    let db = &state.db;
     for item in &body.payload {
         if listen_type.check_timestamp(item.listened_at).is_err() {
             return (
@@ -114,10 +116,11 @@ pub async fn submit_listens(
         }
         let album = meta.and_then(|m| m.release_name.clone());
         let (artist, track, album) =
-            crate::hygiene::apply_user_rules(&db, &uid, &artist, &track, album.as_deref());
+            crate::hygiene::apply_user_rules(db, &uid, &artist, &track, album.as_deref()).await;
         match listen_type {
             ListenType::PlayingNow => {
-                let _ = listens::set_nowplaying(&db, &uid, &artist, &track, album.as_deref(), 600);
+                let _ =
+                    listens::set_nowplaying(db, &uid, &artist, &track, album.as_deref(), 600).await;
                 state
                     .hub
                     .publish(format!("nowplaying:{uid}"), format!("{artist} - {track}"));
@@ -146,18 +149,21 @@ pub async fn submit_listens(
                     additional: additional.to_string(),
                     visibility: 0,
                 };
-                match listens::insert_listen(&db, &ins) {
-                    Ok((id, true)) => crate::portability::fanout_listen(
-                        &db,
-                        &uid,
-                        &id,
-                        &artist,
-                        &track,
-                        album.as_deref(),
-                        item.listened_at.unwrap_or(0),
-                        "listenbrainz",
-                        false,
-                    ),
+                match listens::insert_listen(db, &ins).await {
+                    Ok((id, true)) => {
+                        crate::portability::fanout_listen(
+                            db,
+                            &uid,
+                            &id,
+                            &artist,
+                            &track,
+                            album.as_deref(),
+                            item.listened_at.unwrap_or(0),
+                            "listenbrainz",
+                            false,
+                        )
+                        .await
+                    }
                     Ok(_) => {}
                     Err(_) => return ApiError::Internal.into_problem_response(),
                 }
@@ -177,7 +183,7 @@ pub async fn submit_listens(
 }
 
 pub async fn validate_token(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    match pat_user(&state, &headers, "scrobble") {
+    match pat_user(&state, &headers, "scrobble").await {
         Ok(_) => Json(serde_json::json!({ "valid": true })).into_response(),
         Err(_) => (
             axum::http::StatusCode::UNAUTHORIZED,
@@ -192,15 +198,12 @@ pub async fn user_listens(
     Path(name): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    match users::can_view_publicly(&db, &user.id, users::PrivacyDomain::History) {
+    match users::can_view_publicly(db, &user.id, users::PrivacyDomain::History).await {
         Ok(true) => {}
         Ok(false) => return ApiError::NotFound.into_problem_response(),
         Err(error) => return ApiError::from(error).into_problem_response(),
@@ -213,7 +216,8 @@ pub async fn user_listens(
     let max_ts: Option<i64> = q.get("max_ts").and_then(|t| t.parse().ok());
     let min_ts: Option<i64> = q.get("min_ts").and_then(|t| t.parse().ok());
     let mut rows =
-        match listens::recent_listens_with_visibility(&db, &user.id, count + 1, max_ts, false) {
+        match listens::recent_listens_with_visibility(db, &user.id, count + 1, max_ts, false).await
+        {
             Ok(r) => r,
             Err(e) => return ApiError::from(e).into_problem_response(),
         };
@@ -241,20 +245,17 @@ pub async fn user_listens(
 }
 
 pub async fn listen_count(State(state): State<AppState>, Path(name): Path<String>) -> Response {
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    match users::can_view_publicly(&db, &user.id, users::PrivacyDomain::History) {
+    match users::can_view_publicly(db, &user.id, users::PrivacyDomain::History).await {
         Ok(true) => {}
         Ok(false) => return ApiError::NotFound.into_problem_response(),
         Err(error) => return ApiError::from(error).into_problem_response(),
     }
-    let count = match listens::listen_count_with_visibility(&db, &user.id, false) {
+    let count = match listens::listen_count_with_visibility(db, &user.id, false).await {
         Ok(count) => count,
         Err(error) => return ApiError::from(error).into_problem_response(),
     };
@@ -262,20 +263,17 @@ pub async fn listen_count(State(state): State<AppState>, Path(name): Path<String
 }
 
 pub async fn playing_now(State(state): State<AppState>, Path(name): Path<String>) -> Response {
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    match users::can_view_publicly(&db, &user.id, users::PrivacyDomain::NowPlaying) {
+    match users::can_view_publicly(db, &user.id, users::PrivacyDomain::NowPlaying).await {
         Ok(true) => {}
         Ok(false) => return ApiError::NotFound.into_problem_response(),
         Err(error) => return ApiError::from(error).into_problem_response(),
     }
-    let nowplaying = match listens::get_nowplaying(&db, &user.id) {
+    let nowplaying = match listens::get_nowplaying(db, &user.id).await {
         Ok(nowplaying) => nowplaying,
         Err(error) => return ApiError::from(error).into_problem_response(),
     };
@@ -300,25 +298,24 @@ pub async fn delete_listen(
     headers: HeaderMap,
     Json(body): Json<DeleteBody>,
 ) -> Response {
-    let uid = match pat_user(&state, &headers, "scrobble") {
+    let uid = match pat_user(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
+    let db = &state.db;
     // Delete by (user, listened_at); msid ignored in the log keyed by uuid.
     let _ = &body.recording_msid;
-    let deleted: bool = db
-        .query_row(
-            "SELECT id FROM listens WHERE user_id = ?1 AND listened_at = ?2 LIMIT 1",
-            rusqlite::params![uid, body.listened_at],
-            |r| r.get::<_, String>(0),
-        )
-        .ok()
-        .map(|id| listens::delete_listen(&db, &uid, &id).unwrap_or(false))
-        .unwrap_or(false);
+    let deleted: bool = match sqlx::query_scalar::<_, String>(
+        "SELECT id FROM listens WHERE user_id = $1 AND listened_at = $2 LIMIT 1",
+    )
+    .bind(&uid)
+    .bind(body.listened_at)
+    .fetch_optional(db.pool())
+    .await
+    {
+        Ok(Some(id)) => listens::delete_listen(db, &uid, &id).await.unwrap_or(false),
+        _ => false,
+    };
     if deleted {
         (
             axum::http::StatusCode::OK,
@@ -342,7 +339,7 @@ pub async fn feedback(
     headers: HeaderMap,
     Json(body): Json<FeedbackBody>,
 ) -> Response {
-    let uid = match pat_user(&state, &headers, "scrobble") {
+    let uid = match pat_user(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };

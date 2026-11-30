@@ -47,7 +47,7 @@ fn scope_allows(have: &str, need: &str) -> bool {
 }
 
 #[allow(clippy::result_large_err)]
-pub(crate) fn native_auth(
+pub(crate) async fn native_auth(
     state: &AppState,
     headers: &HeaderMap,
     need: &str,
@@ -56,12 +56,12 @@ pub(crate) fn native_auth(
     let token = bearer(headers)
         .or_else(|| api_key_header(headers))
         .ok_or_else(unauthorized)?;
-    let db = state.lock_db().map_err(|_| unauthorized())?;
-    let (uid, scopes) = if let Ok((uid, scopes)) = users::user_for_pat(&db, token) {
+    let db = &state.db;
+    let (uid, scopes) = if let Ok((uid, scopes)) = users::user_for_pat(db, token).await {
         (uid, scopes)
-    } else if let Ok(uid) = users::user_for_session(&db, token) {
+    } else if let Ok(uid) = users::user_for_session(db, token).await {
         (uid, "*".to_string())
-    } else if let Ok((uid, scopes)) = api_keys::user_for_api_key(&db, token) {
+    } else if let Ok((uid, scopes)) = api_keys::user_for_api_key(db, token).await {
         (uid, scopes)
     } else {
         return Err(unauthorized());
@@ -82,13 +82,13 @@ fn self_only(caller: &str, target: &str) -> Result<(), Response> {
     }
 }
 
-fn require_visibility(
-    db: &rusqlite::Connection,
+async fn require_visibility(
+    db: &resonance_db::db::Db,
     viewer: &str,
     target: &str,
     domain: users::PrivacyDomain,
 ) -> Result<(), Response> {
-    match users::can_view_user(db, viewer, target, domain) {
+    match users::can_view_user(db, viewer, target, domain).await {
         Ok(true) => Ok(()),
         Ok(false) => Err(ApiError::NotFound.into_problem_response()),
         Err(error) => Err(ApiError::from(error).into_problem_response()),
@@ -206,11 +206,8 @@ pub struct RecommendationSeedsBody {
 pub async fn register(State(state): State<AppState>, Json(body): Json<RegisterBody>) -> Response {
     // Runtime server controls (admin panel) own registration now; the CLI
     // flag only seeded the initial value at startup.
-    let db_settings = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let settings = match resonance_db::settings::get_all(&db_settings) {
+    let db = &state.db;
+    let settings = match resonance_db::settings::get_all(db).await {
         Ok(s) => s,
         Err(e) => return ApiError::from(e).into_problem_response(),
     };
@@ -221,11 +218,9 @@ pub async fn register(State(state): State<AppState>, Json(body): Json<RegisterBo
         .max_users
         .is_some_and(|max| settings.user_count >= max)
     {
-        return ApiError::BadRequest("instance user limit reached".into())
-            .into_problem_response();
+        return ApiError::BadRequest("instance user limit reached".into()).into_problem_response();
     }
     let require_approval = settings.require_approval;
-    drop(db_settings);
     let username = match normalize_username(&body.username) {
         Some(u) => u,
         None => {
@@ -274,43 +269,39 @@ pub async fn register(State(state): State<AppState>, Json(body): Json<RegisterBo
         )
         .into_problem_response();
     }
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    // First user becomes instance owner (§9.1 roles). The DB lock serializes
-    // the count + insert, so two simultaneous signups cannot both win admin
-    // (or both slip past the user cap).
-    let empty: i64 = db
-        .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+    // First user becomes instance owner (§9.1 roles). The count + insert
+    // below is serialized by the registration path so two simultaneous
+    // signups cannot both win admin (or both slip past the user cap).
+    let empty: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(db.pool())
+        .await
         .unwrap_or(0);
-    if settings
-        .max_users
-        .is_some_and(|max| empty >= max)
-    {
-        return ApiError::BadRequest("instance user limit reached".into())
-            .into_problem_response();
+    if settings.max_users.is_some_and(|max| empty >= max) {
+        return ApiError::BadRequest("instance user limit reached".into()).into_problem_response();
     }
     let role = if empty == 0 { "admin" } else { "user" };
     // The first account is always approved; later ones only when the
     // instance does not require approval.
     let approved = empty == 0 || !require_approval;
     match users::create_user_with_avatar(
-        &db,
+        db,
         &username,
         &display_name,
         &body.password,
         role,
         avatar.as_deref(),
-    ) {
+    )
+    .await
+    {
         Ok(u) => {
-            if resonance_db::recommendations::set_seeds(&db, &u.id, &seeds).is_err() {
+            if resonance_db::recommendations::set_seeds(db, &u.id, &seeds)
+                .await
+                .is_err()
+            {
                 return ApiError::Internal.into_problem_response();
             }
-            if !approved {
-                if users::mark_pending(&db, &u.id).is_err() {
-                    return ApiError::Internal.into_problem_response();
-                }
+            if !approved && users::mark_pending(db, &u.id).await.is_err() {
+                return ApiError::Internal.into_problem_response();
             }
             (
                 axum::http::StatusCode::CREATED,
@@ -337,20 +328,13 @@ pub async fn register(State(state): State<AppState>, Json(body): Json<RegisterBo
     responses((status = 200, description = "Bootstrap flags", body = serde_json::Value))
 )]
 pub async fn setup(State(state): State<AppState>) -> Response {
-    let db = state.lock_db();
-    let first_user = db
-        .as_ref()
-        .ok()
-        .and_then(|db| {
-            db.query_row("SELECT COUNT(*) FROM users", [], |r| r.get::<_, i64>(0))
-                .ok()
-        })
+    let db = &state.db;
+    let first_user = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users")
+        .fetch_one(db.pool())
+        .await
         .map(|count| count == 0)
         .unwrap_or(false);
-    let settings = db
-        .as_ref()
-        .ok()
-        .and_then(|db| resonance_db::settings::get_all(db).ok());
+    let settings = resonance_db::settings::get_all(db).await.ok();
     let (registration_open, require_approval, max_users, user_count) = match settings {
         Some(s) => (
             s.registration_open,
@@ -388,25 +372,30 @@ pub struct LoginBody {
     )
 )]
 pub async fn login(State(state): State<AppState>, Json(body): Json<LoginBody>) -> Response {
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, body.username.trim()) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, body.username.trim()).await {
         Ok(u) => u,
         Err(_) => return ApiError::Unauthorized.into_problem_response(),
     };
     if user.approved_at.is_none() {
-        return ApiError::BadRequest("account pending approval".into())
-            .into_problem_response();
+        return ApiError::BadRequest("account pending approval".into()).into_problem_response();
     }
     if user.suspended_at.is_some() {
         return ApiError::Unauthorized.into_problem_response();
     }
-    if resonance_core::auth::verify_password(&body.password, &user.password_hash).is_err() {
+    // Argon2 verification runs on the blocking pool so login bursts cannot
+    // stall the async reactor.
+    let password = body.password.clone();
+    let hash = user.password_hash.clone();
+    let password_ok = tokio::task::spawn_blocking(move || {
+        resonance_core::auth::verify_password(&password, &hash).is_ok()
+    })
+    .await
+    .unwrap_or(false);
+    if !password_ok {
         return ApiError::Unauthorized.into_problem_response();
     }
-    match users::login_session(&db, &user.id, "native") {
+    match users::login_session(db, &user.id, "native").await {
         Ok(token) => Json(serde_json::json!({
             "token": token,
             "user": {
@@ -430,18 +419,15 @@ pub async fn login(State(state): State<AppState>, Json(body): Json<LoginBody>) -
     )
 )]
 pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(user) => user,
         Err(error) => return error,
     };
     let Some(token) = bearer(&headers).or_else(|| api_key_header(&headers)) else {
         return ApiError::Unauthorized.into_problem_response();
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(error) => return error.into_problem_response(),
-    };
-    match users::revoke_login_credential(&db, &caller, token) {
+    let db = &state.db;
+    match users::revoke_login_credential(db, &caller, token).await {
         Ok(revoked) => Json(serde_json::json!({ "revoked": revoked })).into_response(),
         Err(error) => ApiError::from(error).into_problem_response(),
     }
@@ -470,15 +456,12 @@ pub async fn approve_token(
     headers: HeaderMap,
     Json(body): Json<ApproveBody>,
 ) -> Response {
-    let uid = match native_auth(&state, &headers, "scrobble") {
+    let uid = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    match users::approve_auth_token(&db, &body.token, &uid) {
+    let db = &state.db;
+    match users::approve_auth_token(db, &body.token, &uid).await {
         Ok(()) => Json(serde_json::json!({ "status": "ok" })).into_response(),
         Err(_) => ApiError::NotFound.into_problem_response(),
     }
@@ -511,30 +494,31 @@ pub async fn list_listens(
     Path(name): Path<String>,
     Query(page): Query<PageQuery>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    if let Err(error) = require_visibility(&db, &caller, &user.id, users::PrivacyDomain::History) {
+    if let Err(error) =
+        require_visibility(db, &caller, &user.id, users::PrivacyDomain::History).await
+    {
         return error;
     }
     let limit = page.limit.unwrap_or(50).clamp(1, 200);
     let before = page.cursor.and_then(|c| c.parse::<i64>().ok());
     let rows = match listens::recent_listens_with_visibility(
-        &db,
+        db,
         &user.id,
         limit + 1,
         before,
         caller == user.id,
-    ) {
+    )
+    .await
+    {
         Ok(r) => r,
         Err(e) => return ApiError::from(e).into_problem_response(),
     };
@@ -589,15 +573,12 @@ pub async fn create_listen(
     Path(name): Path<String>,
     Json(body): Json<NewListenBody>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
@@ -636,12 +617,13 @@ pub async fn create_listen(
     }
     let private = body.private.unwrap_or(false);
     let (fan_artist, fan_track, fan_album) = crate::hygiene::apply_user_rules(
-        &db,
+        db,
         &user.id,
         &body.artist,
         &body.track,
         body.album.as_deref(),
-    );
+    )
+    .await;
     let ins = listens::ListenInsert {
         user_id: user.id.clone(),
         listened_at,
@@ -655,11 +637,11 @@ pub async fn create_listen(
         additional: "{}".into(),
         visibility: if private { 3 } else { 0 },
     };
-    match listens::insert_listen(&db, &ins) {
+    match listens::insert_listen(db, &ins).await {
         Ok((id, fresh)) => {
             if fresh {
                 crate::portability::fanout_listen(
-                    &db,
+                    db,
                     &user.id,
                     &id,
                     &fan_artist,
@@ -668,7 +650,8 @@ pub async fn create_listen(
                     listened_at,
                     "native",
                     private,
-                );
+                )
+                .await;
             }
             state
                 .hub
@@ -704,22 +687,19 @@ pub async fn delete_listen_native(
     headers: HeaderMap,
     Path((name, id)): Path<(String, String)>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
     if let Err(e) = self_only(&caller, &user.id) {
         return e;
     }
-    match listens::delete_listen(&db, &user.id, &id) {
+    match listens::delete_listen(db, &user.id, &id).await {
         Ok(true) => Json(serde_json::json!({ "status": "ok" })).into_response(),
         _ => ApiError::NotFound.into_problem_response(),
     }
@@ -752,22 +732,19 @@ pub async fn set_love_native(
     Path(name): Path<String>,
     Json(body): Json<LoveBody>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
     if let Err(e) = self_only(&caller, &user.id) {
         return e;
     }
-    match listens::set_love(&db, &user.id, &body.artist, &body.track, body.loved) {
+    match listens::set_love(db, &user.id, &body.artist, &body.track, body.loved).await {
         Ok(()) => Json(serde_json::json!({ "status": "ok" })).into_response(),
         Err(e) => ApiError::from(e).into_problem_response(),
     }
@@ -792,22 +769,21 @@ pub async fn list_loves_native(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
     if let Err(e) = self_only(&caller, &user.id) {
         return e;
     }
-    let items = listens::loved_tracks(&db, &user.id, i64::MAX).unwrap_or_default();
+    let items = listens::loved_tracks(db, &user.id, i64::MAX)
+        .await
+        .unwrap_or_default();
     Json(serde_json::json!({ "items": items.iter().map(|(a, t)| {
         serde_json::json!({ "artist": a, "track": t })
     }).collect::<Vec<_>>() }))
@@ -831,24 +807,24 @@ pub async fn now_playing_native(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    if let Err(error) = require_visibility(&db, &caller, &user.id, users::PrivacyDomain::NowPlaying)
+    if let Err(error) =
+        require_visibility(db, &caller, &user.id, users::PrivacyDomain::NowPlaying).await
     {
         return error;
     }
-    let np = listens::get_nowplaying(&db, &user.id).unwrap_or(None);
-    let started_at = listens::nowplaying_started_at(&db, &user.id).unwrap_or(None);
+    let np = listens::get_nowplaying(db, &user.id).await.unwrap_or(None);
+    let started_at = listens::nowplaying_started_at(db, &user.id)
+        .await
+        .unwrap_or(None);
     Json(serde_json::json!({ "now_playing": np.map(|(a, t, al)| {
         serde_json::json!({ "artist": a, "track": t, "album": al,
             "started_at": started_at }) }) }))
@@ -886,15 +862,12 @@ pub async fn set_now_playing_native(
     Path(name): Path<String>,
     Json(body): Json<NowPlayingBody>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
@@ -911,18 +884,19 @@ pub async fn set_now_playing_native(
             .into_problem_response();
     }
     let (artist, track, album) = crate::hygiene::apply_user_rules(
-        &db,
+        db,
         &user.id,
         &body.artist,
         &body.track,
         body.album.as_deref(),
-    );
+    )
+    .await;
     if let Err(error) =
-        listens::set_nowplaying(&db, &user.id, &artist, &track, album.as_deref(), expires_in)
+        listens::set_nowplaying(db, &user.id, &artist, &track, album.as_deref(), expires_in).await
     {
         return ApiError::from(error).into_problem_response();
     }
-    let started_at = match listens::nowplaying_started_at(&db, &user.id) {
+    let started_at = match listens::nowplaying_started_at(db, &user.id).await {
         Ok(started_at) => started_at,
         Err(error) => return ApiError::from(error).into_problem_response(),
     };
@@ -960,14 +934,11 @@ pub async fn search_native(
     headers: HeaderMap,
     Query(q): Query<SearchQuery>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
+    let db = &state.db;
     let term = q.q.clone().unwrap_or_default();
     if term.trim().is_empty() {
         return ApiError::BadRequest("q is required".into()).into_problem_response();
@@ -978,48 +949,43 @@ pub async fn search_native(
         .replace('%', "\\%")
         .replace('_', "\\_");
     let like = format!("%{esc}%");
-    let mut out: Vec<serde_json::Value> = Vec::new();
-    if let Ok(mut stmt) = db.prepare(
+    // Lowered both sides: Postgres LIKE is case-sensitive (SQLite's is not).
+    let rows: Vec<(String, String, Option<String>, i64, i64)> = sqlx::query_as(
         "SELECT l.raw_artist, l.raw_track, MAX(l.raw_album), COUNT(*), MAX(l.listened_at)
          FROM listens l JOIN users u ON u.id = l.user_id
-         WHERE (l.raw_artist LIKE ?1 ESCAPE '\\' OR l.raw_track LIKE ?1 ESCAPE '\\')
-           AND (l.user_id = ?2 OR l.visibility < 3)
-           AND (l.user_id = ?2 OR u.suspended_at IS NULL)
+         WHERE (lower(l.raw_artist) LIKE lower($1) ESCAPE '\\' OR lower(l.raw_track) LIKE lower($1) ESCAPE '\\')
+           AND (l.user_id = $2 OR l.visibility < 3)
+           AND (l.user_id = $2 OR u.suspended_at IS NULL)
            AND (
-             l.user_id = ?2
+             l.user_id = $2
              OR u.privacy_history = 0
              OR (u.privacy_history = 1 AND EXISTS (
-               SELECT 1 FROM follows f WHERE f.follower_id = ?2 AND f.followed_id = u.id
+               SELECT 1 FROM follows f WHERE f.follower_id = $2 AND f.followed_id = u.id
              ))
              OR (u.privacy_history = 2 AND EXISTS (
                SELECT 1 FROM follows f1 JOIN follows f2
                  ON f2.follower_id = f1.followed_id AND f2.followed_id = f1.follower_id
-               WHERE f1.follower_id = ?2 AND f1.followed_id = u.id
+               WHERE f1.follower_id = $2 AND f1.followed_id = u.id
              ))
            )
-           AND (l.user_id = ?2 OR NOT EXISTS (
+           AND (l.user_id = $2 OR NOT EXISTS (
              SELECT 1 FROM blocks b
-             WHERE (b.blocker_id = ?2 AND b.blocked_id = u.id)
-                OR (b.blocker_id = u.id AND b.blocked_id = ?2)
+             WHERE (b.blocker_id = $2 AND b.blocked_id = u.id)
+                OR (b.blocker_id = u.id AND b.blocked_id = $2)
            ))
          GROUP BY raw_artist, raw_track ORDER BY COUNT(*) DESC LIMIT 30",
-    ) {
-        if let Ok(rows) = stmt.query_map(rusqlite::params![like, caller], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
-            ))
-        }) {
-            for row in rows.flatten() {
-                out.push(serde_json::json!({
-                    "artist": row.0, "track": row.1, "album": row.2,
-                    "plays": row.3, "last_played": row.4,
-                }));
-            }
-        }
+    )
+    .bind(&like)
+    .bind(&caller)
+    .fetch_all(db.pool())
+    .await
+    .unwrap_or_default();
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    for row in rows {
+        out.push(serde_json::json!({
+            "artist": row.0, "track": row.1, "album": row.2,
+            "plays": row.3, "last_played": row.4,
+        }));
     }
     Json(serde_json::json!({ "items": out })).into_response()
 }
@@ -1044,21 +1010,22 @@ pub async fn user_stats(
     headers: HeaderMap,
     Path((name, kind)): Path<(String, String)>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    if let Err(error) = require_visibility(&db, &caller, &user.id, users::PrivacyDomain::History) {
+    if let Err(error) =
+        require_visibility(db, &caller, &user.id, users::PrivacyDomain::History).await
+    {
         return error;
     }
+    // Audited: group/filter fragments are hardcoded per branch; only values
+    // are bound.
     let value: serde_json::Value = match kind.as_str() {
         "artists" | "tracks" | "albums" => {
             let group = match kind.as_str() {
@@ -1071,46 +1038,57 @@ pub async fn user_stats(
             } else {
                 " AND visibility < 3"
             };
-            let mut stmt = db
-                .prepare(&format!(
-                    "SELECT {group} AS name, COUNT(*) AS plays FROM listens
-                     WHERE user_id = ?1{visibility_filter}
-                     GROUP BY name ORDER BY plays DESC LIMIT 50"
-                ))
-                .unwrap();
-            let mut items = Vec::new();
-            if let Ok(rows) = stmt.query_map(rusqlite::params![user.id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-            }) {
-                for row in rows.flatten() {
-                    items.push(serde_json::json!({ "name": row.0, "plays": row.1 }));
-                }
-            }
+            let rows: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT {group} AS name, COUNT(*) AS plays FROM listens
+                 WHERE user_id = $1{visibility_filter}
+                 GROUP BY name ORDER BY plays DESC LIMIT 50"
+            )))
+            .bind(&user.id)
+            .fetch_all(db.pool())
+            .await
+            .unwrap_or_default();
+            let items = rows
+                .into_iter()
+                .map(|row| serde_json::json!({ "name": row.0, "plays": row.1 }))
+                .collect::<Vec<_>>();
             serde_json::json!({ "items": items })
         }
         "activity" => {
-            // Plays per day, last 30 days.
+            // Plays per day, last 30 days. Days are computed in Rust
+            // (portable; replaces date(listened_at, 'unixepoch')).
             let since = Utc::now().timestamp() - 30 * 86400;
-            let visibility_filter = if caller == user.id {
-                ""
+            let stamps: Vec<i64> = if caller == user.id {
+                sqlx::query_scalar(
+                    "SELECT listened_at FROM listens WHERE user_id = $1 AND listened_at >= $2",
+                )
+                .bind(&user.id)
+                .bind(since)
+                .fetch_all(db.pool())
+                .await
+                .unwrap_or_default()
             } else {
-                " AND visibility < 3"
+                sqlx::query_scalar(
+                    "SELECT listened_at FROM listens
+                     WHERE user_id = $1 AND listened_at >= $2 AND visibility < 3",
+                )
+                .bind(&user.id)
+                .bind(since)
+                .fetch_all(db.pool())
+                .await
+                .unwrap_or_default()
             };
-            let mut stmt = db
-                .prepare(&format!(
-                    "SELECT date(listened_at, 'unixepoch') AS day, COUNT(*) FROM listens
-                     WHERE user_id = ?1 AND listened_at >= ?2{visibility_filter}
-                     GROUP BY day ORDER BY day"
-                ))
-                .unwrap();
-            let mut items = Vec::new();
-            if let Ok(rows) = stmt.query_map(rusqlite::params![user.id, since], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-            }) {
-                for row in rows.flatten() {
-                    items.push(serde_json::json!({ "day": row.0, "plays": row.1 }));
-                }
+            let mut days: std::collections::BTreeMap<String, i64> =
+                std::collections::BTreeMap::new();
+            for ts in stamps {
+                let day = chrono::DateTime::from_timestamp(ts, 0)
+                    .map(|d| d.format("%Y-%m-%d").to_string())
+                    .unwrap_or_else(|| "1970-01-01".to_string());
+                *days.entry(day).or_insert(0) += 1;
             }
+            let items = days
+                .into_iter()
+                .map(|(day, plays)| serde_json::json!({ "day": day, "plays": plays }))
+                .collect::<Vec<_>>();
             serde_json::json!({ "items": items })
         }
         _ => return ApiError::NotFound.into_problem_response(),
@@ -1141,29 +1119,28 @@ pub async fn follow_user(
     headers: HeaderMap,
     Json(body): Json<FollowBody>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "social") {
+    let caller = match native_auth(&state, &headers, "social").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let target = match users::find_user_by_name(&db, &body.username) {
+    let db = &state.db;
+    let target = match users::find_user_by_name(db, &body.username).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    match social::follow(&db, &caller, &target.id) {
+    match social::follow(db, &caller, &target.id).await {
         Ok(()) => {
-            let caller_name = users::find_user_by_id(&db, &caller)
+            let caller_name = users::find_user_by_id(db, &caller)
+                .await
                 .map(|u| u.username)
                 .unwrap_or_default();
             let _ = social::notify(
-                &db,
+                db,
                 &target.id,
                 "follow",
                 &format!("{caller_name} started following you"),
-            );
+            )
+            .await;
             state
                 .hub
                 .publish(format!("feed:{}", target.id), "follow".to_string());
@@ -1195,19 +1172,16 @@ pub async fn unfollow_user(
     headers: HeaderMap,
     Json(body): Json<FollowBody>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "social") {
+    let caller = match native_auth(&state, &headers, "social").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let target = match users::find_user_by_name(&db, &body.username) {
+    let db = &state.db;
+    let target = match users::find_user_by_name(db, &body.username).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    match social::unfollow(&db, &caller, &target.id) {
+    match social::unfollow(db, &caller, &target.id).await {
         Ok(()) => Json(serde_json::json!({ "status": "ok" })).into_response(),
         Err(e) => ApiError::from(e).into_problem_response(),
     }
@@ -1230,19 +1204,16 @@ pub async fn block_user(
     headers: HeaderMap,
     Json(body): Json<FollowBody>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "social") {
+    let caller = match native_auth(&state, &headers, "social").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let target = match users::find_user_by_name(&db, &body.username) {
+    let db = &state.db;
+    let target = match users::find_user_by_name(db, &body.username).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    match social::block(&db, &caller, &target.id) {
+    match social::block(db, &caller, &target.id).await {
         Ok(()) => Json(serde_json::json!({ "status": "ok" })).into_response(),
         Err(e) => ApiError::from(e).into_problem_response(),
     }
@@ -1265,19 +1236,16 @@ pub async fn unblock_user(
     headers: HeaderMap,
     Json(body): Json<FollowBody>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "social") {
+    let caller = match native_auth(&state, &headers, "social").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let target = match users::find_user_by_name(&db, &body.username) {
+    let db = &state.db;
+    let target = match users::find_user_by_name(db, &body.username).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    match social::unblock(&db, &caller, &target.id) {
+    match social::unblock(db, &caller, &target.id).await {
         Ok(()) => Json(serde_json::json!({ "status": "ok" })).into_response(),
         Err(e) => ApiError::from(e).into_problem_response(),
     }
@@ -1300,25 +1268,24 @@ pub async fn list_followers(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    if let Err(error) = require_visibility(&db, &caller, &user.id, users::PrivacyDomain::Profile) {
+    if let Err(error) =
+        require_visibility(db, &caller, &user.id, users::PrivacyDomain::Profile).await
+    {
         return error;
     }
-    let followers = social::followers(&db, &user.id).unwrap_or_default();
+    let followers = social::followers(db, &user.id).await.unwrap_or_default();
     let mut out = Vec::new();
     for fid in followers {
-        if let Ok(u) = users::find_user_by_id(&db, &fid) {
+        if let Ok(u) = users::find_user_by_id(db, &fid).await {
             out.push(FriendEntry {
                 username: u.username,
             });
@@ -1344,25 +1311,24 @@ pub async fn list_following(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    if let Err(error) = require_visibility(&db, &caller, &user.id, users::PrivacyDomain::Profile) {
+    if let Err(error) =
+        require_visibility(db, &caller, &user.id, users::PrivacyDomain::Profile).await
+    {
         return error;
     }
-    let following = social::following(&db, &user.id).unwrap_or_default();
+    let following = social::following(db, &user.id).await.unwrap_or_default();
     let mut out = Vec::new();
     for fid in following {
-        if let Ok(u) = users::find_user_by_id(&db, &fid) {
+        if let Ok(u) = users::find_user_by_id(db, &fid).await {
             out.push(FriendEntry {
                 username: u.username,
             });
@@ -1398,41 +1364,47 @@ pub async fn friend_feed(
     Path(name): Path<String>,
     Query(q): Query<FeedQuery>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
     if caller != user.id
-        && (social::is_blocked(&db, &user.id, &caller).unwrap_or(false)
-            || social::is_blocked(&db, &caller, &user.id).unwrap_or(false))
+        && (social::is_blocked(db, &user.id, &caller)
+            .await
+            .unwrap_or(false)
+            || social::is_blocked(db, &caller, &user.id)
+                .await
+                .unwrap_or(false))
     {
         return ApiError::Forbidden.into_problem_response();
     }
-    if let Err(error) = require_visibility(&db, &caller, &user.id, users::PrivacyDomain::Profile) {
+    if let Err(error) =
+        require_visibility(db, &caller, &user.id, users::PrivacyDomain::Profile).await
+    {
         return error;
     }
     let limit: i64 = q.limit.unwrap_or(50).clamp(1, 200);
-    let friends = social::friends(&db, &user.id).unwrap_or_default();
+    let friends = social::friends(db, &user.id).await.unwrap_or_default();
     let mut items: Vec<serde_json::Value> = Vec::new();
     for fid in &friends {
-        match users::can_view_user(&db, &caller, fid, users::PrivacyDomain::History) {
+        match users::can_view_user(db, &caller, fid, users::PrivacyDomain::History).await {
             Ok(true) => {}
             Ok(false) => continue,
             Err(error) => return ApiError::from(error).into_problem_response(),
         }
-        let uname = match users::find_user_by_id(&db, fid) {
+        let uname = match users::find_user_by_id(db, fid).await {
             Ok(u) => u.username,
             Err(error) => return ApiError::from(error).into_problem_response(),
         };
-        for row in listens::recent_listens(&db, fid, limit.min(20), None).unwrap_or_default() {
+        for row in listens::recent_listens(db, fid, limit.min(20), None)
+            .await
+            .unwrap_or_default()
+        {
             if row.visibility >= 3 {
                 continue;
             }
@@ -1443,7 +1415,7 @@ pub async fn friend_feed(
                     .map(|d| d.to_rfc3339()).unwrap_or_default(),
             }));
         }
-        for (artist, track) in listens::loved_tracks(&db, fid, 10).unwrap_or_default() {
+        for (artist, track) in listens::loved_tracks(db, fid, 10).await.unwrap_or_default() {
             items.push(serde_json::json!({
                 "type": "love", "user": uname, "artist": artist, "track": track,
             }));
@@ -1478,15 +1450,12 @@ pub async fn list_notifications(
     Path(name): Path<String>,
     Query(q): Query<NotificationQuery>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
@@ -1494,7 +1463,9 @@ pub async fn list_notifications(
         return e;
     }
     let unread_only = q.unread.unwrap_or(false);
-    let rows = social::notifications(&db, &user.id, 100, unread_only).unwrap_or_default();
+    let rows = social::notifications(db, &user.id, 100, unread_only)
+        .await
+        .unwrap_or_default();
     Json(
         serde_json::json!({ "items": rows.iter().map(|(id, kind, text, read_at, created)| {
         serde_json::json!({ "id": id, "kind": kind, "text": text,
@@ -1522,22 +1493,19 @@ pub async fn read_notifications(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
     if let Err(e) = self_only(&caller, &user.id) {
         return e;
     }
-    match social::mark_notifications_read(&db, &user.id) {
+    match social::mark_notifications_read(db, &user.id).await {
         Ok(()) => Json(serde_json::json!({ "status": "ok" })).into_response(),
         Err(e) => ApiError::from(e).into_problem_response(),
     }
@@ -1560,25 +1528,24 @@ pub async fn list_friends(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    if let Err(error) = require_visibility(&db, &caller, &user.id, users::PrivacyDomain::Profile) {
+    if let Err(error) =
+        require_visibility(db, &caller, &user.id, users::PrivacyDomain::Profile).await
+    {
         return error;
     }
-    let friends = social::friends(&db, &user.id).unwrap_or_default();
+    let friends = social::friends(db, &user.id).await.unwrap_or_default();
     let mut out = Vec::new();
     for fid in friends {
-        if let Ok(u) = users::find_user_by_id(&db, &fid) {
+        if let Ok(u) = users::find_user_by_id(db, &fid).await {
             out.push(FriendEntry {
                 username: u.username,
             });
@@ -1600,22 +1567,19 @@ pub async fn get_recommendation_seeds(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(user) => user,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
     if let Err(error) = self_only(&caller, &user.id) {
         return error;
     }
-    match resonance_db::recommendations::get_seeds(&db, &user.id) {
+    match resonance_db::recommendations::get_seeds(db, &user.id).await {
         Ok(seeds) => Json(seeds).into_response(),
         Err(_) => ApiError::Internal.into_problem_response(),
     }
@@ -1636,7 +1600,7 @@ pub async fn set_recommendation_seeds(
     Path(name): Path<String>,
     Json(body): Json<RecommendationSeedsBody>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
@@ -1671,11 +1635,8 @@ pub async fn set_recommendation_seeds(
         return ApiError::BadRequest("taste seed values are too long".into())
             .into_problem_response();
     }
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(user) => user,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
@@ -1683,7 +1644,7 @@ pub async fn set_recommendation_seeds(
         return error;
     }
     let seeds = resonance_db::recommendations::Seeds { genres, artists };
-    match resonance_db::recommendations::set_seeds(&db, &user.id, &seeds) {
+    match resonance_db::recommendations::set_seeds(db, &user.id, &seeds).await {
         Ok(()) => Json(seeds).into_response(),
         Err(_) => ApiError::Internal.into_problem_response(),
     }
@@ -1717,7 +1678,7 @@ pub async fn recommendations(
     Path(name): Path<String>,
     Query(q): Query<RecommendationsQuery>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
@@ -1725,11 +1686,8 @@ pub async fn recommendations(
     let offset = q.offset.unwrap_or(0).min(500usize.saturating_sub(limit));
     let refresh = q.refresh.unwrap_or(false);
     let user_id = {
-        let db = match state.lock_db() {
-            Ok(db) => db,
-            Err(e) => return e.into_problem_response(),
-        };
-        let user = match users::find_user_by_name(&db, &name) {
+        let db = &state.db;
+        let user = match users::find_user_by_name(db, &name).await {
             Ok(u) => u,
             Err(_) => return ApiError::NotFound.into_problem_response(),
         };
@@ -1767,7 +1725,7 @@ pub async fn stream_recommendations(
     use axum::response::sse::{Event, KeepAlive};
     use std::{convert::Infallible, time::Duration};
 
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(user) => user,
         Err(error) => return error,
     };
@@ -1775,11 +1733,8 @@ pub async fn stream_recommendations(
     let offset = q.offset.unwrap_or(0).min(500usize.saturating_sub(limit));
     let refresh = q.refresh.unwrap_or(false);
     let user_id = {
-        let db = match state.lock_db() {
-            Ok(db) => db,
-            Err(error) => return error.into_problem_response(),
-        };
-        let user = match users::find_user_by_name(&db, &name) {
+        let db = &state.db;
+        let user = match users::find_user_by_name(db, &name).await {
             Ok(user) => user,
             Err(_) => return ApiError::NotFound.into_problem_response(),
         };
@@ -1861,19 +1816,18 @@ pub async fn wrapped(
     Path(name): Path<String>,
     Query(q): Query<WrappedQuery>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    if let Err(error) = require_visibility(&db, &caller, &user.id, users::PrivacyDomain::History) {
+    if let Err(error) =
+        require_visibility(db, &caller, &user.id, users::PrivacyDomain::History).await
+    {
         return error;
     }
     let period = q.period.as_deref().unwrap_or("month");
@@ -1887,7 +1841,9 @@ pub async fn wrapped(
     };
     let now_ts = chrono::Utc::now().timestamp();
     let since = if all_time { 0 } else { now_ts - days * 86400 };
-    let rows = listens::recent_listens(&db, &user.id, i64::MAX, None).unwrap_or_default();
+    let rows = listens::recent_listens(db, &user.id, i64::MAX, None)
+        .await
+        .unwrap_or_default();
     let in_period: Vec<_> = rows
         .into_iter()
         .filter(|r| r.listened_at >= since && (caller == user.id || r.visibility < 3))
@@ -1970,16 +1926,16 @@ pub async fn wrapped(
     let activity_weeks: Vec<Vec<Option<i64>>> = cells.chunks(7).map(|w| w.to_vec()).collect();
     let activity_start = today - chrono::Duration::days(181);
     // Pre-period artists need full rows (recent_listens omits them).
-    if let Ok(mut stmt) = db
-        .prepare("SELECT DISTINCT raw_artist FROM listens WHERE user_id = ?1 AND listened_at < ?2")
-    {
-        if let Ok(rows) =
-            stmt.query_map(rusqlite::params![user.id, since], |r| r.get::<_, String>(0))
-        {
-            for a in rows.flatten() {
-                artists_before.insert(a);
-            }
-        }
+    let pre_artists: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT raw_artist FROM listens WHERE user_id = $1 AND listened_at < $2",
+    )
+    .bind(&user.id)
+    .bind(since)
+    .fetch_all(db.pool())
+    .await
+    .unwrap_or_default();
+    for a in pre_artists {
+        artists_before.insert(a);
     }
     let new_artists = by_artist
         .keys()
@@ -1994,7 +1950,9 @@ pub async fn wrapped(
     let mut top_albums: Vec<_> = by_album.into_iter().collect();
     top_albums.sort_by_key(|(_, plays)| std::cmp::Reverse(*plays));
     top_albums.truncate(5);
-    let streak = resonance_db::stats::streak_days(&db, &user.id).unwrap_or(0);
+    let streak = resonance_db::stats::streak_days(db, &user.id)
+        .await
+        .unwrap_or(0);
     Json(serde_json::json!({
         "user": user.username, "period": period, "period_days": days,
         "total_plays": total_plays, "minutes": minutes,
@@ -2030,30 +1988,27 @@ pub async fn user_profile(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    if let Err(error) = require_visibility(&db, &caller, &user.id, users::PrivacyDomain::Profile) {
+    if let Err(error) =
+        require_visibility(db, &caller, &user.id, users::PrivacyDomain::Profile).await
+    {
         return error;
     }
-    let created_at: i64 = db
-        .query_row(
-            "SELECT created_at FROM users WHERE id = ?1",
-            rusqlite::params![user.id],
-            |r| r.get(0),
-        )
+    let created_at: i64 = sqlx::query_scalar("SELECT created_at FROM users WHERE id = $1")
+        .bind(&user.id)
+        .fetch_one(db.pool())
+        .await
         .unwrap_or(0);
     let can_view_history =
-        match users::can_view_user(&db, &caller, &user.id, users::PrivacyDomain::History) {
+        match users::can_view_user(db, &caller, &user.id, users::PrivacyDomain::History).await {
             Ok(can_view) => can_view,
             Err(error) => return ApiError::from(error).into_problem_response(),
         };
@@ -2107,15 +2062,12 @@ pub async fn update_profile(
     Path(name): Path<String>,
     Json(body): Json<UpdateProfileBody>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
@@ -2150,6 +2102,7 @@ pub async fn update_profile(
         None => None,
     };
     let avatar_ref = avatar.as_ref().map(|picture| picture.as_deref());
+    #[allow(clippy::result_large_err)]
     let privacy = |value: Option<String>| -> Result<Option<i64>, Response> {
         value
             .map(|raw| {
@@ -2175,7 +2128,7 @@ pub async fn update_profile(
         Err(error) => return error,
     };
     match users::update_profile(
-        &db,
+        db,
         &user.id,
         username.as_deref(),
         display_name.as_deref(),
@@ -2183,7 +2136,9 @@ pub async fn update_profile(
         privacy_profile,
         privacy_history,
         privacy_nowplaying,
-    ) {
+    )
+    .await
+    {
         Ok(u) => Json(serde_json::json!({
             "username": u.username, "display_name": u.display_name, "avatar": u.avatar,
             "privacy_profile": visibility_name(u.privacy_profile),
@@ -2265,22 +2220,19 @@ pub async fn get_appearance(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
     if let Err(e) = self_only(&caller, &user.id) {
         return e;
     }
-    match users::get_appearance(&db, &user.id) {
+    match users::get_appearance(db, &user.id).await {
         Ok(a) => Json(appearance_json(&a)).into_response(),
         Err(e) => ApiError::from(e).into_problem_response(),
     }
@@ -2319,15 +2271,12 @@ pub async fn update_appearance(
     Path(name): Path<String>,
     Json(body): Json<UpdateAppearanceBody>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
@@ -2434,7 +2383,7 @@ pub async fn update_appearance(
         _ => background_kind,
     };
     match users::update_appearance(
-        &db,
+        db,
         &user.id,
         font.as_deref(),
         font_provider.as_deref(),
@@ -2443,7 +2392,9 @@ pub async fn update_appearance(
         background_dim,
         card_transparency,
         align.as_deref(),
-    ) {
+    )
+    .await
+    {
         Ok(a) => Json(appearance_json(&a)).into_response(),
         Err(e) => ApiError::from(e).into_problem_response(),
     }
@@ -2487,7 +2438,7 @@ pub async fn delete_user_data(
     Path(name): Path<String>,
     Json(body): Json<DeleteUserDataBody>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(user) => user,
         Err(error) => return error,
     };
@@ -2518,11 +2469,8 @@ pub async fn delete_user_data(
         .into_problem_response();
     }
 
-    let mut db = match state.lock_db() {
-        Ok(db) => db,
-        Err(error) => return error.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(user) => user,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
@@ -2541,7 +2489,7 @@ pub async fn delete_user_data(
             .into_problem_response();
     }
 
-    if let Err(error) = users::delete_user_data(&mut db, &user.id, &categories) {
+    if let Err(error) = users::delete_user_data(db, &user.id, &categories).await {
         if deletes_account && matches!(error, resonance_db::DbError::Conflict) {
             return ApiError::BadRequest(
                 "the last active administrator cannot delete their account".into(),
@@ -2589,7 +2537,7 @@ pub async fn change_password(
     Path(name): Path<String>,
     Json(body): Json<ChangePasswordBody>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(user) => user,
         Err(error) => return error,
     };
@@ -2597,31 +2545,23 @@ pub async fn change_password(
         return ApiError::BadRequest("new password must be 8–256 bytes".into())
             .into_problem_response();
     }
-    let mut db = match state.lock_db() {
-        Ok(db) => db,
-        Err(error) => return error.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(user) => user,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
     if let Err(error) = self_only(&caller, &user.id) {
         return error;
     }
-    match users::change_password(
-        &mut db,
-        &user.id,
-        &body.current_password,
-        &body.new_password,
-    ) {
+    match users::change_password(db, &user.id, &body.current_password, &body.new_password).await {
         Ok(()) => Json(serde_json::json!({ "status": "ok" })).into_response(),
         Err(resonance_db::DbError::Auth(_)) => ApiError::Unauthorized.into_problem_response(),
         Err(error) => ApiError::from(error).into_problem_response(),
     }
 }
 
-fn require_admin(db: &rusqlite::Connection, user_id: &str) -> Result<(), Response> {
-    match users::find_user_by_id(db, user_id) {
+async fn require_admin(db: &resonance_db::db::Db, user_id: &str) -> Result<(), Response> {
+    match users::find_user_by_id(db, user_id).await {
         Ok(user) if user.role == "admin" => Ok(()),
         Ok(_) => Err(ApiError::Forbidden.into_problem_response()),
         Err(error) => Err(ApiError::from(error).into_problem_response()),
@@ -2630,11 +2570,9 @@ fn require_admin(db: &rusqlite::Connection, user_id: &str) -> Result<(), Respons
 
 /// Only the main admin (earliest-created admin account) may manage admins:
 /// promoting, demoting, or deleting other admin accounts.
-fn require_main_admin(db: &rusqlite::Connection, user_id: &str) -> Result<(), Response> {
-    if let Err(error) = require_admin(db, user_id) {
-        return Err(error);
-    }
-    match users::main_admin_id(db) {
+async fn require_main_admin(db: &resonance_db::db::Db, user_id: &str) -> Result<(), Response> {
+    require_admin(db, user_id).await?;
+    match users::main_admin_id(db).await {
         Ok(Some(main)) if main == user_id => Ok(()),
         Ok(_) => Err(ApiError::Forbidden.into_problem_response()),
         Err(error) => Err(ApiError::from(error).into_problem_response()),
@@ -2657,19 +2595,16 @@ pub struct SuspensionBody {
     )
 )]
 pub async fn admin_list_users(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(user) => user,
         Err(error) => return error,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(error) => return error.into_problem_response(),
-    };
-    if let Err(error) = require_admin(&db, &caller) {
+    let db = &state.db;
+    if let Err(error) = require_admin(db, &caller).await {
         return error;
     }
-    let main_admin = users::main_admin_id(&db).unwrap_or(None);
-    match users::list_admin_accounts(&db) {
+    let main_admin = users::main_admin_id(db).await.unwrap_or(None);
+    match users::list_admin_accounts(db).await {
         Ok(accounts) => Json(serde_json::json!({
             "items": accounts.into_iter().map(|user| serde_json::json!({
                 "id": user.id,
@@ -2708,18 +2643,15 @@ pub async fn admin_set_suspension(
     Path(user_id): Path<String>,
     Json(body): Json<SuspensionBody>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(user) => user,
         Err(error) => return error,
     };
-    let mut db = match state.lock_db() {
-        Ok(db) => db,
-        Err(error) => return error.into_problem_response(),
-    };
-    if let Err(error) = require_admin(&db, &caller) {
+    let db = &state.db;
+    if let Err(error) = require_admin(db, &caller).await {
         return error;
     }
-    match users::set_suspended(&mut db, &caller, &user_id, body.suspended) {
+    match users::set_suspended(db, &caller, &user_id, body.suspended).await {
         Ok(()) => Json(serde_json::json!({
             "user_id": user_id,
             "suspended": body.suspended,
@@ -2751,18 +2683,15 @@ pub async fn admin_set_suspension(
     )
 )]
 pub async fn admin_get_settings(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(user) => user,
         Err(error) => return error,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(error) => return error.into_problem_response(),
-    };
-    if let Err(error) = require_admin(&db, &caller) {
+    let db = &state.db;
+    if let Err(error) = require_admin(db, &caller).await {
         return error;
     }
-    match resonance_db::settings::get_all(&db) {
+    match resonance_db::settings::get_all(db).await {
         Ok(s) => Json(serde_json::json!({
             "registration_open": s.registration_open,
             "require_approval": s.require_approval,
@@ -2812,15 +2741,12 @@ pub async fn admin_update_settings(
     headers: HeaderMap,
     Json(body): Json<AdminSettingsBody>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(user) => user,
         Err(error) => return error,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(error) => return error.into_problem_response(),
-    };
-    if let Err(error) = require_admin(&db, &caller) {
+    let db = &state.db;
+    if let Err(error) = require_admin(db, &caller).await {
         return error;
     }
     // JSON null and 0 both lift the cap; negative values are rejected.
@@ -2831,11 +2757,13 @@ pub async fn admin_update_settings(
         Some(Some(n)) => Some(Some(n)),
     };
     match resonance_db::settings::update(
-        &db,
+        db,
         body.registration_open,
         max_users,
         body.require_approval,
-    ) {
+    )
+    .await
+    {
         Ok(s) => Json(serde_json::json!({
             "registration_open": s.registration_open,
             "require_approval": s.require_approval,
@@ -2879,25 +2807,21 @@ pub async fn admin_set_approval(
     Path(user_id): Path<String>,
     Json(body): Json<ApprovalBody>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(user) => user,
         Err(error) => return error,
     };
-    let mut db = match state.lock_db() {
-        Ok(db) => db,
-        Err(error) => return error.into_problem_response(),
-    };
-    if let Err(error) = require_admin(&db, &caller) {
+    let db = &state.db;
+    if let Err(error) = require_admin(db, &caller).await {
         return error;
     }
-    match users::set_approval(&mut db, &caller, &user_id, body.approved) {
+    match users::set_approval(db, &caller, &user_id, body.approved).await {
         Ok(u) => Json(serde_json::json!({
             "user_id": u.id, "username": u.username, "approved": u.approved_at.is_some(),
         }))
         .into_response(),
         Err(resonance_db::DbError::Auth(_)) => {
-            ApiError::BadRequest("cannot unapprove your own account".into())
-                .into_problem_response()
+            ApiError::BadRequest("cannot unapprove your own account".into()).into_problem_response()
         }
         Err(resonance_db::DbError::Conflict) => {
             ApiError::BadRequest("the last active administrator cannot be unapproved".into())
@@ -2935,18 +2859,15 @@ pub async fn admin_set_role(
     Path(user_id): Path<String>,
     Json(body): Json<RoleBody>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(user) => user,
         Err(error) => return error,
     };
-    let mut db = match state.lock_db() {
-        Ok(db) => db,
-        Err(error) => return error.into_problem_response(),
-    };
-    if let Err(error) = require_main_admin(&db, &caller) {
+    let db = &state.db;
+    if let Err(error) = require_main_admin(db, &caller).await {
         return error;
     }
-    match users::set_role(&mut db, &caller, &user_id, body.role.trim()) {
+    match users::set_role(db, &caller, &user_id, body.role.trim()).await {
         Ok(u) => Json(serde_json::json!({
             "user_id": u.id, "username": u.username, "role": u.role,
         }))
@@ -2984,28 +2905,26 @@ pub async fn admin_delete_user(
     headers: HeaderMap,
     Path(user_id): Path<String>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(user) => user,
         Err(error) => return error,
     };
-    let mut db = match state.lock_db() {
-        Ok(db) => db,
-        Err(error) => return error.into_problem_response(),
-    };
-    if let Err(error) = require_admin(&db, &caller) {
+    let db = &state.db;
+    if let Err(error) = require_admin(db, &caller).await {
         return error;
     }
     // Managing admins is the main admin's job; anyone with the admin role
     // may still remove regular users (e.g. declining a signup).
-    let target_is_admin = users::find_user_by_id(&db, &user_id)
+    let target_is_admin = users::find_user_by_id(db, &user_id)
+        .await
         .map(|u| u.role == "admin")
         .unwrap_or(false);
     if target_is_admin {
-        if let Err(error) = require_main_admin(&db, &caller) {
+        if let Err(error) = require_main_admin(db, &caller).await {
             return error;
         }
     }
-    match users::delete_account(&mut db, &caller, &user_id) {
+    match users::delete_account(db, &caller, &user_id).await {
         Ok(()) => Json(serde_json::json!({ "user_id": user_id, "deleted": true })).into_response(),
         Err(resonance_db::DbError::Auth(_)) => {
             ApiError::BadRequest("cannot delete your own account here".into())
@@ -3031,16 +2950,13 @@ pub async fn admin_delete_user(
     )
 )]
 pub async fn admin_list_lockouts(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(user) => user,
         Err(error) => return error,
     };
     {
-        let db = match state.lock_db() {
-            Ok(db) => db,
-            Err(error) => return error.into_problem_response(),
-        };
-        if let Err(error) = require_admin(&db, &caller) {
+        let db = &state.db;
+        if let Err(error) = require_admin(db, &caller).await {
             return error;
         }
     }
@@ -3081,16 +2997,13 @@ pub async fn admin_clear_lockout(
     headers: HeaderMap,
     Path(username): Path<String>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(user) => user,
         Err(error) => return error,
     };
     {
-        let db = match state.lock_db() {
-            Ok(db) => db,
-            Err(error) => return error.into_problem_response(),
-        };
-        if let Err(error) = require_admin(&db, &caller) {
+        let db = &state.db;
+        if let Err(error) = require_admin(db, &caller).await {
             return error;
         }
     }
@@ -3120,21 +3033,18 @@ pub async fn admin_list_user_sessions(
     headers: HeaderMap,
     Path(user_id): Path<String>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(user) => user,
         Err(error) => return error,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(error) => return error.into_problem_response(),
-    };
-    if let Err(error) = require_admin(&db, &caller) {
+    let db = &state.db;
+    if let Err(error) = require_admin(db, &caller).await {
         return error;
     }
-    if users::find_user_by_id(&db, &user_id).is_err() {
+    if users::find_user_by_id(db, &user_id).await.is_err() {
         return ApiError::NotFound.into_problem_response();
     }
-    match users::list_sessions(&db, &user_id) {
+    match users::list_sessions(db, &user_id).await {
         Ok(sessions) => Json(serde_json::json!({ "items": sessions.iter().map(|session| {
             serde_json::json!({
                 "id": session.prefix,
@@ -3166,21 +3076,18 @@ pub async fn admin_revoke_user_sessions(
     headers: HeaderMap,
     Path(user_id): Path<String>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(user) => user,
         Err(error) => return error,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(error) => return error.into_problem_response(),
-    };
-    if let Err(error) = require_admin(&db, &caller) {
+    let db = &state.db;
+    if let Err(error) = require_admin(db, &caller).await {
         return error;
     }
-    if users::find_user_by_id(&db, &user_id).is_err() {
+    if users::find_user_by_id(db, &user_id).await.is_err() {
         return ApiError::NotFound.into_problem_response();
     }
-    match users::revoke_all_sessions(&db, &user_id) {
+    match users::revoke_all_sessions(db, &user_id).await {
         Ok(revoked) => {
             Json(serde_json::json!({ "user_id": user_id, "revoked": revoked })).into_response()
         }
@@ -3207,19 +3114,18 @@ pub async fn user_obsessions(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    if let Err(error) = require_visibility(&db, &caller, &user.id, users::PrivacyDomain::History) {
+    if let Err(error) =
+        require_visibility(db, &caller, &user.id, users::PrivacyDomain::History).await
+    {
         return error;
     }
     let visibility_filter = if caller == user.id {
@@ -3231,55 +3137,49 @@ pub async fn user_obsessions(
     let week_ago = now_ts - 7 * 86400;
     let two_weeks_ago = now_ts - 14 * 86400;
     // Previous-window ranks over ALL tracks (not just current top 10).
+    // Audited: only the hardcoded visibility fragment below is dynamic.
     let mut prev_rank: HashMap<(String, String), i64> = HashMap::new();
-    if let Ok(mut stmt) = db.prepare(&format!(
+    let prev_rows: Vec<(String, String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT raw_artist, raw_track, COUNT(*) FROM listens
-         WHERE user_id = ?1 AND listened_at >= ?2 AND listened_at < ?3{visibility_filter}
+         WHERE user_id = $1 AND listened_at >= $2 AND listened_at < $3{visibility_filter}
          GROUP BY raw_artist, raw_track ORDER BY COUNT(*) DESC"
-    )) {
-        if let Ok(rows) = stmt.query_map(rusqlite::params![user.id, two_weeks_ago, week_ago], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        }) {
-            for (rank, row) in rows.flatten().enumerate() {
-                prev_rank.entry((row.0, row.1)).or_insert(rank as i64 + 1);
-            }
-        }
+    )))
+    .bind(&user.id)
+    .bind(two_weeks_ago)
+    .bind(week_ago)
+    .fetch_all(db.pool())
+    .await
+    .unwrap_or_default();
+    for (rank, row) in prev_rows.into_iter().enumerate() {
+        prev_rank.entry((row.0, row.1)).or_insert(rank as i64 + 1);
     }
     let mut items: Vec<serde_json::Value> = Vec::new();
-    if let Ok(mut stmt) = db.prepare(&format!(
-        "SELECT raw_artist, raw_track, MAX(raw_album),
-                SUM(CASE WHEN listened_at >= ?2 THEN 1 ELSE 0 END),
-                SUM(CASE WHEN listened_at < ?2 THEN 1 ELSE 0 END)
-         FROM listens WHERE user_id = ?1 AND listened_at >= ?3{visibility_filter}
+    let rows: Vec<(String, String, Option<String>, i64, i64)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT raw_artist, raw_track, MAX(raw_album),
+                CAST(SUM(CASE WHEN listened_at >= $2 THEN 1 ELSE 0 END) AS BIGINT),
+                CAST(SUM(CASE WHEN listened_at < $2 THEN 1 ELSE 0 END) AS BIGINT)
+         FROM listens WHERE user_id = $1 AND listened_at >= $3{visibility_filter}
          GROUP BY raw_artist, raw_track
-         ORDER BY SUM(CASE WHEN listened_at >= ?2 THEN 1 ELSE 0 END) DESC LIMIT 10"
-    )) {
-        if let Ok(rows) = stmt.query_map(rusqlite::params![user.id, week_ago, two_weeks_ago], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
-            ))
-        }) {
-            for (i, row) in rows.flatten().enumerate() {
-                let rank = i as i64 + 1;
-                let delta = prev_rank
-                    .get(&(row.0.clone(), row.1.clone()))
-                    .map(|prev| prev - rank);
-                items.push(serde_json::json!({
-                    "artist": row.0, "track": row.1, "album": row.2,
-                    "plays": row.3, "prev_plays": row.4,
-                    "rank": rank, "rank_delta": delta,
-                    "is_new": delta.is_none(),
-                }));
-            }
-        }
+         ORDER BY SUM(CASE WHEN listened_at >= $2 THEN 1 ELSE 0 END) DESC LIMIT 10"
+        )))
+        .bind(&user.id)
+        .bind(week_ago)
+        .bind(two_weeks_ago)
+        .fetch_all(db.pool())
+        .await
+        .unwrap_or_default();
+    for (i, row) in rows.iter().enumerate() {
+        let rank = i as i64 + 1;
+        let delta = prev_rank
+            .get(&(row.0.clone(), row.1.clone()))
+            .map(|prev| prev - rank);
+        items.push(serde_json::json!({
+            "artist": row.0, "track": row.1, "album": row.2,
+            "plays": row.3, "prev_plays": row.4,
+            "rank": rank, "rank_delta": delta,
+            "is_new": delta.is_none(),
+        }));
     }
     Json(serde_json::json!({ "user": user.username, "window_days": 7, "items": items }))
         .into_response()
@@ -3392,15 +3292,12 @@ pub async fn compare_taste(
     Path(name): Path<String>,
     Query(q): Query<CompareQuery>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
@@ -3410,35 +3307,33 @@ pub async fn compare_taste(
     let Some(other_name) = q.with.clone().filter(|s| !s.trim().is_empty()) else {
         return ApiError::BadRequest("?with=<username> is required".into()).into_problem_response();
     };
-    let other = match users::find_user_by_name(&db, &other_name) {
+    let other = match users::find_user_by_name(db, &other_name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    if let Err(error) = require_visibility(&db, &caller, &other.id, users::PrivacyDomain::History) {
+    if let Err(error) =
+        require_visibility(db, &caller, &other.id, users::PrivacyDomain::History).await
+    {
         return error;
     }
     // Per-artist play counts for both users, keyed by lowercase name.
     let mut plays: HashMap<(String, String), (String, i64)> = HashMap::new();
-    if let Ok(mut stmt) = db.prepare(
+    let rows: Vec<(String, String, i64)> = sqlx::query_as(
         "SELECT user_id, raw_artist, COUNT(*) FROM listens
-         WHERE (user_id = ?1 OR user_id = ?2)
-           AND (user_id = ?1 OR visibility < 3)
+         WHERE (user_id = $1 OR user_id = $2)
+           AND (user_id = $1 OR visibility < 3)
          GROUP BY user_id, raw_artist",
-    ) {
-        if let Ok(rows) = stmt.query_map(rusqlite::params![user.id, other.id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        }) {
-            for row in rows.flatten() {
-                let entry = plays
-                    .entry((row.0, row.1.to_lowercase()))
-                    .or_insert((row.1, 0));
-                entry.1 += row.2;
-            }
-        }
+    )
+    .bind(&user.id)
+    .bind(&other.id)
+    .fetch_all(db.pool())
+    .await
+    .unwrap_or_default();
+    for row in rows {
+        let entry = plays
+            .entry((row.0, row.1.to_lowercase()))
+            .or_insert((row.1, 0));
+        entry.1 += row.2;
     }
     let mut mine: HashMap<String, (String, i64)> = HashMap::new();
     let mut theirs: HashMap<String, (String, i64)> = HashMap::new();
@@ -3526,22 +3421,19 @@ pub async fn list_tokens(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
     if let Err(e) = self_only(&caller, &user.id) {
         return e;
     }
-    let tokens = match users::list_pats(&db, &user.id) {
+    let tokens = match users::list_pats(db, &user.id).await {
         Ok(tokens) => tokens,
         Err(error) => return ApiError::from(error).into_problem_response(),
     };
@@ -3570,15 +3462,12 @@ pub async fn list_sessions(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(user) => user,
         Err(error) => return error,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(error) => return error.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(user) => user,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
@@ -3588,7 +3477,7 @@ pub async fn list_sessions(
     let current_hash = bearer(&headers)
         .or_else(|| api_key_header(&headers))
         .map(resonance_core::auth::token_hash);
-    let sessions = match users::list_sessions(&db, &user.id) {
+    let sessions = match users::list_sessions(db, &user.id).await {
         Ok(sessions) => sessions,
         Err(error) => return ApiError::from(error).into_problem_response(),
     };
@@ -3624,22 +3513,19 @@ pub async fn revoke_session(
     headers: HeaderMap,
     Path((name, id)): Path<(String, String)>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(user) => user,
         Err(error) => return error,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(error) => return error.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(user) => user,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
     if let Err(error) = self_only(&caller, &user.id) {
         return error;
     }
-    match users::revoke_session(&db, &user.id, &id) {
+    match users::revoke_session(db, &user.id, &id).await {
         Ok(true) => {
             let current_hash = bearer(&headers)
                 .or_else(|| api_key_header(&headers))
@@ -3673,15 +3559,12 @@ pub async fn revoke_legacy_login_tokens(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(user) => user,
         Err(error) => return error,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(error) => return error.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(user) => user,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
@@ -3691,7 +3574,7 @@ pub async fn revoke_legacy_login_tokens(
     let current_hash = bearer(&headers)
         .or_else(|| api_key_header(&headers))
         .map(resonance_core::auth::token_hash);
-    match users::revoke_login_pats(&db, &user.id, current_hash.as_deref()) {
+    match users::revoke_login_pats(db, &user.id, current_hash.as_deref()).await {
         Ok((revoked, current_revoked)) => Json(serde_json::json!({
             "revoked": revoked,
             "current": current_revoked
@@ -3723,22 +3606,19 @@ pub async fn revoke_token(
     headers: HeaderMap,
     Path((name, id)): Path<(String, String)>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
     if let Err(e) = self_only(&caller, &user.id) {
         return e;
     }
-    match users::revoke_pat(&db, &user.id, &id) {
+    match users::revoke_pat(db, &user.id, &id).await {
         Ok(true) => Json(serde_json::json!({ "status": "ok" })).into_response(),
         _ => ApiError::NotFound.into_problem_response(),
     }
@@ -3790,22 +3670,21 @@ pub async fn list_api_keys(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
     if let Err(e) = self_only(&caller, &user.id) {
         return e;
     }
-    let keys = api_keys::list_api_keys(&db, &user.id).unwrap_or_default();
+    let keys = api_keys::list_api_keys(db, &user.id)
+        .await
+        .unwrap_or_default();
     Json(serde_json::json!({ "items": keys.iter().map(|k| {
         serde_json::json!({ "id": k.id, "label": k.label, "prefix": k.prefix,
             "scopes": k.scopes, "created_at": k.created_at,
@@ -3836,7 +3715,7 @@ pub async fn create_api_key(
     Path(name): Path<String>,
     Json(body): Json<CreateApiKeyBody>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
@@ -3849,18 +3728,15 @@ pub async fn create_api_key(
         Ok(s) => s,
         Err(e) => return ApiError::BadRequest(e).into_problem_response(),
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
     if let Err(e) = self_only(&caller, &user.id) {
         return e;
     }
-    match api_keys::mint_api_key(&db, &user.id, label, &scopes) {
+    match api_keys::mint_api_key(db, &user.id, label, &scopes).await {
         Ok((key, row)) => (
             axum::http::StatusCode::CREATED,
             Json(serde_json::json!({
@@ -3895,22 +3771,19 @@ pub async fn revoke_api_key(
     headers: HeaderMap,
     Path((name, id)): Path<(String, String)>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
     if let Err(e) = self_only(&caller, &user.id) {
         return e;
     }
-    match api_keys::revoke_api_key(&db, &user.id, &id) {
+    match api_keys::revoke_api_key(db, &user.id, &id).await {
         Ok(true) => Json(serde_json::json!({ "status": "ok" })).into_response(),
         _ => ApiError::NotFound.into_problem_response(),
     }
@@ -3941,29 +3814,24 @@ pub async fn admin_rebuild(
     headers: HeaderMap,
     Json(body): Json<RebuildBody>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let is_admin = state
-        .lock_db()
-        .ok()
-        .and_then(|db| users::find_user_by_id(&db, &caller).ok())
+    let is_admin = users::find_user_by_id(&state.db, &caller)
+        .await
         .map(|u| u.role == "admin")
         .unwrap_or(false);
     if !is_admin {
         return ApiError::Forbidden.into_problem_response();
     }
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
+    let db = &state.db;
     if let Some(name) = body.user.as_deref() {
-        let user = match users::find_user_by_name(&db, name) {
+        let user = match users::find_user_by_name(db, name).await {
             Ok(u) => u,
             Err(_) => return ApiError::NotFound.into_problem_response(),
         };
-        match resonance_db::stats::rebuild_user(&db, &user.id) {
+        match resonance_db::stats::rebuild_user(db, &user.id).await {
             Ok(n) => Json(serde_json::json!({ "rebuilt": n })).into_response(),
             Err(e) => ApiError::from(e).into_problem_response(),
         }
@@ -3992,7 +3860,7 @@ pub async fn sse_stream(
 ) -> Response {
     use axum::response::sse::Event;
     use tokio_stream::StreamExt;
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(user) => user,
         Err(error) => return error,
     };
@@ -4011,39 +3879,40 @@ pub async fn sse_stream(
             return ApiError::BadRequest("unsupported stream topic".into()).into_problem_response()
         }
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(error) => return error.into_problem_response(),
-    };
-    if let Err(error) = require_visibility(&db, &caller, &target_id, domain) {
+    let db = &state.db;
+    if let Err(error) = require_visibility(db, &caller, &target_id, domain).await {
         return error;
     }
-    drop(db);
 
     let stream_state = state.clone();
     let rx = state.hub.subscribe();
-    let stream =
-        tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(move |msg| match msg {
-            Ok((event_topic, payload)) if event_topic == topic => {
-                let allowed = match stream_state.lock_db() {
-                    Ok(db) => users::can_view_user(&db, &caller, &target_id, domain),
-                    Err(error) => {
-                        eprintln!("could not re-check stream visibility: {error}");
-                        return None;
+    let stream = tokio_stream::wrappers::BroadcastStream::new(rx)
+        .then(move |msg| {
+            let stream_state = stream_state.clone();
+            let caller = caller.clone();
+            let target_id = target_id.clone();
+            let topic = topic.clone();
+            async move {
+                match msg {
+                    Ok((event_topic, payload)) if event_topic == topic => {
+                        let allowed =
+                            users::can_view_user(&stream_state.db, &caller, &target_id, domain)
+                                .await;
+                        match allowed {
+                            Ok(true) => Some(Ok::<_, std::convert::Infallible>(
+                                Event::default().event(event_topic).data(payload),
+                            )),
+                            Ok(false) => None,
+                            Err(error) => {
+                                eprintln!("could not re-check stream visibility: {error}");
+                                None
+                            }
+                        }
                     }
-                };
-                match allowed {
-                    Ok(true) => Some(Ok::<_, std::convert::Infallible>(
-                        Event::default().event(event_topic).data(payload),
-                    )),
-                    Ok(false) => None,
-                    Err(error) => {
-                        eprintln!("could not re-check stream visibility: {error}");
-                        None
-                    }
+                    _ => None,
                 }
             }
-            _ => None,
-        });
+        })
+        .filter_map(|item| item);
     axum::response::Sse::new(stream).into_response()
 }

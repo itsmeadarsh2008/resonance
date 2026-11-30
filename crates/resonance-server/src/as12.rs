@@ -26,18 +26,11 @@ pub async fn handshake(
     if q.get("hs").map(|v| v.as_str()) != Some("true") {
         return "FAILED missing hs=true\n".into_response();
     }
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(_) => {
-            return as12::HandshakeResponse::Failed("server error".into())
-                .render()
-                .into_response()
-        }
-    };
+    let db = &state.db;
     // Variant 1: api_key + sk (Last.fm 2.0-session handshake).
     if let (Some(api_key), Some(sk)) = (q.get("api_key"), q.get("sk")) {
         let _ = api_key;
-        match users::user_for_session(&db, sk) {
+        match users::user_for_session(db, sk).await {
             Ok(uid) => return issue_session(&state, &uid),
             Err(_) => return as12::HandshakeResponse::BadSession.render().into_response(),
         }
@@ -55,7 +48,7 @@ pub async fn handshake(
     if (ts - Utc::now().timestamp()).abs() > 300 {
         return as12::HandshakeResponse::BadTime.render().into_response();
     }
-    let user = match users::find_user_by_name(&db, username) {
+    let user = match users::find_user_by_name(db, username).await {
         Ok(u) => u,
         Err(_) => return as12::HandshakeResponse::BadAuth.render().into_response(),
     };
@@ -63,24 +56,15 @@ pub async fn handshake(
         return as12::HandshakeResponse::BadAuth.render().into_response();
     }
     // Stored verifier is md5(app_password); recompute md5(verifier + ts).
-    let mut stmt = match db
-        .prepare("SELECT md5_verifier FROM app_passwords WHERE user_id = ?1 AND revoked_at IS NULL")
-    {
-        Ok(s) => s,
-        Err(_) => {
-            return as12::HandshakeResponse::Failed("server error".into())
-                .render()
-                .into_response()
-        }
-    };
+    let verifiers = users::app_password_verifiers(db, &user.id)
+        .await
+        .unwrap_or_default();
     let mut authed = false;
-    if let Ok(rows) = stmt.query_map(rusqlite::params![user.id], |r| r.get::<_, String>(0)) {
-        for verifier in rows.flatten() {
-            let expect = format!("{:x}", md5::compute(format!("{verifier}{ts}").as_bytes()));
-            if constant_time_eq(&expect, auth) {
-                authed = true;
-                break;
-            }
+    for verifier in verifiers {
+        let expect = format!("{:x}", md5::compute(format!("{verifier}{ts}").as_bytes()));
+        if constant_time_eq(&expect, auth) {
+            authed = true;
+            break;
         }
     }
     if !authed {
@@ -141,23 +125,10 @@ pub async fn now_playing(
         .and_then(|l| l.parse::<i64>().ok())
         .map(|l| l.max(300))
         .unwrap_or(300);
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(_) => {
-            return as12::HandshakeResponse::Failed("server error".into())
-                .render()
-                .into_response()
-        }
-    };
-    if listens::set_nowplaying(
-        &db,
-        &uid,
-        artist,
-        track,
-        f.get("b").map(|s| s.as_str()),
-        ttl,
-    )
-    .is_err()
+    let db = &state.db;
+    if listens::set_nowplaying(db, &uid, artist, track, f.get("b").map(|s| s.as_str()), ttl)
+        .await
+        .is_err()
     {
         return as12::HandshakeResponse::Failed("server error".into())
             .render()
@@ -188,14 +159,7 @@ pub async fn submit(
     let Some(uid) = session_user(&state, &q) else {
         return as12::HandshakeResponse::BadSession.render().into_response();
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(_) => {
-            return as12::HandshakeResponse::Failed("server error".into())
-                .render()
-                .into_response()
-        }
-    };
+    let db = &state.db;
     let user_id = match Uuid::parse_str(&uid) {
         Ok(u) => u,
         Err(_) => {
@@ -218,12 +182,13 @@ pub async fn submit(
             continue;
         }
         let (nartist, ntrack, nalbum) = crate::hygiene::apply_user_rules(
-            &db,
+            db,
             &uid,
             artist,
             track,
             f.get(&k("b")).map(|s| s.as_str()),
-        );
+        )
+        .await;
         let key = dedupe::dedupe_key(&user_id, listened_at, &nartist, &ntrack);
         let ins = listens::ListenInsert {
             user_id: uid.clone(),
@@ -242,18 +207,21 @@ pub async fn submit(
             visibility: 0,
         };
         let _ = key;
-        match listens::insert_listen(&db, &ins) {
-            Ok((id, true)) => crate::portability::fanout_listen(
-                &db,
-                &uid,
-                &id,
-                &nartist,
-                &ntrack,
-                nalbum.as_deref(),
-                listened_at,
-                "as12",
-                false,
-            ),
+        match listens::insert_listen(db, &ins).await {
+            Ok((id, true)) => {
+                crate::portability::fanout_listen(
+                    db,
+                    &uid,
+                    &id,
+                    &nartist,
+                    &ntrack,
+                    nalbum.as_deref(),
+                    listened_at,
+                    "as12",
+                    false,
+                )
+                .await
+            }
             Ok(_) => {}
             Err(_) => {
                 return as12::HandshakeResponse::Failed("server error".into())

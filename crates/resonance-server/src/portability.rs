@@ -7,7 +7,6 @@ use axum::{
     Json,
 };
 use resonance_db::social;
-use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -48,19 +47,18 @@ pub async fn list_destinations(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let _ = match native_auth(&state, &headers, "scrobble") {
+    let _ = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match resonance_db::users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match resonance_db::users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    let dests = social::user_destinations(&db, &user.id).unwrap_or_default();
+    let dests = social::user_destinations(db, &user.id)
+        .await
+        .unwrap_or_default();
     Json(serde_json::json!({ "items": dests.iter().map(|d| {
         serde_json::json!({ "id": d.id, "kind": d.kind, "enabled": d.enabled,
             "config": serde_json::from_str::<serde_json::Value>(&d.config).unwrap_or_default() })
@@ -74,19 +72,16 @@ pub async fn add_destination(
     Path(name): Path<String>,
     Json(body): Json<DestBody>,
 ) -> Response {
-    let _ = match native_auth(&state, &headers, "scrobble") {
+    let _ = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match resonance_db::users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match resonance_db::users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    match social::add_destination(&db, &user.id, &body.kind, &body.config.to_string()) {
+    match social::add_destination(db, &user.id, &body.kind, &body.config.to_string()).await {
         Ok(id) => (
             axum::http::StatusCode::CREATED,
             Json(serde_json::json!({ "id": id })),
@@ -101,33 +96,30 @@ pub async fn remove_destination(
     headers: HeaderMap,
     Path((name, id)): Path<(String, String)>,
 ) -> Response {
-    let _ = match native_auth(&state, &headers, "scrobble") {
+    let _ = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match resonance_db::users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match resonance_db::users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    let n: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM destinations WHERE id = ?1 AND user_id = ?2",
-            rusqlite::params![id, user.id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
+    let n: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM destinations WHERE id = $1 AND user_id = $2")
+            .bind(&id)
+            .bind(&user.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap_or(0);
     if n == 0 {
         return ApiError::NotFound.into_problem_response();
     }
-    db.execute(
-        "DELETE FROM destinations WHERE id = ?1",
-        rusqlite::params![id],
-    )
-    .ok();
+    sqlx::query("DELETE FROM destinations WHERE id = $1")
+        .bind(&id)
+        .execute(db.pool())
+        .await
+        .ok();
     Json(serde_json::json!({ "status": "ok" })).into_response()
 }
 
@@ -198,26 +190,20 @@ pub async fn start_import(
     Json(body): Json<ImportBody>,
 ) -> Response {
     use resonance_sync::importers;
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    // Resolve the user first, then release the lock before any network I/O:
-    // the SQLite guard is !Send and must not be held across awaits.
-    let (user_id, username) = {
-        let db = match state.lock_db() {
-            Ok(db) => db,
-            Err(e) => return e.into_problem_response(),
-        };
-        let user = match resonance_db::users::find_user_by_name(&db, &name) {
-            Ok(u) => u,
-            Err(_) => return ApiError::NotFound.into_problem_response(),
-        };
-        if caller != user.id {
-            return ApiError::Forbidden.into_problem_response();
-        }
-        (user.id, user.username)
+    // Resolve the user first; no lock is held across the network I/O below.
+    let db = &state.db;
+    let user = match resonance_db::users::find_user_by_name(db, &name).await {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
     };
+    if caller != user.id {
+        return ApiError::Forbidden.into_problem_response();
+    }
+    let (user_id, username) = (user.id, user.username);
 
     if matches!(body.source.as_str(), "lastfm" | "librefm") {
         let Some(import_username) = body
@@ -246,23 +232,22 @@ pub async fn start_import(
             Ok(url) => url,
             Err(error) => return error.into_problem_response(),
         };
-        let db = match state.lock_db() {
-            Ok(db) => db,
-            Err(e) => return e.into_problem_response(),
-        };
-        let active_for_user: i64 = match db.query_row(
-            "SELECT COUNT(*) FROM imports WHERE user_id = ?1 AND status IN ('pending', 'running')",
-            rusqlite::params![user_id],
-            |row| row.get(0),
-        ) {
+        let active_for_user: i64 = match sqlx::query_scalar(
+            "SELECT COUNT(*) FROM imports WHERE user_id = $1 AND status IN ('pending', 'running')",
+        )
+        .bind(&user_id)
+        .fetch_one(db.pool())
+        .await
+        {
             Ok(count) => count,
             Err(_) => return ApiError::Internal.into_problem_response(),
         };
-        let active_total: i64 = match db.query_row(
+        let active_total: i64 = match sqlx::query_scalar(
             "SELECT COUNT(*) FROM imports WHERE status IN ('pending', 'running')",
-            [],
-            |row| row.get(0),
-        ) {
+        )
+        .fetch_one(db.pool())
+        .await
+        {
             Ok(count) => count,
             Err(_) => return ApiError::Internal.into_problem_response(),
         };
@@ -282,7 +267,8 @@ pub async fn start_import(
             )
                 .into_response();
         }
-        let import_id = match social::create_import(&db, &user_id, &body.source, body.dry_run) {
+        let import_id = match social::create_import(db, &user_id, &body.source, body.dry_run).await
+        {
             Ok(id) => id,
             Err(e) => return ApiError::from(e).into_problem_response(),
         };
@@ -294,11 +280,12 @@ pub async fn start_import(
             Ok(checkpoint) => checkpoint,
             Err(_) => return ApiError::Internal.into_problem_response(),
         };
-        if social::update_import(&db, &import_id, "pending", Some(&checkpoint), Some("{}")).is_err()
+        if social::update_import(db, &import_id, "pending", Some(&checkpoint), Some("{}"))
+            .await
+            .is_err()
         {
             return ApiError::Internal.into_problem_response();
         }
-        drop(db);
 
         let task_state = state.clone();
         let task_import_id = import_id.clone();
@@ -352,17 +339,14 @@ pub async fn start_import(
         Ok(d) => d,
         Err(e) => return ApiError::BadRequest(e).into_problem_response(),
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let import_id = match social::create_import(&db, &user_id, &body.source, body.dry_run) {
+    let db = &state.db;
+    let import_id = match social::create_import(db, &user_id, &body.source, body.dry_run).await {
         Ok(id) => id,
         Err(e) => return ApiError::from(e).into_problem_response(),
     };
     let preview = body.dry_run;
     // run_drafts records the final report (or dry-run zeros) itself.
-    match importers::run_drafts(&db, &import_id, &user_id, &drafts, body.dry_run) {
+    match importers::run_drafts(db, &import_id, &user_id, &drafts, body.dry_run).await {
         Ok(report) => Json(serde_json::json!({
             "import_id": import_id, "dry_run": preview, "report": report,
             "user": username,
@@ -378,15 +362,12 @@ pub async fn resume_import(
     Path((name, import_id)): Path<(String, String)>,
     Json(credentials): Json<RemoteImportCredentials>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(user) => user,
         Err(error) => return error,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(error) => return error.into_problem_response(),
-    };
-    let user = match resonance_db::users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match resonance_db::users::find_user_by_name(db, &name).await {
         Ok(user) => user,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
@@ -394,22 +375,16 @@ pub async fn resume_import(
         return ApiError::Forbidden.into_problem_response();
     }
 
-    let import = match db
-        .query_row(
-            "SELECT source, dry_run, checkpoint FROM imports
-             WHERE id = ?1 AND user_id = ?2",
-            rusqlite::params![import_id, user.id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)? != 0,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            },
-        )
-        .optional()
+    let import = match sqlx::query_as::<_, (String, i64, Option<String>)>(
+        "SELECT source, dry_run, checkpoint FROM imports
+         WHERE id = $1 AND user_id = $2",
+    )
+    .bind(&import_id)
+    .bind(&user.id)
+    .fetch_optional(db.pool())
+    .await
     {
-        Ok(Some(import)) => import,
+        Ok(Some((source, dry_run, checkpoint))) => (source, dry_run != 0, checkpoint),
         Ok(None) => return ApiError::NotFound.into_problem_response(),
         Err(_) => return ApiError::Internal.into_problem_response(),
     };
@@ -449,31 +424,33 @@ pub async fn resume_import(
         Err(error) => return error.into_problem_response(),
     };
 
-    let active_for_user: i64 = match db.query_row(
-        "SELECT COUNT(*) FROM imports WHERE user_id = ?1 AND status IN ('pending', 'running')",
-        rusqlite::params![user.id],
-        |row| row.get(0),
-    ) {
+    let active_for_user: i64 = match sqlx::query_scalar(
+        "SELECT COUNT(*) FROM imports WHERE user_id = $1 AND status IN ('pending', 'running')",
+    )
+    .bind(&user.id)
+    .fetch_one(db.pool())
+    .await
+    {
         Ok(count) => count,
         Err(_) => return ApiError::Internal.into_problem_response(),
     };
-    let active_total: i64 = match db.query_row(
+    let active_total: i64 = match sqlx::query_scalar(
         "SELECT COUNT(*) FROM imports WHERE status IN ('pending', 'running')",
-        [],
-        |row| row.get(0),
-    ) {
+    )
+    .fetch_one(db.pool())
+    .await
+    {
         Ok(count) => count,
         Err(_) => return ApiError::Internal.into_problem_response(),
     };
     if active_for_user > 0 || active_total >= MAX_ACTIVE_REMOTE_IMPORTS {
         return import_conflict_response();
     }
-    match social::resume_failed_import(&db, &import_id, &user.id) {
+    match social::resume_failed_import(db, &import_id, &user.id).await {
         Ok(true) => {}
         Ok(false) => return import_conflict_response(),
         Err(error) => return ApiError::from(error).into_problem_response(),
     }
-    drop(db);
 
     let task_api_key = if source == "lastfm" {
         api_key.map(str::to_string)
@@ -510,7 +487,7 @@ pub async fn resume_import(
         .into_response()
 }
 
-fn persist_remote_import(
+async fn persist_remote_import(
     state: &AppState,
     import_id: &str,
     status: &str,
@@ -519,12 +496,18 @@ fn persist_remote_import(
 ) -> Result<bool, String> {
     let checkpoint = serde_json::to_string(progress).map_err(|e| e.to_string())?;
     let report = serde_json::to_string(report).map_err(|e| e.to_string())?;
-    let db = state.lock_db().map_err(|e| e.to_string())?;
-    social::update_active_import(&db, import_id, status, Some(&checkpoint), Some(&report))
-        .map_err(|e| e.to_string())
+    social::update_active_import(
+        &state.db,
+        import_id,
+        status,
+        Some(&checkpoint),
+        Some(&report),
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
-fn fail_remote_import(
+async fn fail_remote_import(
     state: &AppState,
     import_id: &str,
     progress: &ImportProgress,
@@ -537,7 +520,7 @@ fn fail_remote_import(
         "skipped": report.skipped,
         "error": error,
     });
-    match persist_remote_import(state, import_id, "failed", progress, &report) {
+    match persist_remote_import(state, import_id, "failed", progress, &report).await {
         Ok(_) => {}
         Err(persist_error) => {
             eprintln!("could not mark import {import_id} as failed: {persist_error}");
@@ -545,20 +528,23 @@ fn fail_remote_import(
     }
 }
 
-fn import_is_active(
-    db: &rusqlite::Connection,
+async fn import_is_active(
+    db: &resonance_db::db::Db,
     import_id: &str,
     user_id: &str,
 ) -> Result<bool, String> {
-    db.query_row(
-        "SELECT EXISTS(
+    let active: i64 = sqlx::query_scalar(
+        "SELECT CASE WHEN EXISTS(
             SELECT 1 FROM imports
-            WHERE id = ?1 AND user_id = ?2 AND status IN ('pending', 'running')
-        )",
-        rusqlite::params![import_id, user_id],
-        |row| row.get(0),
+            WHERE id = $1 AND user_id = $2 AND status IN ('pending', 'running')
+        ) THEN 1 ELSE 0 END",
     )
-    .map_err(|error| error.to_string())
+    .bind(import_id)
+    .bind(user_id)
+    .fetch_one(db.pool())
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(active != 0)
 }
 
 /// Outcome of ingesting one fetched history page.
@@ -575,7 +561,7 @@ enum PageOutcome {
 /// checkpoint advance in page order, so a failed or interrupted import can
 /// resume from the last contiguous page.
 #[allow(clippy::too_many_arguments)]
-fn ingest_fetched_page(
+async fn ingest_fetched_page(
     state: &AppState,
     import_id: &str,
     user_id: &str,
@@ -591,14 +577,12 @@ fn ingest_fetched_page(
         progress.total_tracks = fetched.total_tracks;
     }
     let fetched_count = fetched.drafts.len() as u64;
-    let page_report = match state.lock_db() {
-        Ok(db) => match import_is_active(&db, import_id, user_id) {
-            Ok(true) => importers::ingest_drafts(&db, user_id, &fetched.drafts, dry_run)
-                .map_err(|error| error.to_string()),
-            Ok(false) => return Ok(PageOutcome::Cancelled),
-            Err(error) => Err(error),
-        },
-        Err(error) => Err(error.to_string()),
+    let page_report = match import_is_active(&state.db, import_id, user_id).await {
+        Ok(true) => importers::ingest_drafts(&state.db, user_id, &fetched.drafts, dry_run)
+            .await
+            .map_err(|error| error.to_string()),
+        Ok(false) => return Ok(PageOutcome::Cancelled),
+        Err(error) => Err(error),
     };
     let page_report = page_report?;
     progress.page = page;
@@ -616,7 +600,7 @@ fn ingest_fetched_page(
         "duplicates": report.duplicates,
         "skipped": report.skipped,
     });
-    match persist_remote_import(state, import_id, status, progress, &report_json) {
+    match persist_remote_import(state, import_id, status, progress, &report_json).await {
         Ok(true) => {}
         Ok(false) => return Ok(PageOutcome::Cancelled),
         Err(error) => return Err(error),
@@ -636,8 +620,7 @@ async fn fetch_history_page(
     api_key: Option<String>,
     source: String,
     page: u32,
-) -> Result<(u32, resonance_sync::importers::LastfmPage), resonance_sync::importers::ImportError>
-{
+) -> Result<(u32, resonance_sync::importers::LastfmPage), resonance_sync::importers::ImportError> {
     resonance_sync::importers::fetch_lastfm_page(
         &client,
         base_url,
@@ -654,11 +637,11 @@ async fn fetch_history_page(
 /// checkpointed page, `total_pages` the known total. Callers guarantee
 /// `page < total_pages`, so the chunk always holds at least page + 1.
 fn chunk_end(page: u32, total_pages: u32) -> u32 {
-    page
-        .saturating_add(REMOTE_IMPORT_FETCH_CONCURRENCY)
+    page.saturating_add(REMOTE_IMPORT_FETCH_CONCURRENCY)
         .min(total_pages)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_remote_import(
     state: AppState,
     import_id: String,
@@ -682,11 +665,11 @@ async fn run_remote_import(
         "duplicates": report.duplicates,
         "skipped": report.skipped,
     });
-    match persist_remote_import(&state, &import_id, "running", &progress, &report_json) {
+    match persist_remote_import(&state, &import_id, "running", &progress, &report_json).await {
         Ok(true) => {}
         Ok(false) => return,
         Err(error) => {
-            fail_remote_import(&state, &import_id, &progress, &report, error);
+            fail_remote_import(&state, &import_id, &progress, &report, error).await;
             return;
         }
     }
@@ -697,7 +680,7 @@ async fn run_remote_import(
     {
         Ok(client) => client,
         Err(error) => {
-            fail_remote_import(&state, &import_id, &progress, &report, error.to_string());
+            fail_remote_import(&state, &import_id, &progress, &report, error.to_string()).await;
             return;
         }
     };
@@ -709,9 +692,9 @@ async fn run_remote_import(
             "skipped": report.skipped,
         });
         if let Err(error) =
-            persist_remote_import(&state, &import_id, "completed", &progress, &report_json)
+            persist_remote_import(&state, &import_id, "completed", &progress, &report_json).await
         {
-            fail_remote_import(&state, &import_id, &progress, &report, error);
+            fail_remote_import(&state, &import_id, &progress, &report, error).await;
         }
         return;
     }
@@ -742,17 +725,19 @@ async fn run_remote_import(
                 &fetched,
                 &mut progress,
                 &mut report,
-            ) {
+            )
+            .await
+            {
                 Ok(PageOutcome::Continue) => {}
                 Ok(PageOutcome::Done) | Ok(PageOutcome::Cancelled) => return,
                 Err(error) => {
-                    fail_remote_import(&state, &import_id, &progress, &report, error);
+                    fail_remote_import(&state, &import_id, &progress, &report, error).await;
                     return;
                 }
             }
         }
         Err(error) => {
-            fail_remote_import(&state, &import_id, &progress, &report, error.to_string());
+            fail_remote_import(&state, &import_id, &progress, &report, error.to_string()).await;
             return;
         }
     }
@@ -790,7 +775,7 @@ async fn run_remote_import(
             }
         }
         if let Some(error) = fetch_error {
-            fail_remote_import(&state, &import_id, &progress, &report, error);
+            fail_remote_import(&state, &import_id, &progress, &report, error).await;
             return;
         }
         fetched_pages.sort_by_key(|(fetched_page, _)| *fetched_page);
@@ -804,11 +789,13 @@ async fn run_remote_import(
                 fetched,
                 &mut progress,
                 &mut report,
-            ) {
+            )
+            .await
+            {
                 Ok(PageOutcome::Continue) => {}
                 Ok(PageOutcome::Done) | Ok(PageOutcome::Cancelled) => return,
                 Err(error) => {
-                    fail_remote_import(&state, &import_id, &progress, &report, error);
+                    fail_remote_import(&state, &import_id, &progress, &report, error).await;
                     return;
                 }
             }
@@ -823,48 +810,40 @@ pub async fn list_imports(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match resonance_db::users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match resonance_db::users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
     if caller != user.id {
         return ApiError::Forbidden.into_problem_response();
     }
-    let stmt = db.prepare(
-        "SELECT id, source, status, dry_run, checkpoint, report, created_at FROM imports WHERE user_id = ?1 ORDER BY created_at DESC LIMIT 50",
-    ).map_err(|_| ApiError::Internal);
-    let mut stmt = match stmt {
-        Ok(stmt) => stmt,
-        Err(error) => return error.into_problem_response(),
-    };
-    let mut items = Vec::new();
-    let rows = match stmt.query_map(rusqlite::params![user.id], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, i64>(3)?,
-            r.get::<_, Option<String>>(4)?,
-            r.get::<_, Option<String>>(5)?,
-            r.get::<_, i64>(6)?,
-        ))
-    }) {
+    type ImportRow = (
+        String,
+        String,
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+        i64,
+    );
+    let rows: Vec<ImportRow> = match sqlx::query_as(
+        "SELECT id, source, status, dry_run, checkpoint, report, created_at FROM imports
+             WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50",
+    )
+    .bind(&user.id)
+    .fetch_all(db.pool())
+    .await
+    {
         Ok(rows) => rows,
         Err(_) => return ApiError::Internal.into_problem_response(),
     };
+    let mut items = Vec::new();
     for row in rows {
-        let row = match row {
-            Ok(row) => row,
-            Err(_) => return ApiError::Internal.into_problem_response(),
-        };
         let progress = match row.4 {
             Some(checkpoint) => match serde_json::from_str::<serde_json::Value>(&checkpoint) {
                 Ok(value) => Some(value),
@@ -894,8 +873,8 @@ pub async fn list_imports(
 
 /// Build a fan-out payload and enqueue to the user's destinations.
 #[allow(clippy::too_many_arguments)]
-pub fn fanout_listen(
-    conn: &rusqlite::Connection,
+pub async fn fanout_listen(
+    db: &resonance_db::db::Db,
     user_id: &str,
     listen_id: &str,
     artist: &str,
@@ -906,7 +885,7 @@ pub fn fanout_listen(
     private: bool,
 ) {
     resonance_sync::delivery::fanout(
-        conn,
+        db,
         user_id,
         &serde_json::json!({
             "id": listen_id,
@@ -917,7 +896,8 @@ pub fn fanout_listen(
             "source": source,
             "private": private,
         }),
-    );
+    )
+    .await;
 }
 
 pub async fn export_data(
@@ -926,20 +906,17 @@ pub async fn export_data(
     Path(name): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let _ = match native_auth(&state, &headers, "scrobble") {
+    let _ = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let user = match resonance_db::users::find_user_by_name(&db, &name) {
+    let db = &state.db;
+    let user = match resonance_db::users::find_user_by_name(db, &name).await {
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
     let format = q.get("format").map(|s| s.as_str()).unwrap_or("jsonl");
-    match resonance_sync::exporters::export(&db, &user.username, &user.id, format) {
+    match resonance_sync::exporters::export(db, &user.username, &user.id, format).await {
         Ok((body, ctype)) => ([("content-type", ctype)], body).into_response(),
         Err(e) => ApiError::BadRequest(e.to_string()).into_problem_response(),
     }
@@ -974,7 +951,9 @@ mod tests {
 
     async fn mock_recent_tracks(
         axum::extract::State(mock): axum::extract::State<std::sync::Arc<MockHistory>>,
-        axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+        axum::extract::Query(query): axum::extract::Query<
+            std::collections::HashMap<String, String>,
+        >,
     ) -> axum::Json<serde_json::Value> {
         use std::sync::atomic::Ordering;
         let in_flight = mock.current.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1007,7 +986,7 @@ mod tests {
     #[tokio::test]
     async fn parallel_import_ingests_every_page_once() {
         use crate::state::{AppState, ResConfig};
-        use resonance_db::{open, social, users};
+        use resonance_db::{db::Db, schema, social, users};
 
         const PAGES: u32 = 11;
         const PER_PAGE: u32 = 2;
@@ -1026,20 +1005,33 @@ mod tests {
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let base_url: &'static str =
-            Box::leak(format!("http://127.0.0.1:{port}").into_boxed_str());
+        let base_url: &'static str = Box::leak(format!("http://127.0.0.1:{port}").into_boxed_str());
 
-        let state = AppState::new(open(":memory:").unwrap(), ResConfig::default());
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        schema::setup_sqlite(&db).await.unwrap();
+        let state = AppState::new(db, ResConfig::default());
         let user_id = {
-            let db = state.lock_db().unwrap();
-            let user = users::create_user(&db, "parallelimport", "Parallel Import", "password123", "user")
+            let db = &state.db;
+            let user = users::create_user(
+                db,
+                "parallelimport",
+                "Parallel Import",
+                "password123",
+                "user",
+            )
+            .await
+            .unwrap();
+            social::create_import(db, &user.id, "lastfm", false)
+                .await
                 .unwrap();
-            social::create_import(&db, &user.id, "lastfm", false).unwrap();
             user.id
         };
         let import_id: String = {
-            let db = state.lock_db().unwrap();
-            db.query_row("SELECT id FROM imports", [], |r| r.get(0)).unwrap()
+            let db = &state.db;
+            sqlx::query_scalar("SELECT id FROM imports")
+                .fetch_one(db.pool())
+                .await
+                .unwrap()
         };
 
         super::run_remote_import(
@@ -1058,21 +1050,17 @@ mod tests {
         )
         .await;
 
-        let db = state.lock_db().unwrap();
-        let status: String = db
-            .query_row(
-                "SELECT status FROM imports WHERE id = ?1",
-                rusqlite::params![import_id],
-                |r| r.get(0),
-            )
+        let db = &state.db;
+        let status: String = sqlx::query_scalar("SELECT status FROM imports WHERE id = $1")
+            .bind(&import_id)
+            .fetch_one(db.pool())
+            .await
             .unwrap();
         assert_eq!(status, "completed");
-        let inserted: i64 = db
-            .query_row(
-                "SELECT COUNT(*) FROM listens WHERE user_id = ?1",
-                rusqlite::params![user_id],
-                |r| r.get(0),
-            )
+        let inserted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM listens WHERE user_id = $1")
+            .bind(&user_id)
+            .fetch_one(db.pool())
+            .await
             .unwrap();
         assert_eq!(inserted, (PAGES * PER_PAGE) as i64);
         assert!(
@@ -1090,7 +1078,10 @@ mod tests {
             let mut page = 1u32;
             while page < total {
                 let end = chunk_end(page, total);
-                assert!(end > page && end <= total, "bad chunk {page}..={end} of {total}");
+                assert!(
+                    end > page && end <= total,
+                    "bad chunk {page}..={end} of {total}"
+                );
                 assert!(
                     end - page <= REMOTE_IMPORT_FETCH_CONCURRENCY,
                     "chunk exceeds concurrency bound"
@@ -1099,7 +1090,10 @@ mod tests {
                 page = end;
             }
             let expected: Vec<u32> = (2..=total).collect();
-            assert_eq!(covered, expected, "pages missed or duplicated for total={total}");
+            assert_eq!(
+                covered, expected,
+                "pages missed or duplicated for total={total}"
+            );
         }
     }
 }

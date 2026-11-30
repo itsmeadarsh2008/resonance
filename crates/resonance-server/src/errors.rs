@@ -46,12 +46,6 @@ impl From<resonance_db::DbError> for ApiError {
     }
 }
 
-impl From<rusqlite::Error> for ApiError {
-    fn from(_: rusqlite::Error) -> Self {
-        Self::Internal
-    }
-}
-
 /// XML-escape for Last.fm responses.
 pub fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")

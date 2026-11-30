@@ -6,8 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use resonance_core::{error::LastFmError, signature};
-use resonance_db::users;
-use rusqlite::{params, Connection};
+use resonance_db::{db::Db, users};
 
 use crate::errors::ApiError;
 
@@ -18,18 +17,17 @@ pub struct Caller {
 }
 
 /// Look up the secret for an api_key: DB row first, then registry.
-pub fn key_secret(
-    conn: &Connection,
+pub async fn key_secret(
+    db: &Db,
     api_key: &str,
     registry: &HashMap<String, String>,
 ) -> Option<String> {
-    let row: Option<(String, Option<i64>)> = conn
-        .query_row(
-            "SELECT secret, disabled_at FROM api_clients WHERE api_key = ?1",
-            params![api_key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .ok();
+    let row: Option<(String, Option<i64>)> =
+        sqlx::query_as("SELECT secret, disabled_at FROM api_clients WHERE api_key = $1")
+            .bind(api_key)
+            .fetch_optional(db.pool())
+            .await
+            .ok()?;
     match row {
         Some((secret, None)) => Some(secret),
         _ => registry.get(api_key).cloned(),
@@ -38,8 +36,8 @@ pub fn key_secret(
 
 /// Authenticate a 2.0 method call. `needs_session` is false for the three
 /// `auth.*` methods; every write/read otherwise requires `sk`.
-pub fn authenticate(
-    conn: &Connection,
+pub async fn authenticate(
+    db: &Db,
     params: &BTreeMap<String, String>,
     relaxed: bool,
     registry: &HashMap<String, String>,
@@ -48,7 +46,7 @@ pub fn authenticate(
     let api_key = params
         .get("api_key")
         .ok_or_else(|| ApiError::LastFm(LastFmError::invalid_api_key("Missing api_key")))?;
-    match key_secret(conn, api_key, registry) {
+    match key_secret(db, api_key, registry).await {
         Some(secret) => {
             let supplied = params.get("api_sig").map(|s| s.as_str()).unwrap_or("");
             if !signature::verify_sig(params, &secret, supplied) {
@@ -73,7 +71,8 @@ pub fn authenticate(
     let sk = params
         .get("sk")
         .ok_or_else(|| ApiError::LastFm(LastFmError::invalid_session_key("Missing sk")))?;
-    let user_id = users::user_for_session(conn, sk)
+    let user_id = users::user_for_session(db, sk)
+        .await
         .map_err(|_| ApiError::LastFm(LastFmError::invalid_session_key("Invalid session key")))?;
     Ok(Caller {
         user_id,
@@ -84,16 +83,16 @@ pub fn authenticate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_db::open;
+    use resonance_db::{db::Db, schema};
 
-    fn test_key() -> (Connection, HashMap<String, String>) {
-        let conn = open(":memory:").unwrap();
-        conn.execute(
-            "INSERT INTO api_clients (api_key, secret, name) VALUES ('k','s','t')",
-            [],
-        )
-        .unwrap();
-        (conn, HashMap::new())
+    async fn test_key() -> (Db, HashMap<String, String>) {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        schema::setup_sqlite(&db).await.unwrap();
+        sqlx::query("INSERT INTO api_clients (api_key, secret, name) VALUES ('k','s','t')")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        (db, HashMap::new())
     }
 
     fn signed(method: &str, extra: &[(&str, &str)], secret: &str) -> BTreeMap<String, String> {
@@ -109,21 +108,22 @@ mod tests {
         p
     }
 
-    #[test]
-    fn db_key_verified_and_bad_sig_rejected() {
-        let (conn, reg) = test_key();
+    #[tokio::test]
+    async fn db_key_verified_and_bad_sig_rejected() {
+        let (db, reg) = test_key().await;
         let good = signed("auth.getToken", &[], "s");
-        assert!(authenticate(&conn, &good, false, &reg, false).is_ok());
+        assert!(authenticate(&db, &good, false, &reg, false).await.is_ok());
         let bad = signed("auth.getToken", &[], "wrong");
         assert!(matches!(
-            authenticate(&conn, &bad, false, &reg, false),
+            authenticate(&db, &bad, false, &reg, false).await,
             Err(ApiError::LastFm(_))
         ));
     }
 
-    #[test]
-    fn registry_key_works_and_unknown_key_needs_relaxed() {
-        let conn = open(":memory:").unwrap();
+    #[tokio::test]
+    async fn registry_key_works_and_unknown_key_needs_relaxed() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        schema::setup_sqlite(&db).await.unwrap();
         let reg = HashMap::from([("pub".to_string(), "sec".to_string())]);
         let mut p = BTreeMap::from([
             ("method".to_string(), "m".to_string()),
@@ -131,13 +131,15 @@ mod tests {
         ]);
         let sig = signature::api_sig(&p, "sec");
         p.insert("api_sig".to_string(), sig);
-        assert!(authenticate(&conn, &p, false, &reg, false).is_ok());
+        assert!(authenticate(&db, &p, false, &reg, false).await.is_ok());
 
         let unknown = BTreeMap::from([
             ("method".to_string(), "m".to_string()),
             ("api_key".to_string(), "nope".to_string()),
         ]);
-        assert!(authenticate(&conn, &unknown, false, &reg, false).is_err());
-        assert!(authenticate(&conn, &unknown, true, &reg, false).is_ok());
+        assert!(authenticate(&db, &unknown, false, &reg, false)
+            .await
+            .is_err());
+        assert!(authenticate(&db, &unknown, true, &reg, false).await.is_ok());
     }
 }

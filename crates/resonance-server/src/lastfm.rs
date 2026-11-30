@@ -40,15 +40,8 @@ pub fn ok_envelope(inner_xml: &str, json: serde_json::Value, as_json: bool) -> R
 }
 
 /// Cheap cache-only correction lookup (20 ms budget class, §6.1).
-pub fn corrected(conn: &rusqlite::Connection, kind: &str, raw: &str) -> (String, bool) {
-    let hit: Option<String> = conn
-        .query_row(
-            "SELECT canonical FROM entity_aliases WHERE alias = ?1 AND kind = ?2",
-            rusqlite::params![raw, kind],
-            |r| r.get(0),
-        )
-        .ok();
-    match hit {
+pub async fn corrected(db: &resonance_db::db::Db, kind: &str, raw: &str) -> (String, bool) {
+    match resonance_db::social::alias_canonical(db, raw, kind).await {
         Some(c) if c != raw => (c, true),
         _ => (raw.to_string(), false),
     }
@@ -94,9 +87,15 @@ async fn authed_caller(
     state: &AppState,
     sorted: &BTreeMap<String, String>,
 ) -> Result<authn::Caller, ApiError> {
-    let conn = state.lock_db()?;
     let cfg = &state.config;
-    authn::authenticate(&conn, sorted, cfg.relaxed_signature, &cfg.client_keys, true)
+    authn::authenticate(
+        &state.db,
+        sorted,
+        cfg.relaxed_signature,
+        &cfg.client_keys,
+        true,
+    )
+    .await
 }
 
 /// `auth.getToken`: signed call, returns a token for the browser flow.
@@ -106,17 +105,17 @@ async fn handle_get_token(
     sorted: &BTreeMap<String, String>,
     as_json: bool,
 ) -> Result<Response, ApiError> {
-    let conn = state.lock_db()?;
     let cfg = &state.config;
     authn::authenticate(
-        &conn,
+        &state.db,
         sorted,
         cfg.relaxed_signature,
         &cfg.client_keys,
         false,
-    )?;
+    )
+    .await?;
     let api_key = sorted.get("api_key").cloned().unwrap_or_default();
-    let token = users::mint_auth_token(&conn, &api_key)?;
+    let token = users::mint_auth_token(&state.db, &api_key).await?;
     let xml = format!("<token>{}</token>", xml_escape(&token));
     let json = serde_json::json!({ "token": token });
     Ok(ok_envelope(&xml, json, as_json))
@@ -136,19 +135,20 @@ async fn handle_get_session(
     sorted: &BTreeMap<String, String>,
     as_json: bool,
 ) -> Result<Response, ApiError> {
-    let conn = state.lock_db()?;
     let cfg = &state.config;
     authn::authenticate(
-        &conn,
+        &state.db,
         sorted,
         cfg.relaxed_signature,
         &cfg.client_keys,
         false,
-    )?;
+    )
+    .await?;
     let token = sorted.get("token").cloned().unwrap_or_default();
-    match users::consume_auth_token(&conn, &token) {
+    let db = &state.db;
+    match users::consume_auth_token(db, &token).await {
         Ok((user_id, sk)) => {
-            let user = users::find_user_by_id(&conn, &user_id)?;
+            let user = users::find_user_by_id(&state.db, &user_id).await?;
             let xml = session_envelope_xml(&user.username, &sk);
             let json = serde_json::json!({ "session": {
                 "name": user.username, "key": sk, "subscriber": "0" } });
@@ -170,15 +170,9 @@ async fn handle_mobile_session(
     sorted: &BTreeMap<String, String>,
     as_json: bool,
 ) -> Result<Response, ApiError> {
-    let conn = state.lock_db()?;
+    let db = &state.db;
     let cfg = &state.config;
-    authn::authenticate(
-        &conn,
-        sorted,
-        cfg.relaxed_signature,
-        &cfg.client_keys,
-        false,
-    )?;
+    authn::authenticate(db, sorted, cfg.relaxed_signature, &cfg.client_keys, false).await?;
     let username = sorted.get("username").cloned().unwrap_or_default();
     let password = sorted.get("password").cloned().unwrap_or_default();
     if username.is_empty() || password.is_empty() {
@@ -208,7 +202,7 @@ async fn handle_mobile_session(
             }
         }
     };
-    let user = match users::find_user_by_name(&conn, &username) {
+    let user = match users::find_user_by_name(db, &username).await {
         Ok(u) => u,
         Err(_) => {
             fail();
@@ -223,17 +217,18 @@ async fn handle_mobile_session(
             "Authentication Failed",
         )));
     }
-    let password_ok = resonance_core::auth::verify_password(&password, &user.password_hash).is_ok();
+    // Argon2 verification runs on the blocking pool so login bursts cannot
+    // stall the async reactor.
+    let password_hash = user.password_hash.clone();
+    let password_owned = password.clone();
+    let password_ok = tokio::task::spawn_blocking(move || {
+        resonance_core::auth::verify_password(&password_owned, &password_hash).is_ok()
+    })
+    .await
+    .unwrap_or(false);
     // Or an app password: look up by token hash (§9.2).
-    let app_ok = conn
-        .query_row(
-            "SELECT 1 FROM app_passwords WHERE user_id = ?1 AND token_hash = ?2 AND revoked_at IS NULL",
-            rusqlite::params![
-                user.id,
-                resonance_core::auth::token_hash(&password)
-            ],
-            |_| Ok(()),
-        )
+    let app_ok = users::md5_verifier_for(db, &user.id, &password)
+        .await
         .is_ok();
     if !(password_ok || app_ok) {
         fail();
@@ -245,7 +240,7 @@ async fn handle_mobile_session(
         lockouts.remove(&username);
     }
     let api_key = sorted.get("api_key").cloned().unwrap_or_default();
-    let sk = users::login_session(&conn, &user.id, &api_key)?;
+    let sk = users::login_session(db, &user.id, &api_key).await?;
     let xml = session_envelope_xml(&user.username, &sk);
     let json = serde_json::json!({ "session": {
         "name": user.username, "key": sk, "subscriber": "0" } });
@@ -343,7 +338,7 @@ async fn handle_scrobble(
 ) -> Result<Response, ApiError> {
     let drafts = parse_batch(merged)?;
     let now = Utc::now();
-    let conn = state.lock_db()?;
+    let db = &state.db;
     let mut accepted = 0u32;
     let mut ignored = 0u32;
     let mut items_xml = String::new();
@@ -351,14 +346,15 @@ async fn handle_scrobble(
     for draft in &drafts {
         // User normalization rules run before validation (§6.4).
         let (nartist, ntrack, nalbum) = crate::hygiene::apply_user_rules(
-            &conn,
+            db,
             &caller.user_id,
             &draft.artist,
             &draft.track,
             draft.album.as_deref(),
-        );
-        let (artist, artist_corr) = corrected(&conn, "artist", &nartist);
-        let (track, track_corr) = corrected(&conn, "track", &ntrack);
+        )
+        .await;
+        let (artist, artist_corr) = corrected(db, "artist", &nartist).await;
+        let (track, track_corr) = corrected(db, "track", &ntrack).await;
         let outcome = sc::check_timestamp(draft, now);
         let t = draft.timestamp;
         let (code, accepted_one) = match outcome {
@@ -376,10 +372,10 @@ async fn handle_scrobble(
                     additional: "{}".into(),
                     visibility: 0,
                 };
-                let (id, fresh) = listens::insert_listen(&conn, &ins)?;
+                let (id, fresh) = listens::insert_listen(db, &ins).await?;
                 if fresh {
                     crate::portability::fanout_listen(
-                        &conn,
+                        db,
                         &caller.user_id,
                         &id,
                         &nartist,
@@ -388,7 +384,8 @@ async fn handle_scrobble(
                         t,
                         "lastfm2",
                         false,
-                    );
+                    )
+                    .await;
                 }
                 accepted += 1;
                 (0, true)
@@ -473,17 +470,15 @@ async fn handle_now_playing(
         .and_then(|d| d.parse::<i64>().ok())
         .map(|d| d.max(300))
         .unwrap_or(300);
-    {
-        let conn = state.lock_db()?;
-        listens::set_nowplaying(
-            &conn,
-            &caller.user_id,
-            &artist,
-            &track,
-            album.as_deref(),
-            ttl,
-        )?;
-    }
+    listens::set_nowplaying(
+        &state.db,
+        &caller.user_id,
+        &artist,
+        &track,
+        album.as_deref(),
+        ttl,
+    )
+    .await?;
     state.hub.publish(
         format!("nowplaying:{}", caller.user_id),
         format!("{artist} - {track}"),
@@ -534,26 +529,14 @@ async fn handle_tag_write(
             "tags is required",
         )));
     }
-    let conn = state.lock_db()?;
+    let db = &state.db;
     if add {
-        resonance_db::social::tag_apply(
-            &conn,
-            &caller.user_id,
-            entity_type,
-            &artist,
-            &name,
-            &tags,
-        )?;
+        resonance_db::social::tag_apply(db, &caller.user_id, entity_type, &artist, &name, &tags)
+            .await?;
     } else {
         let tag = merged.get("tag").cloned().unwrap_or_default();
-        resonance_db::social::tag_remove(
-            &conn,
-            &caller.user_id,
-            entity_type,
-            &artist,
-            &name,
-            &tag,
-        )?;
+        resonance_db::social::tag_remove(db, &caller.user_id, entity_type, &artist, &name, &tag)
+            .await?;
     }
     Ok(ok_envelope("", serde_json::json!({}), as_json))
 }
@@ -572,10 +555,7 @@ async fn handle_love(
             "artist and track are required",
         )));
     }
-    {
-        let conn = state.lock_db()?;
-        listens::set_love(&conn, &caller.user_id, &artist, &track, loved)?;
-    }
+    listens::set_love(&state.db, &caller.user_id, &artist, &track, loved).await?;
     state.hub.publish(
         format!("feed:{}", caller.user_id),
         format!("love:{artist} - {track}"),

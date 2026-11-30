@@ -3,8 +3,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use rusqlite::Connection;
-
 use crate::sse::Hub;
 
 /// Instance configuration (SPEC §4.1.3, §9.1).
@@ -33,7 +31,7 @@ impl Default for ResConfig {
 
 #[derive(Clone)]
 pub struct AppState {
-    pub db: Arc<Mutex<Connection>>,
+    pub db: resonance_db::db::Db,
     pub config: ResConfig,
     pub hub: Hub,
     /// AS 1.2 handshake sessions: token → user_id (§4.2).
@@ -47,19 +45,9 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(db: Connection, config: ResConfig) -> Self {
-        match resonance_db::social::recover_interrupted_imports(&db) {
-            Ok(0) => {}
-            Ok(count) => eprintln!("reconciled {count} unfinished import(s) during startup"),
-            Err(error) => eprintln!("could not recover interrupted imports: {error}"),
-        }
-        // The CLI flag seeds the registration switch once; afterwards the
-        // admin panel owns it at runtime (INSERT OR IGNORE keeps edits).
-        if let Err(error) = resonance_db::settings::seed_defaults(&db, config.registration_open) {
-            eprintln!("could not seed instance settings: {error}");
-        }
+    pub fn new(db: resonance_db::db::Db, config: ResConfig) -> Self {
         Self {
-            db: Arc::new(Mutex::new(db)),
+            db,
             config,
             hub: Hub::new(),
             as12: Arc::new(Mutex::new(HashMap::new())),
@@ -89,8 +77,32 @@ impl AppState {
         }
         out
     }
+}
 
-    pub fn lock_db(&self) -> Result<std::sync::MutexGuard<'_, Connection>, crate::ApiError> {
-        self.db.lock().map_err(|_| crate::ApiError::Internal)
+/// Open a database for serving: connect, apply the Solo schema or run the
+/// Postgres migrations, reconcile interrupted imports, and seed the
+/// registration switch (the CLI flag only wins on first startup).
+pub async fn open_db(
+    url: &str,
+    registration_open: bool,
+) -> Result<resonance_db::db::Db, crate::ApiError> {
+    let db = resonance_db::db::Db::connect(url)
+        .await
+        .map_err(|_| crate::ApiError::Internal)?;
+    if db.dialect() == resonance_db::db::Dialect::Sqlite {
+        resonance_db::schema::setup_sqlite(&db)
+            .await
+            .map_err(|_| crate::ApiError::Internal)?;
     }
+    match resonance_db::social::recover_interrupted_imports(&db).await {
+        Ok(0) => {}
+        Ok(count) => eprintln!("reconciled {count} unfinished import(s) during startup"),
+        Err(error) => eprintln!("could not recover interrupted imports: {error}"),
+    }
+    // The CLI flag seeds the registration switch once; afterwards the
+    // admin panel owns it at runtime (INSERT OR IGNORE keeps edits).
+    if let Err(error) = resonance_db::settings::seed_defaults(&db, registration_open).await {
+        eprintln!("could not seed instance settings: {error}");
+    }
+    Ok(db)
 }

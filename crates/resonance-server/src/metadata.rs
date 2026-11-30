@@ -28,11 +28,9 @@ use std::collections::HashMap;
 
 use crate::{errors::ApiError, native::native_auth, state::AppState};
 
-fn is_admin(state: &AppState, user_id: &str) -> bool {
-    state
-        .lock_db()
-        .ok()
-        .and_then(|db| resonance_db::users::find_user_by_id(&db, user_id).ok())
+async fn is_admin(state: &AppState, user_id: &str) -> bool {
+    resonance_db::users::find_user_by_id(&state.db, user_id)
+        .await
         .map(|u| u.role == "admin")
         .unwrap_or(false)
 }
@@ -61,22 +59,22 @@ fn is_public(id: &str) -> bool {
     PUBLIC_PROVIDER_IDS.contains(&id)
 }
 
-fn read_plugin_row(conn: &rusqlite::Connection, plugin_id: &str) -> Option<(bool, Value)> {
-    conn.query_row(
-        "SELECT enabled, config FROM plugin_installs WHERE plugin_id = ?1",
-        rusqlite::params![plugin_id],
-        |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, String>(1)?)),
-    )
-    .ok()
-    .and_then(|(enabled, config)| {
-        serde_json::from_str(&config)
-            .ok()
-            .map(|value| (enabled, value))
-    })
+async fn read_plugin_row(db: &resonance_db::db::Db, plugin_id: &str) -> Option<(bool, Value)> {
+    let row: Option<(i64, String)> =
+        sqlx::query_as("SELECT enabled, config FROM plugin_installs WHERE plugin_id = $1")
+            .bind(plugin_id)
+            .fetch_optional(db.pool())
+            .await
+            .ok()?;
+    let (enabled, config) = row?;
+    serde_json::from_str(&config)
+        .ok()
+        .map(|value| (enabled != 0, value))
 }
 
-fn read_plugin_config(conn: &rusqlite::Connection, id: &str) -> Option<Value> {
-    read_plugin_row(conn, id)
+async fn read_plugin_config(db: &resonance_db::db::Db, id: &str) -> Option<Value> {
+    read_plugin_row(db, id)
+        .await
         .filter(|(enabled, _)| *enabled)
         .map(|(_, value)| value)
 }
@@ -90,46 +88,45 @@ struct CustomProviderConfig {
     name: Option<String>,
 }
 
-fn custom_provider_ids(conn: &rusqlite::Connection) -> Vec<String> {
-    let Ok(mut statement) = conn.prepare(
-        "SELECT plugin_id FROM plugin_installs
-         WHERE plugin_id LIKE ?1
-         ORDER BY installed_at, plugin_id",
-    ) else {
-        return Vec::new();
-    };
+async fn custom_provider_ids(db: &resonance_db::db::Db) -> Vec<String> {
     let pattern = format!("{CUSTOM_PLUGIN_PREFIX}%");
-    statement
-        .query_map(rusqlite::params![pattern], |row| row.get::<_, String>(0))
-        .map(|rows| {
-            rows.flatten()
-                .filter_map(|plugin_id| {
-                    plugin_id
-                        .strip_prefix(CUSTOM_PLUGIN_PREFIX)
-                        .map(str::to_string)
-                })
-                .collect()
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT plugin_id FROM plugin_installs
+         WHERE plugin_id LIKE $1
+         ORDER BY installed_at, plugin_id",
+    )
+    .bind(pattern)
+    .fetch_all(db.pool())
+    .await
+    .unwrap_or_default();
+    rows.into_iter()
+        .filter_map(|plugin_id| {
+            plugin_id
+                .strip_prefix(CUSTOM_PLUGIN_PREFIX)
+                .map(str::to_string)
         })
-        .unwrap_or_default()
+        .collect()
 }
 
-fn custom_config(conn: &rusqlite::Connection, id: &str) -> Option<CustomProviderConfig> {
-    read_plugin_row(conn, &custom_plugin_id(id))
+async fn custom_config(db: &resonance_db::db::Db, id: &str) -> Option<CustomProviderConfig> {
+    read_plugin_row(db, &custom_plugin_id(id))
+        .await
         .and_then(|(_, value)| serde_json::from_value(value).ok())
 }
 
-fn known_provider_ids(conn: &rusqlite::Connection) -> Vec<String> {
+async fn known_provider_ids(db: &resonance_db::db::Db) -> Vec<String> {
     let mut ids: Vec<String> = DEFAULT_PROVIDER_ORDER
         .iter()
         .map(|id| id.to_string())
         .collect();
-    ids.extend(custom_provider_ids(conn));
+    ids.extend(custom_provider_ids(db).await);
     ids
 }
 
-fn provider_order(conn: &rusqlite::Connection) -> Vec<String> {
-    let known = known_provider_ids(conn);
-    let saved = read_plugin_config(conn, PRIORITY_PLUGIN_ID)
+async fn provider_order(db: &resonance_db::db::Db) -> Vec<String> {
+    let known = known_provider_ids(db).await;
+    let saved = read_plugin_config(db, PRIORITY_PLUGIN_ID)
+        .await
         .and_then(|v| v.get("order").cloned())
         .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
         .unwrap_or_default();
@@ -157,13 +154,14 @@ fn plugin_id_for(id: &str) -> String {
 
 /// Whether a provider is usable: it has what it needs (credentials or a valid
 /// declarative manifest). Built-in public providers need nothing.
-fn provider_configured(conn: &rusqlite::Connection, id: &str) -> bool {
+async fn provider_configured(db: &resonance_db::db::Db, id: &str) -> bool {
     if !is_builtin(id) {
-        return custom_config(conn, id)
+        return custom_config(db, id)
+            .await
             .and_then(|config| DeclarativeProvider::from_manifest(&config.manifest).ok())
             .is_some();
     }
-    let Some((_, config)) = read_plugin_row(conn, &builtin_plugin_id(id)) else {
+    let Some((_, config)) = read_plugin_row(db, &builtin_plugin_id(id)).await else {
         return is_public(id);
     };
     let Ok(credentials) = serde_json::from_value::<CatalogCreds>(config) else {
@@ -178,16 +176,16 @@ fn provider_configured(conn: &rusqlite::Connection, id: &str) -> bool {
 }
 
 /// Effective state: explicitly enabled (public providers default on) and usable.
-fn provider_enabled(conn: &rusqlite::Connection, id: &str) -> bool {
-    let stored_enabled = match read_plugin_row(conn, &plugin_id_for(id)) {
+async fn provider_enabled(db: &resonance_db::db::Db, id: &str) -> bool {
+    let stored_enabled = match read_plugin_row(db, &plugin_id_for(id)).await {
         Some((enabled, _)) => enabled,
         None => is_public(id),
     };
-    stored_enabled && provider_configured(conn, id)
+    stored_enabled && provider_configured(db, id).await
 }
 
-fn custom_provider_name(conn: &rusqlite::Connection, id: &str) -> Option<String> {
-    custom_config(conn, id).and_then(|config| {
+async fn custom_provider_name(db: &resonance_db::db::Db, id: &str) -> Option<String> {
+    custom_config(db, id).await.and_then(|config| {
         config
             .name
             .map(|name| name.trim().to_string())
@@ -195,23 +193,23 @@ fn custom_provider_name(conn: &rusqlite::Connection, id: &str) -> Option<String>
     })
 }
 
-fn upsert_plugin(
-    conn: &rusqlite::Connection,
+async fn upsert_plugin(
+    db: &resonance_db::db::Db,
     plugin_id: &str,
     enabled: bool,
     config: &Value,
-) -> rusqlite::Result<()> {
-    conn.execute(
+) -> Result<(), resonance_db::DbError> {
+    sqlx::query(
         "INSERT INTO plugin_installs (plugin_id, enabled, config, installed_at)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(plugin_id) DO UPDATE SET enabled=excluded.enabled, config=excluded.config",
-        rusqlite::params![
-            plugin_id,
-            enabled as i64,
-            config.to_string(),
-            chrono::Utc::now().timestamp()
-        ],
-    )?;
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT(plugin_id) DO UPDATE SET enabled = excluded.enabled, config = excluded.config",
+    )
+    .bind(plugin_id)
+    .bind(i64::from(enabled))
+    .bind(config.to_string())
+    .bind(chrono::Utc::now().timestamp())
+    .execute(db.pool())
+    .await?;
     Ok(())
 }
 
@@ -260,26 +258,33 @@ fn validate_custom_manifest(manifest: &str) -> Result<(), String> {
 }
 
 /// Assemble the ordered provider chain according to configured priority (§8.1, §8.5).
-fn provider_chain(conn: &rusqlite::Connection) -> Vec<Box<dyn MetadataProvider>> {
-    provider_order(conn)
-        .into_iter()
-        .filter(|id| provider_enabled(conn, id))
-        .filter_map(|id| provider_by_id(conn, &id))
-        .collect()
+async fn provider_chain(db: &resonance_db::db::Db) -> Vec<Box<dyn MetadataProvider>> {
+    let mut chain = Vec::new();
+    for id in provider_order(db).await {
+        if !provider_enabled(db, &id).await {
+            continue;
+        }
+        if let Some(provider) = provider_by_id(db, &id).await {
+            chain.push(provider);
+        }
+    }
+    chain
 }
 
-fn provider_by_id(conn: &rusqlite::Connection, id: &str) -> Option<Box<dyn MetadataProvider>> {
+async fn provider_by_id(db: &resonance_db::db::Db, id: &str) -> Option<Box<dyn MetadataProvider>> {
     match id {
         "musicbrainz" => Some(Box::new(MusicBrainz::default())),
         "tidal" => {
-            let creds = read_plugin_row(conn, &builtin_plugin_id(id))
+            let creds = read_plugin_row(db, &builtin_plugin_id(id))
+                .await
                 .and_then(|(_, value)| serde_json::from_value::<CatalogCreds>(value).ok())?;
             creds
                 .tidal_configured()
                 .then(|| Box::new(Tidal { creds: Some(creds) }) as Box<dyn MetadataProvider>)
         }
         "qobuz" => {
-            let creds = read_plugin_row(conn, &builtin_plugin_id(id))
+            let creds = read_plugin_row(db, &builtin_plugin_id(id))
+                .await
                 .and_then(|(_, value)| serde_json::from_value::<CatalogCreds>(value).ok())?;
             creds
                 .api_token
@@ -287,7 +292,8 @@ fn provider_by_id(conn: &rusqlite::Connection, id: &str) -> Option<Box<dyn Metad
                 .then(|| Box::new(Qobuz { creds: Some(creds) }) as Box<dyn MetadataProvider>)
         }
         "apple" => {
-            let creds = read_plugin_row(conn, &builtin_plugin_id(id))
+            let creds = read_plugin_row(db, &builtin_plugin_id(id))
+                .await
                 .and_then(|(_, value)| serde_json::from_value::<CatalogCreds>(value).ok())?;
             creds.api_token.is_some().then(|| {
                 Box::new(AppleMusic {
@@ -299,7 +305,7 @@ fn provider_by_id(conn: &rusqlite::Connection, id: &str) -> Option<Box<dyn Metad
         "itunes" => Some(Box::new(Itunes)),
         "deezer" => Some(Box::new(Deezer)),
         custom => {
-            let config = custom_config(conn, custom)?;
+            let config = custom_config(db, custom).await?;
             let mut provider = DeclarativeProvider::from_manifest(&config.manifest).ok()?;
             // The registry id is the stable identifier used in provenance and
             // the priority list; the YAML id is informational.
@@ -309,55 +315,53 @@ fn provider_by_id(conn: &rusqlite::Connection, id: &str) -> Option<Box<dyn Metad
     }
 }
 
-fn providers_for_query(
-    conn: &rusqlite::Connection,
+async fn providers_for_query(
+    db: &resonance_db::db::Db,
     provider: Option<&str>,
 ) -> Vec<Box<dyn MetadataProvider>> {
     match provider {
-        Some(id) if provider_enabled(conn, id) => provider_by_id(conn, id).into_iter().collect(),
+        Some(id) if provider_enabled(db, id).await => {
+            provider_by_id(db, id).await.into_iter().collect()
+        }
         Some(_) => Vec::new(),
-        None => provider_chain(conn),
+        None => provider_chain(db).await,
     }
 }
 
 pub async fn list_providers(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let caller = match native_auth(&state, &headers, "read") {
+    let caller = match native_auth(&state, &headers, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    // Check the role before taking the DB guard: `is_admin` locks it too.
-    let admin = is_admin(&state, &caller);
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let providers = provider_order(&db)
-        .into_iter()
-        .map(|id| {
-            let custom = !is_builtin(&id);
-            let name = if custom {
-                custom_provider_name(&db, &id).unwrap_or_else(|| id.clone())
-            } else {
-                id.clone()
-            };
-            let mut entry = serde_json::json!({
-                "id": id,
-                "name": name,
-                "enabled": provider_enabled(&db, &id),
-                "configured": provider_configured(&db, &id),
-                "internal_only": !is_public(&id),
-                "custom": custom,
-            });
-            // Admins can round-trip the manifest when editing; regular
-            // readers only see that the provider exists.
-            if custom && admin {
-                if let Some(config) = custom_config(&db, &id) {
-                    entry["manifest"] = serde_json::json!(config.manifest);
-                }
+    let admin = is_admin(&state, &caller).await;
+    let db = &state.db;
+    let mut providers = Vec::new();
+    for id in provider_order(db).await {
+        let custom = !is_builtin(&id);
+        let name = if custom {
+            custom_provider_name(db, &id)
+                .await
+                .unwrap_or_else(|| id.clone())
+        } else {
+            id.clone()
+        };
+        let mut entry = serde_json::json!({
+            "id": id,
+            "name": name,
+            "enabled": provider_enabled(db, &id).await,
+            "configured": provider_configured(db, &id).await,
+            "internal_only": !is_public(&id),
+            "custom": custom,
+        });
+        // Admins can round-trip the manifest when editing; regular
+        // readers only see that the provider exists.
+        if custom && admin {
+            if let Some(config) = custom_config(db, &id).await {
+                entry["manifest"] = serde_json::json!(config.manifest);
             }
-            entry
-        })
-        .collect::<Vec<_>>();
+        }
+        providers.push(entry);
+    }
     Json(serde_json::json!({ "providers": providers })).into_response()
 }
 
@@ -371,21 +375,18 @@ pub async fn set_provider_priority(
     headers: HeaderMap,
     Json(body): Json<ProviderPriorityBody>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    if !is_admin(&state, &caller) {
+    if !is_admin(&state, &caller).await {
         return ApiError::Forbidden.into_problem_response();
     }
     if body.order.is_empty() {
         return ApiError::BadRequest("order must not be empty".into()).into_problem_response();
     }
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    let known = known_provider_ids(&db);
+    let db = &state.db;
+    let known = known_provider_ids(db).await;
     let mut normalized = Vec::with_capacity(known.len());
     for id in &body.order {
         if !known.contains(id) {
@@ -402,13 +403,18 @@ pub async fn set_provider_priority(
         }
     }
     let config = serde_json::json!({ "order": normalized }).to_string();
-    if let Err(e) = db.execute(
+    if let Err(e) = sqlx::query(
         "INSERT INTO plugin_installs (plugin_id, enabled, config, installed_at)
-         VALUES (?1, 1, ?2, ?3)
-         ON CONFLICT(plugin_id) DO UPDATE SET enabled=1, config=excluded.config",
-        rusqlite::params![PRIORITY_PLUGIN_ID, config, chrono::Utc::now().timestamp()],
-    ) {
-        return ApiError::from(e).into_problem_response();
+         VALUES ($1, 1, $2, $3)
+         ON CONFLICT(plugin_id) DO UPDATE SET enabled = 1, config = excluded.config",
+    )
+    .bind(PRIORITY_PLUGIN_ID)
+    .bind(&config)
+    .bind(chrono::Utc::now().timestamp())
+    .execute(db.pool())
+    .await
+    {
+        return ApiError::from(resonance_db::DbError::Sqlx(e)).into_problem_response();
     }
     Json(serde_json::json!({ "status": "ok", "order": normalized })).into_response()
 }
@@ -432,21 +438,19 @@ pub async fn configure_provider(
     Path(id): Path<String>,
     Json(body): Json<ProviderConfigBody>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    if !is_admin(&state, &caller) {
+    if !is_admin(&state, &caller).await {
         return ApiError::Forbidden.into_problem_response();
     }
     let id = id.trim().to_string();
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
+    let db = &state.db;
 
     if !is_builtin(&id) {
-        let Some((stored_enabled, stored_config)) = read_plugin_row(&db, &custom_plugin_id(&id))
+        let Some((stored_enabled, stored_config)) =
+            read_plugin_row(db, &custom_plugin_id(&id)).await
         else {
             return ApiError::BadRequest(format!("unknown metadata provider: {id}"))
                 .into_problem_response();
@@ -469,13 +473,13 @@ pub async fn configure_provider(
         }
         let enabled = body.enabled.unwrap_or(stored_enabled);
         let config_value = serde_json::to_value(&config).unwrap_or_else(|_| serde_json::json!({}));
-        if let Err(e) = upsert_plugin(&db, &custom_plugin_id(&id), enabled, &config_value) {
+        if let Err(e) = upsert_plugin(db, &custom_plugin_id(&id), enabled, &config_value).await {
             return ApiError::from(e).into_problem_response();
         }
         return Json(serde_json::json!({
             "status": "ok",
             "id": id,
-            "enabled": provider_enabled(&db, &id),
+            "enabled": provider_enabled(db, &id).await,
         }))
         .into_response();
     }
@@ -484,7 +488,8 @@ pub async fn configure_provider(
     let enabled = body.enabled.unwrap_or(true);
     let config_value = match body.config {
         Some(cfg) => cfg,
-        None => read_plugin_row(&db, &plugin_id)
+        None => read_plugin_row(db, &plugin_id)
+            .await
             .map(|(_, value)| value)
             .unwrap_or_else(|| serde_json::json!({})),
     };
@@ -497,13 +502,13 @@ pub async fn configure_provider(
             .into_problem_response();
         }
     }
-    if let Err(e) = upsert_plugin(&db, &plugin_id, enabled, &config_value) {
+    if let Err(e) = upsert_plugin(db, &plugin_id, enabled, &config_value).await {
         return ApiError::from(e).into_problem_response();
     }
     Json(serde_json::json!({
         "status": "ok",
         "id": id,
-        "enabled": provider_enabled(&db, &id),
+        "enabled": provider_enabled(db, &id).await,
     }))
     .into_response()
 }
@@ -525,11 +530,11 @@ pub async fn create_custom_provider(
     headers: HeaderMap,
     Json(body): Json<CreateProviderBody>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    if !is_admin(&state, &caller) {
+    if !is_admin(&state, &caller).await {
         return ApiError::Forbidden.into_problem_response();
     }
     let id = body.id.trim().to_string();
@@ -547,23 +552,22 @@ pub async fn create_custom_provider(
             .filter(|name| !name.is_empty()),
     };
     let config_value = serde_json::to_value(&config).unwrap_or_else(|_| serde_json::json!({}));
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
+    let db = &state.db;
     // Re-saving a manifest keeps an existing provider's disabled state.
-    let enabled = body.enabled.unwrap_or_else(|| {
-        read_plugin_row(&db, &custom_plugin_id(&id))
+    let enabled = match body.enabled {
+        Some(e) => e,
+        None => read_plugin_row(db, &custom_plugin_id(&id))
+            .await
             .map(|(enabled, _)| enabled)
-            .unwrap_or(true)
-    });
-    if let Err(e) = upsert_plugin(&db, &custom_plugin_id(&id), enabled, &config_value) {
+            .unwrap_or(true),
+    };
+    if let Err(e) = upsert_plugin(db, &custom_plugin_id(&id), enabled, &config_value).await {
         return ApiError::from(e).into_problem_response();
     }
     Json(serde_json::json!({
         "status": "ok",
         "id": id,
-        "enabled": provider_enabled(&db, &id),
+        "enabled": provider_enabled(db, &id).await,
         "custom": true,
     }))
     .into_response()
@@ -576,11 +580,11 @@ pub async fn delete_custom_provider(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "scrobble") {
+    let caller = match native_auth(&state, &headers, "scrobble").await {
         Ok(u) => u,
         Err(e) => return e,
     };
-    if !is_admin(&state, &caller) {
+    if !is_admin(&state, &caller).await {
         return ApiError::Forbidden.into_problem_response();
     }
     let id = id.trim().to_string();
@@ -590,30 +594,30 @@ pub async fn delete_custom_provider(
         )
         .into_problem_response();
     }
-    let db = match state.lock_db() {
-        Ok(db) => db,
-        Err(e) => return e.into_problem_response(),
-    };
-    match db.execute(
-        "DELETE FROM plugin_installs WHERE plugin_id = ?1",
-        rusqlite::params![custom_plugin_id(&id)],
-    ) {
-        Ok(0) => ApiError::NotFound.into_problem_response(),
+    let db = &state.db;
+    match sqlx::query("DELETE FROM plugin_installs WHERE plugin_id = $1")
+        .bind(custom_plugin_id(&id))
+        .execute(db.pool())
+        .await
+    {
+        Ok(done) if done.rows_affected() == 0 => ApiError::NotFound.into_problem_response(),
         Ok(_) => {
             // Drop the id from the saved priority order as well, so a later
             // re-creation starts at the end of the chain.
-            if let Some(mut config) = read_plugin_config(&db, PRIORITY_PLUGIN_ID) {
+            if let Some(mut config) = read_plugin_config(db, PRIORITY_PLUGIN_ID).await {
                 if let Some(order) = config.get_mut("order").and_then(Value::as_array_mut) {
                     order.retain(|entry| entry.as_str() != Some(id.as_str()));
-                    let _ = db.execute(
-                        "UPDATE plugin_installs SET config = ?1 WHERE plugin_id = ?2",
-                        rusqlite::params![config.to_string(), PRIORITY_PLUGIN_ID],
-                    );
+                    let _ =
+                        sqlx::query("UPDATE plugin_installs SET config = $1 WHERE plugin_id = $2")
+                            .bind(config.to_string())
+                            .bind(PRIORITY_PLUGIN_ID)
+                            .execute(db.pool())
+                            .await;
                 }
             }
             Json(serde_json::json!({ "status": "ok", "id": id })).into_response()
         }
-        Err(e) => ApiError::from(e).into_problem_response(),
+        Err(e) => ApiError::from(resonance_db::DbError::Sqlx(e)).into_problem_response(),
     }
 }
 
@@ -638,7 +642,7 @@ pub async fn metadata_search(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let _ = match native_auth(&state, &headers, "read") {
+    let _ = match native_auth(&state, &headers, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
@@ -661,13 +665,8 @@ pub async fn metadata_search(
     // to use it as the authoritative ISRC source without waiting on the full
     // fallback chain. Custom providers can be pinned the same way.
     let explicit_provider = q.get("provider").cloned();
-    let providers: Vec<Box<dyn MetadataProvider>> = {
-        let db = match state.lock_db() {
-            Ok(db) => db,
-            Err(e) => return e.into_problem_response(),
-        };
-        providers_for_query(&db, explicit_provider.as_deref())
-    };
+    let providers: Vec<Box<dyn MetadataProvider>> =
+        providers_for_query(&state.db, explicit_provider.as_deref()).await;
     let candidates = if explicit_provider.is_some() {
         let Some(provider) = providers.first() else {
             return Json(serde_json::json!({ "merged": null, "candidates": [] })).into_response();
@@ -733,7 +732,7 @@ pub async fn metadata_artwork(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let _ = match native_auth(&state, &headers, "read") {
+    let _ = match native_auth(&state, &headers, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
@@ -758,20 +757,15 @@ pub async fn metadata_lookup(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let _ = match native_auth(&state, &headers, "read") {
+    let _ = match native_auth(&state, &headers, "read").await {
         Ok(u) => u,
         Err(e) => return e,
     };
     let Some(isrc) = q.get("isrc").cloned() else {
         return ApiError::BadRequest("isrc is required".into()).into_problem_response();
     };
-    let chain: Vec<Box<dyn MetadataProvider>> = {
-        let db = match state.lock_db() {
-            Ok(db) => db,
-            Err(e) => return e.into_problem_response(),
-        };
-        providers_for_query(&db, q.get("provider").map(String::as_str))
-    };
+    let chain: Vec<Box<dyn MetadataProvider>> =
+        providers_for_query(&state.db, q.get("provider").map(String::as_str)).await;
     let candidates = resolver::resolve(&chain, "", "", None, None, Some(&isrc)).await;
     let merged = resolver::merge(candidates.clone());
     Json(serde_json::json!({
@@ -789,8 +783,12 @@ pub async fn metadata_lookup(
 mod tests {
     use super::*;
 
-    fn conn() -> rusqlite::Connection {
-        resonance_db::open(":memory:").unwrap()
+    async fn test_db() -> resonance_db::db::Db {
+        let db = resonance_db::db::Db::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        resonance_db::schema::setup_sqlite(&db).await.unwrap();
+        db
     }
 
     const MANIFEST: &str = r#"
@@ -816,34 +814,39 @@ endpoints:
         assert!(validate_custom_provider_id(&"x".repeat(MAX_CUSTOM_ID_LEN + 1)).is_err());
     }
 
-    #[test]
-    fn provider_order_places_custom_ids_and_ignores_unknown_saved_ids() {
-        let conn = conn();
+    #[tokio::test]
+    async fn provider_order_places_custom_ids_and_ignores_unknown_saved_ids() {
+        let db = test_db().await;
         let config = serde_json::json!({ "manifest": MANIFEST, "name": "Example" });
-        upsert_plugin(&conn, &custom_plugin_id("acme"), true, &config).unwrap();
+        upsert_plugin(&db, &custom_plugin_id("acme"), true, &config)
+            .await
+            .unwrap();
         let priority = serde_json::json!({ "order": ["unknown", "deezer", "acme"] });
-        upsert_plugin(&conn, PRIORITY_PLUGIN_ID, true, &priority).unwrap();
+        upsert_plugin(&db, PRIORITY_PLUGIN_ID, true, &priority)
+            .await
+            .unwrap();
 
-        let order = provider_order(&conn);
+        let order = provider_order(&db).await;
         assert_eq!(order[0], "deezer");
         assert_eq!(order[1], "acme");
         assert!(!order.contains(&"unknown".to_string()));
         assert_eq!(order.len(), DEFAULT_PROVIDER_ORDER.len() + 1);
     }
 
-    #[test]
-    fn public_providers_default_on_and_can_be_disabled() {
-        let conn = conn();
-        assert!(provider_enabled(&conn, "deezer"));
-        assert!(!provider_enabled(&conn, "tidal"));
+    #[tokio::test]
+    async fn public_providers_default_on_and_can_be_disabled() {
+        let db = test_db().await;
+        assert!(provider_enabled(&db, "deezer").await);
+        assert!(!provider_enabled(&db, "tidal").await);
         upsert_plugin(
-            &conn,
+            &db,
             &builtin_plugin_id("deezer"),
             false,
             &serde_json::json!({}),
         )
+        .await
         .unwrap();
-        assert!(!provider_enabled(&conn, "deezer"));
+        assert!(!provider_enabled(&db, "deezer").await);
     }
 
     #[test]
@@ -857,14 +860,18 @@ endpoints:
         assert!(validate_custom_manifest(&no_hosts).is_err());
     }
 
-    #[test]
-    fn custom_provider_enabled_state_tracks_the_stored_row() {
-        let conn = conn();
+    #[tokio::test]
+    async fn custom_provider_enabled_state_tracks_the_stored_row() {
+        let db = test_db().await;
         let config = serde_json::json!({ "manifest": MANIFEST, "name": "Example" });
-        upsert_plugin(&conn, &custom_plugin_id("acme"), true, &config).unwrap();
-        assert!(provider_configured(&conn, "acme"));
-        assert!(provider_enabled(&conn, "acme"));
-        upsert_plugin(&conn, &custom_plugin_id("acme"), false, &config).unwrap();
-        assert!(!provider_enabled(&conn, "acme"));
+        upsert_plugin(&db, &custom_plugin_id("acme"), true, &config)
+            .await
+            .unwrap();
+        assert!(provider_configured(&db, "acme").await);
+        assert!(provider_enabled(&db, "acme").await);
+        upsert_plugin(&db, &custom_plugin_id("acme"), false, &config)
+            .await
+            .unwrap();
+        assert!(!provider_enabled(&db, "acme").await);
     }
 }
