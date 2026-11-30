@@ -126,7 +126,12 @@ The command prints the key and secret; save them securely.
 ## Updates and persistence
 
 Back up the database before updating. Then pull the source revision you want
-and rebuild the local image:
+and rebuild the local image. To run the Community profile against Postgres
+instead of SQLite, start the `community` profile (it applies the versioned
+Postgres migrations on boot) and point `DATABASE_URL` at it — or pass
+`--database-url` to the binary. To carry a Solo SQLite file over, run
+`resonance admin import-sqlite /data/resonance.sqlite` inside the app
+container after pointing it at Postgres:
 
 ```sh
 docker compose up -d --build

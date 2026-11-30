@@ -1,7 +1,31 @@
 # PostgreSQL migration plan (Community/Public profile)
 
-Status: **proposed**, 2026-11-26. No code has been changed yet.
+Status: **core port landed** on branch `migrate-postgres`, 2026-11-30.
+The DAL, server, session store, sync, and CLI now run on `sqlx::Any`
+(shared `$N` query set); Postgres DDL lives in
+`crates/resonance-db/migrations/postgres/`; `admin import-sqlite`,
+`--database-url`/`DATABASE_URL`, the compose community profile, and a
+Postgres CI job are in place. SQLite remains fully green (same SQL
+strings the Postgres profile runs). Still open before a production
+cutover: run the suite against a live Postgres (CI job added; no local
+PG was available here), adopt range partitioning for `listens`, perf/load
+validation, and the remaining hardening in the rollout section below.
 Companion decision: [ADR-015](DECISIONS.md#adr-015--storage-postgresql-19-for-communitypublic-sqlite-solo-retained).
+
+## Delta log (implementation vs plan)
+
+- `sqlx::migrate!` required the `macros` feature in 0.9 (no query macros
+  are used — compile-time checking stays off, per plan intent).
+- `u64` and `Vec<String>` do not decode through `sqlx::Any`; counts read
+  as `i64` (cast to `u64` at the edges) and JSON blobs stay `TEXT`.
+- Dynamic SQL uses inline `AssertSqlSafe` with a per-site audit comment.
+- `listens` partitioning deferred until a live-Postgres rehearsal can
+  verify partition DDL/pruning (same columns, unpartitioned table for now).
+- `SqliteSessionStore` kept as a type alias for the new `DbSessionStore`
+  so route wiring is untouched.
+- Request-scoped argon2 verification moved to `spawn_blocking` at the
+  login entry points (native, mobile, web); in-transaction hashing
+  (registration, password change) stays inline.
 
 ## 1. Decision summary
 

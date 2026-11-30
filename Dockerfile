@@ -1,5 +1,5 @@
 # Resonance — `resonance` server (Solo profile: SQLite, no external deps)
-FROM rust:1.82-bookworm AS builder
+FROM rust:1.96-bookworm AS builder
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates

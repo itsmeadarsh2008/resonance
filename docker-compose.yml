@@ -1,11 +1,14 @@
 # Resonance deployment profiles (SPEC §16).
 #
-# Solo (default): one container, SQLite, embedded pump. No external services.
+# Solo (default): one container, SQLite file, embedded pump. No external services.
 #   docker compose up -d
 #
-# Community: uncomment postgres + valkey below and point the app at them when
-# the Postgres-backed profile lands (schema is already Postgres-compatible).
-#   docker compose --profile community up -d
+# Community: app + Postgres + Valkey. The app runs the versioned Postgres
+# migrations on startup (migration plan §5) and uses DATABASE_URL below.
+#   POSTGRES_PASSWORD=... docker compose --profile community up -d
+#   # first run only: copy an existing Solo file into Postgres
+#   docker compose run --rm app \
+#     resonance admin import-sqlite /data/resonance.sqlite
 
 services:
   app:
@@ -19,18 +22,40 @@ services:
       - RUST_LOG=info
     restart: unless-stopped
 
-  # --- Community profile (optional, future) ---
-  # postgres:
-  #   image: postgres:16
-  #   profiles: ["community"]
-  #   environment:
-  #     - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-change-me}
-  #   volumes:
-  #     - pg-data:/var/lib/postgresql/data
-  # valkey:
-  #   image: valkey/valkey:8
-  #   profiles: ["community"]
+  # --- Community profile ---
+  postgres:
+    image: postgres:16
+    profiles: ["community"]
+    environment:
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-change-me}
+      - POSTGRES_USER=resonance
+      - POSTGRES_DB=resonance
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U resonance"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  valkey:
+    image: valkey/valkey:8
+    profiles: ["community"]
+
+  app-community:
+    build: .
+    image: resonance:latest
+    profiles: ["community"]
+    ports:
+      - "4040:4040"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      - RUST_LOG=info
+      - DATABASE_URL=postgres://resonance:${POSTGRES_PASSWORD:-change-me}@postgres:5432/resonance
+    restart: unless-stopped
 
 volumes:
   resonance-data:
-  # pg-data:
+  pg-data:
