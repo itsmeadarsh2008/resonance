@@ -244,6 +244,8 @@ export default function DashboardPage() {
     ...(wrapped.data?.top_artists.map((a) => ({ artist: a.artist })) ?? []),
     ...(wrapped.data?.top_tracks.map((t) => ({ artist: t.artist, track: t.track })) ?? []),
     ...(wrapped.data?.top_albums.map((a) => ({ artist: a.artist, album: a.album })) ?? []),
+    ...(recent.data?.items.map((l) => ({ artist: l.artist, track: l.track, album: l.album })) ??
+      []),
   ]);
   const artKey = (artist: string, track?: string | null, album?: string | null) =>
     `${artist}|||${track ?? ""}|||${album ?? ""}`;
@@ -562,8 +564,19 @@ export default function DashboardPage() {
                 </li>
               )}
               {visibleRecentItems.map((l) => (
-                <li key={l.id} className="flex min-w-0 justify-between gap-2">
-                  <div className="min-w-0">
+                <li key={l.id} className="flex min-w-0 items-center gap-3">
+                  {art[artKey(l.artist, l.track, l.album)]?.cover ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
+                      src={art[artKey(l.artist, l.track, l.album)]!.cover!.url}
+                      alt=""
+                      className="size-10 shrink-0 rounded-md object-cover"
+                      loading="lazy"
+                    />
+                  ) : (
+                    <span className="size-10 shrink-0 rounded-md bg-muted" />
+                  )}
+                  <div className="min-w-0 flex-1">
                     <TrackText track={l.track} artist={l.artist} />
                   </div>
                   <span className="shrink-0 text-muted-foreground">

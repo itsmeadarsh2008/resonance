@@ -77,6 +77,28 @@ pub fn router(state: AppState) -> Router {
             patch(native::admin_set_suspension),
         )
         .route(
+            "/api/v1/admin/users/{id}/approval",
+            patch(native::admin_set_approval),
+        )
+        .route("/api/v1/admin/users/{id}/role", patch(native::admin_set_role))
+        .route(
+            "/api/v1/admin/users/{id}",
+            delete(native::admin_delete_user),
+        )
+        .route(
+            "/api/v1/admin/users/{id}/sessions",
+            get(native::admin_list_user_sessions).delete(native::admin_revoke_user_sessions),
+        )
+        .route(
+            "/api/v1/admin/settings",
+            get(native::admin_get_settings).patch(native::admin_update_settings),
+        )
+        .route("/api/v1/admin/lockouts", get(native::admin_list_lockouts))
+        .route(
+            "/api/v1/admin/lockouts/{username}",
+            delete(native::admin_clear_lockout),
+        )
+        .route(
             "/api/v1/users/{name}/tokens",
             get(native::list_tokens).delete(native::revoke_legacy_login_tokens),
         )
@@ -126,7 +148,15 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/users/{name}/followers",
             get(native::list_followers),
         )
+        .route(
+            "/api/v1/users/{name}/following",
+            get(native::list_following),
+        )
         .route("/api/v1/users/{name}/feed", get(native::friend_feed))
+        .route(
+            "/api/v1/users/{name}/appearance",
+            get(native::get_appearance).patch(native::update_appearance),
+        )
         .route(
             "/api/v1/users/{name}/notifications",
             get(native::list_notifications).post(native::read_notifications),

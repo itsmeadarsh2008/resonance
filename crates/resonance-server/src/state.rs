@@ -53,6 +53,11 @@ impl AppState {
             Ok(count) => eprintln!("reconciled {count} unfinished import(s) during startup"),
             Err(error) => eprintln!("could not recover interrupted imports: {error}"),
         }
+        // The CLI flag seeds the registration switch once; afterwards the
+        // admin panel owns it at runtime (INSERT OR IGNORE keeps edits).
+        if let Err(error) = resonance_db::settings::seed_defaults(&db, config.registration_open) {
+            eprintln!("could not seed instance settings: {error}");
+        }
         Self {
             db: Arc::new(Mutex::new(db)),
             config,

@@ -141,10 +141,23 @@ function load(data: Partial<AppearanceSettings>): AppearanceSettings {
   };
 }
 
+export interface ServerAppearance {
+  font: string;
+  font_provider: FontProvider;
+  background_url: string | null;
+  background_kind: BackdropKind;
+  background_dim: number;
+  card_transparency: number;
+  align: Align;
+}
+
 interface AppearanceCtx {
   settings: AppearanceSettings;
   /** Object URL for an IndexedDB-stored video upload; null when unused. */
   backgroundVideoUrl: string | null;
+  /** Apply server-persisted customization (font + URL backdrop + layout). Never
+   * overwrites a local video upload with a server URL. */
+  importServerAppearance: (a: Partial<ServerAppearance>) => void;
   setAlign: (a: Align) => void;
   /**
    * Validate (spelling, then a real load through the given provider) and
@@ -445,10 +458,51 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
     }));
   }, []);
 
+  const importServerAppearance = useCallback((a: Partial<ServerAppearance>) => {
+    setSettings((s) => {
+      // A local video upload always wins over a server URL backdrop.
+      const keepLocalVideo = s.backgroundVideoId != null;
+      const serverUrl =
+        typeof a.background_url === "string" && a.background_url.length > 0
+          ? a.background_url
+          : null;
+      const next: AppearanceSettings = { ...s };
+      if (typeof a.font === "string") next.font = a.font;
+      if (a.font_provider === "coollabs" || a.font_provider === "google") {
+        next.fontProvider = a.font_provider;
+      }
+      if (!keepLocalVideo && (serverUrl !== null || a.background_url === null)) {
+        next.backgroundUrl = serverUrl;
+        if (a.background_kind === "image" || a.background_kind === "video") {
+          next.backgroundKind = a.background_kind;
+        } else if (serverUrl) {
+          next.backgroundKind = classifyUrl(serverUrl);
+        } else {
+          next.backgroundKind = "image";
+        }
+        next.backgroundVideoId = null;
+      }
+      if (typeof a.background_dim === "number") {
+        next.backgroundDim = Math.min(90, Math.max(0, Math.round(a.background_dim)));
+      }
+      if (typeof a.card_transparency === "number") {
+        next.cardTransparency = Math.min(
+          80,
+          Math.max(0, Math.round(a.card_transparency)),
+        );
+      }
+      if (a.align === "left" || a.align === "center" || a.align === "right") {
+        next.align = a.align;
+      }
+      return next;
+    });
+  }, []);
+
   const value = useMemo(
     () => ({
       settings,
       backgroundVideoUrl,
+      importServerAppearance,
       setAlign,
       applyFontName,
       setFontProvider,
@@ -462,6 +516,7 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
     [
       settings,
       backgroundVideoUrl,
+      importServerAppearance,
       setAlign,
       applyFontName,
       setFontProvider,

@@ -30,6 +30,7 @@ export default function RegisterPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [setup, setSetup] = useState<SetupInfo | null>(null);
+  const [pendingName, setPendingName] = useState<string | null>(null);
   const avatarInput = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -55,10 +56,13 @@ export default function RegisterPage() {
   const genreSeeds = [...new Set(genres.split(",").map((v) => v.trim().toLowerCase()).filter(Boolean))];
   const artistSeeds = [...new Set(artists.split(",").map((v) => v.trim()).filter(Boolean))];
   const closed = setup?.registration_open === false;
+  const full = setup?.instance_full === true;
+  const needsApproval = !setup?.first_user && setup?.require_approval === true;
   const canSubmit =
     !busy &&
     !avatarBusy &&
     !closed &&
+    !full &&
     USERNAME_RE.test(cleanUsername) &&
     password.length >= 8 &&
     password === confirm &&
@@ -85,12 +89,16 @@ export default function RegisterPage() {
     setBusy(true);
     setError(null);
     try {
-      await register(cleanUsername, password, {
+      const result = await register(cleanUsername, password, {
         displayName: displayName.trim() || undefined,
         avatar,
         recommendationSeeds: { genres: genreSeeds, artists: artistSeeds },
       });
-      router.replace("/dashboard");
+      if (result.approved) {
+        router.replace("/dashboard");
+      } else {
+        setPendingName(cleanUsername);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "registration failed");
     } finally {
@@ -106,13 +114,24 @@ export default function RegisterPage() {
           <CardDescription>
             {setup?.first_user
               ? "This instance is new — the first account becomes the admin."
-              : "Sign up to start scrobbling on this instance."}
+              : needsApproval
+                ? "Sign up to start scrobbling on this instance. An admin approves new accounts before they can sign in."
+                : "Sign up to start scrobbling on this instance."}
           </CardDescription>
         </CardHeader>
         <CardContent>
-          {closed ? (
+          {pendingName ? (
+            <p className="text-sm text-muted-foreground">
+              Your account @{pendingName} is waiting for an admin to approve it. You will be
+              able to sign in once it is approved.
+            </p>
+          ) : closed ? (
             <p className="text-sm text-muted-foreground">
               Registration is closed on this instance. Ask the admin for an account.
+            </p>
+          ) : full ? (
+            <p className="text-sm text-muted-foreground">
+              This instance has reached its user limit. Ask the admin for an account.
             </p>
           ) : (
             <form onSubmit={submit}>

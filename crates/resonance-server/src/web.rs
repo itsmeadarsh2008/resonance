@@ -72,7 +72,8 @@ impl AuthnBackend for Backend {
         let row: Option<(String, String, String)> = db
             .query_row(
                 "SELECT id, username, password_hash FROM users
-                 WHERE username = ?1 AND suspended_at IS NULL",
+                 WHERE username = ?1 AND suspended_at IS NULL
+                   AND approved_at IS NOT NULL",
                 params![creds.username],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -96,7 +97,8 @@ impl AuthnBackend for Backend {
         let row: Option<(String, String, String)> = db
             .query_row(
                 "SELECT id, username, password_hash FROM users
-                 WHERE id = ?1 AND suspended_at IS NULL",
+                 WHERE id = ?1 AND suspended_at IS NULL
+                   AND approved_at IS NOT NULL",
                 params![user_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )

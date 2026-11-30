@@ -36,6 +36,23 @@ pub struct UserRow {
     pub privacy_history: i64,
     pub privacy_nowplaying: i64,
     pub suspended_at: Option<i64>,
+    /// `None` = pending approval: the account cannot authenticate yet.
+    pub approved_at: Option<i64>,
+}
+
+/// Persisted appearance customization (SPEC §9, settings panel).
+/// `background_url` is only ever an https:// URL (or None): video uploads
+/// live in the browser's IndexedDB and image data-URLs stay local, so they
+/// are never written here.
+#[derive(Clone, Debug, Default)]
+pub struct AppearanceRow {
+    pub font: String,
+    pub font_provider: String,
+    pub background_url: Option<String>,
+    pub background_kind: String,
+    pub background_dim: i64,
+    pub card_transparency: i64,
+    pub align: String,
 }
 
 pub struct AdminAccountRow {
@@ -45,6 +62,7 @@ pub struct AdminAccountRow {
     pub role: String,
     pub created_at: i64,
     pub suspended_at: Option<i64>,
+    pub approved_at: Option<i64>,
 }
 
 fn now() -> i64 {
@@ -80,9 +98,11 @@ pub fn create_user_with_avatar(
 ) -> Result<UserRow, DbError> {
     let id = Uuid::now_v7().to_string();
     let hash = auth::hash_password(password).map_err(|e| DbError::Auth(e.to_string()))?;
+    // New accounts start approved; the registration endpoint marks them
+    // pending afterwards when the instance requires approval.
     match conn.execute(
-        "INSERT INTO users (id, username, display_name, avatar, password_hash, role, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![id, username, display_name, avatar, hash, role, now()],
+        "INSERT INTO users (id, username, display_name, avatar, password_hash, role, created_at, approved_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![id, username, display_name, avatar, hash, role, now(), now()],
     ) {
         Ok(_) => find_user_by_id(conn, &id),
         Err(rusqlite::Error::SqliteFailure(e, _))
@@ -140,10 +160,84 @@ pub fn update_profile(
     find_user_by_id(conn, user_id)
 }
 
+/// Read persisted appearance customization for a user.
+pub fn get_appearance(conn: &Connection, user_id: &str) -> Result<AppearanceRow, DbError> {
+    conn.query_row(
+        "SELECT appearance_font, appearance_font_provider, appearance_background_url,
+                appearance_background_kind, appearance_background_dim,
+                appearance_card_transparency, appearance_align
+         FROM users WHERE id = ?1",
+        params![user_id],
+        |r| {
+            Ok(AppearanceRow {
+                font: r.get::<_, String>(0).unwrap_or_default(),
+                font_provider: r.get::<_, String>(1).unwrap_or_else(|_| "coollabs".into()),
+                background_url: r.get::<_, Option<String>>(2).unwrap_or(None),
+                background_kind: r.get::<_, String>(3).unwrap_or_else(|_| "image".into()),
+                background_dim: r.get::<_, i64>(4).unwrap_or(60),
+                card_transparency: r.get::<_, i64>(5).unwrap_or(0),
+                align: r.get::<_, String>(6).unwrap_or_else(|_| "center".into()),
+            })
+        },
+    )
+    .map_err(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => DbError::NotFound,
+        other => DbError::Sqlite(other),
+    })
+}
+
+/// Patch persisted appearance customization. `None` keeps the current value;
+/// `Some(None)` clears the background URL, `Some(Some(url))` replaces it.
+#[allow(clippy::too_many_arguments)]
+pub fn update_appearance(
+    conn: &Connection,
+    user_id: &str,
+    font: Option<&str>,
+    font_provider: Option<&str>,
+    background_url: Option<Option<&str>>,
+    background_kind: Option<&str>,
+    background_dim: Option<i64>,
+    card_transparency: Option<i64>,
+    align: Option<&str>,
+) -> Result<AppearanceRow, DbError> {
+    let current = get_appearance(conn, user_id)?;
+    let next = AppearanceRow {
+        font: font.unwrap_or(&current.font).to_string(),
+        font_provider: font_provider.unwrap_or(&current.font_provider).to_string(),
+        background_url: match background_url {
+            Some(next) => next.map(str::to_string),
+            None => current.background_url.clone(),
+        },
+        background_kind: background_kind.unwrap_or(&current.background_kind).to_string(),
+        background_dim: background_dim.unwrap_or(current.background_dim),
+        card_transparency: card_transparency.unwrap_or(current.card_transparency),
+        align: align.unwrap_or(&current.align).to_string(),
+    };
+    conn.execute(
+        "UPDATE users SET appearance_font = ?1, appearance_font_provider = ?2,
+             appearance_background_url = ?3, appearance_background_kind = ?4,
+             appearance_background_dim = ?5, appearance_card_transparency = ?6,
+             appearance_align = ?7
+         WHERE id = ?8",
+        params![
+            next.font,
+            next.font_provider,
+            next.background_url,
+            next.background_kind,
+            next.background_dim,
+            next.card_transparency,
+            next.align,
+            user_id
+        ],
+    )?;
+    Ok(next)
+}
+
 pub fn find_user_by_id(conn: &Connection, id: &str) -> Result<UserRow, DbError> {
     conn.query_row(
         "SELECT id, username, display_name, avatar, password_hash, role, scrobble_count,
-                phase, privacy_profile, privacy_history, privacy_nowplaying, suspended_at
+                phase, privacy_profile, privacy_history, privacy_nowplaying, suspended_at,
+                approved_at
          FROM users WHERE id = ?1",
         params![id],
         row_user,
@@ -155,7 +249,8 @@ pub fn find_user_by_id(conn: &Connection, id: &str) -> Result<UserRow, DbError> 
 pub fn find_user_by_name(conn: &Connection, username: &str) -> Result<UserRow, DbError> {
     conn.query_row(
         "SELECT id, username, display_name, avatar, password_hash, role, scrobble_count,
-                phase, privacy_profile, privacy_history, privacy_nowplaying, suspended_at
+                phase, privacy_profile, privacy_history, privacy_nowplaying, suspended_at,
+                approved_at
          FROM users WHERE username = ?1",
         params![username],
         row_user,
@@ -178,12 +273,16 @@ fn row_user(r: &rusqlite::Row) -> Result<UserRow, rusqlite::Error> {
         privacy_history: r.get(9)?,
         privacy_nowplaying: r.get(10)?,
         suspended_at: r.get(11)?,
+        approved_at: r.get(12)?,
     })
 }
 
+/// An account is active when it is neither suspended nor awaiting approval.
+/// Gates every credential-issuing path (sessions, PATs, app passwords,
+/// API keys).
 pub fn is_active_user(conn: &Connection, user_id: &str) -> Result<bool, DbError> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND suspended_at IS NULL)",
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND suspended_at IS NULL AND approved_at IS NOT NULL)",
         params![user_id],
         |r| r.get(0),
     )?)
@@ -273,7 +372,7 @@ pub fn can_view_publicly(
 
 pub fn list_admin_accounts(conn: &Connection) -> Result<Vec<AdminAccountRow>, DbError> {
     let mut stmt = conn.prepare(
-        "SELECT id, username, display_name, role, created_at, suspended_at
+        "SELECT id, username, display_name, role, created_at, suspended_at, approved_at
          FROM users ORDER BY username COLLATE NOCASE",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -284,9 +383,167 @@ pub fn list_admin_accounts(conn: &Connection) -> Result<Vec<AdminAccountRow>, Db
             role: r.get(3)?,
             created_at: r.get(4)?,
             suspended_at: r.get(5)?,
+            approved_at: r.get(6)?,
         })
     })?;
     rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+}
+
+/// Accounts waiting for signup approval, oldest first.
+pub fn pending_admin_accounts(conn: &Connection) -> Result<Vec<AdminAccountRow>, DbError> {
+    Ok(list_admin_accounts(conn)?
+        .into_iter()
+        .filter(|a| a.approved_at.is_none())
+        .collect())
+}
+
+/// Number of approved admins who can still sign in. Guards role, approval,
+/// and deletion changes against removing the last one.
+fn active_admin_count(conn: &Connection) -> Result<i64, DbError> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM users
+         WHERE role = 'admin' AND suspended_at IS NULL AND approved_at IS NOT NULL",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// The main admin: the earliest-created admin account. Only this account may
+/// promote, demote, or delete other admins. If it was ever removed through
+/// direct database access, the next-earliest admin takes over.
+pub fn main_admin_id(conn: &Connection) -> Result<Option<String>, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM users WHERE role = 'admin' ORDER BY created_at, id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// Approve a pending signup (or re-approve). Anyone may be approved, including
+/// by a non-admin path only through registration itself.
+pub fn approve_user(conn: &Connection, user_id: &str) -> Result<UserRow, DbError> {
+    conn.execute(
+        "UPDATE users SET approved_at = COALESCE(approved_at, ?1) WHERE id = ?2",
+        params![now(), user_id],
+    )?;
+    find_user_by_id(conn, user_id)
+}
+
+/// Mark a fresh signup as pending (clears the approved stamp set at creation).
+pub fn mark_pending(conn: &Connection, user_id: &str) -> Result<(), DbError> {
+    conn.execute(
+        "UPDATE users SET approved_at = NULL WHERE id = ?1",
+        params![user_id],
+    )?;
+    Ok(())
+}
+
+/// Approve or unapprove an account (admin panel). Unapproving your own
+/// account or the last active admin is refused: it would lock the instance
+/// out of its own admin panel.
+pub fn set_approval(
+    conn: &mut Connection,
+    actor_id: &str,
+    user_id: &str,
+    approved: bool,
+) -> Result<UserRow, DbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let target = find_user_by_id(&tx, user_id)?;
+    if !approved {
+        if actor_id == user_id {
+            return Err(DbError::Auth("cannot unapprove your own account".into()));
+        }
+        if target.role == "admin" && target.approved_at.is_some() && target.suspended_at.is_none()
+        {
+            if active_admin_count(&tx)? <= 1 {
+                return Err(DbError::Conflict);
+            }
+        }
+    }
+    tx.execute(
+        "UPDATE users SET approved_at = ?1 WHERE id = ?2",
+        params![approved.then(now), user_id],
+    )?;
+    if !approved {
+        // Pending accounts hold no valid credentials.
+        revoke_all_sessions_tx(&tx, user_id)?;
+        delete_web_sessions(&tx, user_id)?;
+    }
+    tx.commit()?;
+    find_user_by_id(conn, user_id)
+}
+
+/// Change an account's role (admin panel). Self-changes and demoting the last
+/// active admin are refused.
+pub fn set_role(
+    conn: &mut Connection,
+    actor_id: &str,
+    user_id: &str,
+    role: &str,
+) -> Result<UserRow, DbError> {
+    if role != "admin" && role != "user" {
+        return Err(DbError::Auth("role must be admin or user".into()));
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let target = find_user_by_id(&tx, user_id)?;
+    if actor_id == user_id {
+        return Err(DbError::Auth("cannot change your own role".into()));
+    }
+    if target.role == "admin" && role != "admin" && target.suspended_at.is_none() {
+        if active_admin_count(&tx)? <= 1 {
+            return Err(DbError::Conflict);
+        }
+    }
+    tx.execute(
+        "UPDATE users SET role = ?1 WHERE id = ?2",
+        params![role, user_id],
+    )?;
+    tx.commit()?;
+    find_user_by_id(conn, user_id)
+}
+
+/// Permanently delete an account and all its data (admin panel, e.g.
+/// declining a signup). Self-deletion and deleting the last active admin
+/// are refused; use the self-service deletion flow for your own account.
+pub fn delete_account(
+    conn: &mut Connection,
+    actor_id: &str,
+    user_id: &str,
+) -> Result<(), DbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let target = find_user_by_id(&tx, user_id)?;
+    if actor_id == user_id {
+        return Err(DbError::Auth("cannot delete your own account here".into()));
+    }
+    if target.role == "admin" && target.suspended_at.is_none() && target.approved_at.is_some() {
+        if active_admin_count(&tx)? <= 1 {
+            return Err(DbError::Conflict);
+        }
+    }
+    delete_web_sessions(&tx, user_id)?;
+    tx.execute("DELETE FROM users WHERE id = ?1", params![user_id])?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Revoke every session for a user (admin panel: sign them out everywhere).
+/// Returns the number of sessions revoked.
+pub fn revoke_all_sessions(conn: &Connection, user_id: &str) -> Result<usize, DbError> {
+    Ok(conn.execute(
+        "UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+        params![now(), user_id],
+    )? as usize)
+}
+
+fn revoke_all_sessions_tx(conn: &Connection, user_id: &str) -> Result<(), DbError> {
+    conn.execute(
+        "UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+        params![now(), user_id],
+    )?;
+    Ok(())
 }
 
 pub fn set_suspended(
@@ -301,12 +558,7 @@ pub fn set_suspended(
         return Err(DbError::Auth("cannot suspend your own account".into()));
     }
     if suspended && target.role == "admin" && target.suspended_at.is_none() {
-        let active_admins: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM users WHERE role = 'admin' AND suspended_at IS NULL",
-            [],
-            |r| r.get(0),
-        )?;
-        if active_admins <= 1 {
+        if active_admin_count(&tx)? <= 1 {
             return Err(DbError::Conflict);
         }
     }
@@ -361,12 +613,7 @@ pub fn delete_user_data(
     let user = find_user_by_id(&tx, user_id)?;
     if categories.contains(&DeletionCategory::EntireAccount) {
         if user.role == "admin" && user.suspended_at.is_none() {
-            let active_admins: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM users WHERE role = 'admin' AND suspended_at IS NULL",
-                [],
-                |r| r.get(0),
-            )?;
-            if active_admins <= 1 {
+            if active_admin_count(&tx)? <= 1 {
                 return Err(DbError::Conflict);
             }
         }
@@ -559,7 +806,8 @@ pub fn login_session(conn: &Connection, user_id: &str, api_key: &str) -> Result<
 pub fn user_for_session(conn: &Connection, sk: &str) -> Result<String, DbError> {
     conn.query_row(
         "SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
-         WHERE s.sk_hash = ?1 AND s.revoked_at IS NULL AND u.suspended_at IS NULL",
+         WHERE s.sk_hash = ?1 AND s.revoked_at IS NULL AND u.suspended_at IS NULL
+           AND u.approved_at IS NOT NULL",
         params![auth::token_hash(sk)],
         |r| r.get(0),
     )
@@ -748,7 +996,8 @@ pub fn user_for_pat(conn: &Connection, token: &str) -> Result<(String, String), 
     conn.query_row(
         "SELECT p.user_id, p.scopes FROM personal_access_tokens p
          JOIN users u ON u.id = p.user_id
-         WHERE p.token_hash = ?1 AND p.revoked_at IS NULL AND u.suspended_at IS NULL",
+         WHERE p.token_hash = ?1 AND p.revoked_at IS NULL AND u.suspended_at IS NULL
+           AND u.approved_at IS NOT NULL",
         params![auth::token_hash(token)],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )

@@ -15,10 +15,12 @@ import { useApi } from "@/lib/use-api";
 import { useArtworks } from "@/lib/use-artwork";
 import { sharedArtistsSummary, type TasteComparison } from "@/lib/compatibility";
 import { Obsessions } from "@/components/obsessions";
+import { IconShieldCheck } from "@tabler/icons-react";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { UserAvatar } from "@/components/user-avatar";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 
 interface Profile {
@@ -27,6 +29,7 @@ interface Profile {
   avatar: string | null;
   created_at: number;
   scrobble_count: number;
+  is_admin?: boolean;
 }
 
 function initials(name: string) {
@@ -68,6 +71,30 @@ export default function ProfilePage() {
   }, [reloadNowPlaying, session]);
 
   const isSelf = session?.username === username;
+  const myFollowing = useApi<{ items: { username: string }[] }>(
+    session && !isSelf ? `/api/v1/users/${session.username}/following` : null,
+  );
+  const myFollowers = useApi<{ items: { username: string }[] }>(
+    session && !isSelf ? `/api/v1/users/${session.username}/followers` : null,
+  );
+  const isFollowing = myFollowing.data?.items.some((f) => f.username === username) ?? false;
+  const followsMe = myFollowers.data?.items.some((f) => f.username === username) ?? false;
+  const [followBusy, setFollowBusy] = useState(false);
+
+  async function toggleFollow() {
+    if (!session || followBusy) return;
+    setFollowBusy(true);
+    try {
+      await api(isFollowing ? "/api/v1/unfollow" : "/api/v1/follow", session.token, {
+        method: "POST",
+        body: JSON.stringify({ username }),
+      });
+      myFollowing.reload();
+    } finally {
+      setFollowBusy(false);
+    }
+  }
+
   const np = nowPlaying.error ? null : nowPlaying.data?.now_playing ?? null;
   const lastPlayed = recent.data?.items[0] ?? null;
   const fallbackListen =
@@ -93,6 +120,8 @@ export default function ProfilePage() {
       : []),
     ...(wrapped.data?.top_artists.map((a) => ({ artist: a.artist })) ?? []),
     ...(wrapped.data?.top_tracks.map((t) => ({ artist: t.artist, track: t.track })) ?? []),
+    ...(recent.data?.items.map((l) => ({ artist: l.artist, track: l.track, album: l.album })) ??
+      []),
   ]);
   const artKey = (artist: string, track?: string | null, album?: string | null) =>
     `${artist}|||${track ?? ""}|||${album ?? ""}`;
@@ -123,8 +152,13 @@ export default function ProfilePage() {
           <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">
             Profile
           </p>
-          <h1 className="truncate font-heading text-2xl font-bold md:text-3xl">
-            {p?.display_name ?? username}
+          <h1 className="flex items-center gap-2 truncate font-heading text-2xl font-bold md:text-3xl">
+            <span className="truncate">{p?.display_name ?? username}</span>
+            {p?.is_admin === true && (
+              <span title="Instance admin" aria-label="Instance admin">
+                <IconShieldCheck className="size-6 shrink-0 text-primary" aria-hidden="true" />
+              </span>
+            )}
           </h1>
           <p className="truncate text-sm text-muted-foreground">
             @{username}
@@ -132,12 +166,36 @@ export default function ProfilePage() {
               <> · here since {new Date(p.created_at * 1000).toLocaleDateString()}</>
             )}
           </p>
+          {!isSelf && followsMe && !isFollowing && (
+            <p className="mt-1">
+              <Badge variant="secondary" className="text-[11px]">
+                Follows you
+              </Badge>
+            </p>
+          )}
         </div>
+        {!isSelf && (
+          <div className="ml-auto flex shrink-0 items-center gap-2">
+            {isFollowing && followsMe && (
+              <Badge variant="outline" className="text-[11px]">
+                Mutual
+              </Badge>
+            )}
+            <Button
+              size="sm"
+              variant={isFollowing ? "outline" : "default"}
+              disabled={followBusy}
+              onClick={() => void toggleFollow()}
+            >
+              {followBusy ? "Saving…" : isFollowing ? "Following" : followsMe ? "Follow back" : "Follow"}
+            </Button>
+          </div>
+        )}
       </div>
 
-      {featuredTrack && (
+      {featuredTrack && np && (
         <NowPlayingCard
-          state={np ? "now-playing" : "last-played"}
+          state="now-playing"
           artist={featuredTrack.artist}
           track={featuredTrack.track}
           album={featuredTrack.album}
@@ -190,6 +248,17 @@ export default function ProfilePage() {
             </ol>
           </CardContent>
         </Card>
+      )}
+
+      {featuredTrack && !np && (
+        <NowPlayingCard
+          state="last-played"
+          artist={featuredTrack.artist}
+          track={featuredTrack.track}
+          album={featuredTrack.album}
+          cover={featuredCover}
+          listenedAt={featuredTrack.listenedAt}
+        />
       )}
 
       <div>
@@ -285,8 +354,19 @@ export default function ProfilePage() {
         <CardContent>
           <ol className="flex flex-col gap-1 text-sm">
             {recent.data?.items.map((l) => (
-              <li key={l.id} className="flex justify-between gap-2">
-                <div className="min-w-0">
+              <li key={l.id} className="flex items-center gap-3">
+                {art[artKey(l.artist, l.track, l.album)]?.cover ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    src={art[artKey(l.artist, l.track, l.album)]!.cover!.url}
+                    alt=""
+                    className="size-10 shrink-0 rounded-md object-cover"
+                    loading="lazy"
+                  />
+                ) : (
+                  <span className="size-10 shrink-0 rounded-md bg-muted" />
+                )}
+                <div className="min-w-0 flex-1">
                   <TrackText track={l.track} artist={l.artist} />
                 </div>
                 <span className="shrink-0 text-muted-foreground">

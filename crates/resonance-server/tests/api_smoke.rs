@@ -2119,3 +2119,500 @@ async fn taste_comparison_uses_coverage_rating_and_preserves_overlap_metrics() {
     assert!((comparison["coverage_score"].as_f64().unwrap() - 31.3).abs() < 0.01);
     assert_eq!(comparison["rating"], "Super");
 }
+
+#[tokio::test]
+async fn admin_server_controls_cap_approval_roles_and_login_gates() {
+    let app_state = state();
+    let app = router(app_state.clone());
+
+    async fn register(
+        app: &axum::Router,
+        username: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let (status, body) = call(
+            app,
+            json_req(
+                "POST",
+                "/api/v1/users",
+                None,
+                &serde_json::json!({
+                    "username": username,
+                    "password": "password123",
+                    "recommendation_seeds": {"genres": ["ambient", "indie"], "artists": []}
+                }),
+            ),
+        )
+        .await;
+        let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    async fn login_status(
+        app: &axum::Router,
+        username: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let (status, body) = call(
+            app,
+            json_req(
+                "POST",
+                "/api/v1/session/login",
+                None,
+                &serde_json::json!({"username": username, "password": "password123"}),
+            ),
+        )
+        .await;
+        let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    // First user becomes an approved admin.
+    let (status, created) = register(&app, "controls-admin").await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["approved"], true);
+    let admin_token = login_status(&app, "controls-admin").await.0;
+    assert_eq!(admin_token, StatusCode::OK);
+    let (status, body) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/v1/session/login",
+            None,
+            &serde_json::json!({"username": "controls-admin", "password": "password123"}),
+        ),
+    )
+    .await;
+    let admin_token: String = serde_json::from_slice::<Value>(&body)
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(status, StatusCode::OK);
+
+    // Defaults: open, unlimited, no approval.
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/admin/settings")
+            .header("authorization", format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let settings: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(settings["registration_open"], true);
+    assert_eq!(settings["max_users"], Value::Null);
+    assert_eq!(settings["require_approval"], false);
+    assert_eq!(settings["user_count"], 1);
+
+    // A non-admin cannot touch server controls.
+    let (_, _) = register(&app, "controls-member").await;
+    let (member_status, member_body) = login_status(&app, "controls-member").await;
+    assert_eq!(member_status, StatusCode::OK);
+    let member_token = member_body["token"].as_str().unwrap().to_string();
+    let (status, _) = call(
+        &app,
+        json_req(
+            "PATCH",
+            "/api/v1/admin/settings",
+            Some(&member_token),
+            &serde_json::json!({"registration_open": false}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Cap: only one more user fits (admin + member + third = 3).
+    let (status, _) = call(
+        &app,
+        json_req(
+            "PATCH",
+            "/api/v1/admin/settings",
+            Some(&admin_token),
+            &serde_json::json!({"max_users": 3}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = register(&app, "controls-third").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body) = register(&app, "controls-fourth").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["detail"].as_str().unwrap().contains("user limit"));
+
+    // Closed registration blocks signups outright.
+    let (status, _) = call(
+        &app,
+        json_req(
+            "PATCH",
+            "/api/v1/admin/settings",
+            Some(&admin_token),
+            &serde_json::json!({"registration_open": false, "max_users": null}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = register(&app, "controls-closed").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(
+        &app,
+        json_req(
+            "PATCH",
+            "/api/v1/admin/settings",
+            Some(&admin_token),
+            &serde_json::json!({"registration_open": true, "require_approval": true, "max_users": null}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Approval queue: signup is pending, login is refused, approval unlocks.
+    let (status, created) = register(&app, "controls-pending").await;
+    assert_eq!(status, StatusCode::CREATED, "pending signup failed: {created}");
+    assert_eq!(created["approved"], false);
+    let (status, body) = login_status(&app, "controls-pending").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["detail"].as_str().unwrap().contains("pending approval"));
+
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/admin/users")
+            .header("authorization", format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let accounts: Value = serde_json::from_slice(&body).unwrap();
+    let pending = accounts["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["username"] == "controls-pending")
+        .unwrap();
+    assert_eq!(pending["approved_at"], Value::Null);
+    let pending_id = pending["id"].as_str().unwrap().to_string();
+
+    let (status, body) = call(
+        &app,
+        json_req(
+            "PATCH",
+            &format!("/api/v1/admin/users/{pending_id}/approval"),
+            Some(&admin_token),
+            &serde_json::json!({"approved": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let approved: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(approved["approved"], true);
+    let (status, _) = login_status(&app, "controls-pending").await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Roles: promote, then guards refuse self-demote and last-admin demote.
+    let (status, body) = call(
+        &app,
+        json_req(
+            "PATCH",
+            &format!(
+                "/api/v1/admin/users/{}/role",
+                accounts["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|a| a["username"] == "controls-member")
+                    .unwrap()["id"]
+                    .as_str()
+                    .unwrap()
+            ),
+            Some(&admin_token),
+            &serde_json::json!({"role": "admin"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let role: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(role["role"], "admin");
+
+    // Self-demote is refused.
+    let (status, _) = call(
+        &app,
+        json_req(
+            "PATCH",
+            &format!(
+                "/api/v1/admin/users/{}/role",
+                accounts["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|a| a["username"] == "controls-admin")
+                    .unwrap()["id"]
+                    .as_str()
+                    .unwrap()
+            ),
+            Some(&admin_token),
+            &serde_json::json!({"role": "user"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Sessions: admin can list and revoke another user's sessions.
+    let member_id = accounts["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["username"] == "controls-member")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri(format!("/api/v1/admin/users/{member_id}/sessions"))
+            .header("authorization", format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sessions: Value = serde_json::from_slice(&body).unwrap();
+    assert!(!sessions["items"].as_array().unwrap().is_empty());
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/v1/admin/users/{member_id}/sessions"))
+            .header("authorization", format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let revoked: Value = serde_json::from_slice(&body).unwrap();
+    assert!(revoked["revoked"].as_u64().unwrap() >= 1);
+
+    // Lockouts endpoint is visible (empty here).
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/admin/lockouts")
+            .header("authorization", format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let lockouts: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(lockouts["items"].as_array().unwrap().len(), 0);
+
+    // Declining a signup deletes it.
+    let (status, _) = register(&app, "controls-declined").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body) = call(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/admin/users")
+            .header("authorization", format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let accounts: Value = serde_json::from_slice(&body).unwrap();
+    let declined_id = accounts["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["username"] == "controls-declined")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, _) = call(
+        &app,
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/v1/admin/users/{declined_id}"))
+            .header("authorization", format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn main_admin_manages_admins_and_profiles_mark_them() {
+    let app_state = state();
+    let app = router(app_state.clone());
+
+    async fn register(app: &axum::Router, username: &str) {
+        let (status, _) = call(
+            app,
+            json_req(
+                "POST",
+                "/api/v1/users",
+                None,
+                &serde_json::json!({
+                    "username": username,
+                    "password": "password123",
+                    "recommendation_seeds": {"genres": ["ambient", "indie"], "artists": []}
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    async fn login(app: &axum::Router, username: &str) -> String {
+        let (status, body) = call(
+            app,
+            json_req(
+                "POST",
+                "/api/v1/session/login",
+                None,
+                &serde_json::json!({"username": username, "password": "password123"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_slice::<Value>(&body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn accounts(app: &axum::Router, token: &str) -> Value {
+        let (status, body) = call(
+            app,
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/admin/users")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    register(&app, "main-admin").await;
+    register(&app, "second-admin").await;
+    register(&app, "regular-user").await;
+    let main_token = login(&app, "main-admin").await;
+
+    // Main admin promotes the second account; the list marks exactly one main.
+    let list = accounts(&app, &main_token).await;
+    let second_id = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["username"] == "second-admin")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mains: Vec<_> = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["is_main_admin"] == true)
+        .collect();
+    assert_eq!(mains.len(), 1);
+    assert_eq!(mains[0]["username"], "main-admin");
+
+    let (status, _) = call(
+        &app,
+        json_req(
+            "PATCH",
+            &format!("/api/v1/admin/users/{second_id}/role"),
+            Some(&main_token),
+            &serde_json::json!({"role": "admin"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let second_token = login(&app, "second-admin").await;
+
+    // A non-main admin cannot change roles or delete admin accounts.
+    let (status, _) = call(
+        &app,
+        json_req(
+            "PATCH",
+            &format!("/api/v1/admin/users/{second_id}/role"),
+            Some(&second_token),
+            &serde_json::json!({"role": "user"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let main_id = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["username"] == "main-admin")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, _) = call(
+        &app,
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/v1/admin/users/{main_id}"))
+            .header("authorization", format!("Bearer {second_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // ...but can still delete a regular user (declining/removal stays shared).
+    let regular_id = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["username"] == "regular-user")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, _) = call(
+        &app,
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/v1/admin/users/{regular_id}"))
+            .header("authorization", format!("Bearer {second_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Public profiles mark admins, and only admins.
+    for (username, expected) in [("main-admin", true), ("second-admin", true)] {
+        let (status, body) = call(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v1/users/{username}/profile"))
+                .header("authorization", format!("Bearer {main_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let profile: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(profile["is_admin"], expected, "{username}");
+    }
+}

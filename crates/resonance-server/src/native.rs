@@ -204,9 +204,28 @@ pub struct RecommendationSeedsBody {
     )
 )]
 pub async fn register(State(state): State<AppState>, Json(body): Json<RegisterBody>) -> Response {
-    if !state.config.registration_open {
+    // Runtime server controls (admin panel) own registration now; the CLI
+    // flag only seeded the initial value at startup.
+    let db_settings = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let settings = match resonance_db::settings::get_all(&db_settings) {
+        Ok(s) => s,
+        Err(e) => return ApiError::from(e).into_problem_response(),
+    };
+    if !settings.registration_open {
         return ApiError::Forbidden.into_problem_response();
     }
+    if settings
+        .max_users
+        .is_some_and(|max| settings.user_count >= max)
+    {
+        return ApiError::BadRequest("instance user limit reached".into())
+            .into_problem_response();
+    }
+    let require_approval = settings.require_approval;
+    drop(db_settings);
     let username = match normalize_username(&body.username) {
         Some(u) => u,
         None => {
@@ -260,11 +279,22 @@ pub async fn register(State(state): State<AppState>, Json(body): Json<RegisterBo
         Err(e) => return e.into_problem_response(),
     };
     // First user becomes instance owner (§9.1 roles). The DB lock serializes
-    // the count + insert, so two simultaneous signups cannot both win admin.
+    // the count + insert, so two simultaneous signups cannot both win admin
+    // (or both slip past the user cap).
     let empty: i64 = db
         .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
         .unwrap_or(0);
+    if settings
+        .max_users
+        .is_some_and(|max| empty >= max)
+    {
+        return ApiError::BadRequest("instance user limit reached".into())
+            .into_problem_response();
+    }
     let role = if empty == 0 { "admin" } else { "user" };
+    // The first account is always approved; later ones only when the
+    // instance does not require approval.
+    let approved = empty == 0 || !require_approval;
     match users::create_user_with_avatar(
         &db,
         &username,
@@ -277,11 +307,16 @@ pub async fn register(State(state): State<AppState>, Json(body): Json<RegisterBo
             if resonance_db::recommendations::set_seeds(&db, &u.id, &seeds).is_err() {
                 return ApiError::Internal.into_problem_response();
             }
+            if !approved {
+                if users::mark_pending(&db, &u.id).is_err() {
+                    return ApiError::Internal.into_problem_response();
+                }
+            }
             (
                 axum::http::StatusCode::CREATED,
                 Json(serde_json::json!({
                     "id": u.id, "username": u.username, "display_name": u.display_name,
-                    "avatar": u.avatar, "role": role,
+                    "avatar": u.avatar, "role": role, "approved": approved,
                 })),
             )
                 .into_response()
@@ -302,8 +337,9 @@ pub async fn register(State(state): State<AppState>, Json(body): Json<RegisterBo
     responses((status = 200, description = "Bootstrap flags", body = serde_json::Value))
 )]
 pub async fn setup(State(state): State<AppState>) -> Response {
-    let first_user = state
-        .lock_db()
+    let db = state.lock_db();
+    let first_user = db
+        .as_ref()
         .ok()
         .and_then(|db| {
             db.query_row("SELECT COUNT(*) FROM users", [], |r| r.get::<_, i64>(0))
@@ -311,9 +347,26 @@ pub async fn setup(State(state): State<AppState>) -> Response {
         })
         .map(|count| count == 0)
         .unwrap_or(false);
+    let settings = db
+        .as_ref()
+        .ok()
+        .and_then(|db| resonance_db::settings::get_all(db).ok());
+    let (registration_open, require_approval, max_users, user_count) = match settings {
+        Some(s) => (
+            s.registration_open,
+            s.require_approval,
+            s.max_users,
+            s.user_count,
+        ),
+        None => (state.config.registration_open, false, None, 0),
+    };
     Json(serde_json::json!({
         "first_user": first_user,
-        "registration_open": state.config.registration_open,
+        "registration_open": registration_open,
+        "require_approval": require_approval,
+        "max_users": max_users,
+        "user_count": user_count,
+        "instance_full": max_users.is_some_and(|max| user_count >= max),
     }))
     .into_response()
 }
@@ -343,6 +396,10 @@ pub async fn login(State(state): State<AppState>, Json(body): Json<LoginBody>) -
         Ok(u) => u,
         Err(_) => return ApiError::Unauthorized.into_problem_response(),
     };
+    if user.approved_at.is_none() {
+        return ApiError::BadRequest("account pending approval".into())
+            .into_problem_response();
+    }
     if user.suspended_at.is_some() {
         return ApiError::Unauthorized.into_problem_response();
     }
@@ -1270,6 +1327,50 @@ pub async fn list_followers(
     Json(serde_json::json!({ "items": out })).into_response()
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/users/{name}/following",
+    tag = "social",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username")),
+    responses(
+        (status = 200, description = "Followed usernames (one-way following)", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
+pub async fn list_following(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "read") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    if let Err(error) = require_visibility(&db, &caller, &user.id, users::PrivacyDomain::Profile) {
+        return error;
+    }
+    let following = social::following(&db, &user.id).unwrap_or_default();
+    let mut out = Vec::new();
+    for fid in following {
+        if let Ok(u) = users::find_user_by_id(&db, &fid) {
+            out.push(FriendEntry {
+                username: u.username,
+            });
+        }
+    }
+    Json(serde_json::json!({ "items": out })).into_response()
+}
+
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct FeedQuery {
     /// Maximum items, 1–200 (default 50).
@@ -1960,6 +2061,7 @@ pub async fn user_profile(
         "username": user.username, "display_name": user.display_name,
         "avatar": user.avatar,
         "created_at": created_at,
+        "is_admin": user.role == "admin",
     });
     if can_view_history {
         profile["scrobble_count"] = serde_json::json!(user.scrobble_count);
@@ -2089,6 +2191,260 @@ pub async fn update_profile(
             "privacy_nowplaying": visibility_name(u.privacy_nowplaying),
         }))
         .into_response(),
+        Err(e) => ApiError::from(e).into_problem_response(),
+    }
+}
+
+fn sanitize_appearance_font(name: &str) -> Option<String> {
+    let t = name.trim().replace(|c: char| c.is_whitespace(), " ");
+    let t = t.trim().to_string();
+    if t.is_empty() {
+        return Some(String::new());
+    }
+    if t.len() > 60 {
+        return None;
+    }
+    if !t
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '+' | '\'' | '-' | '.'))
+    {
+        return None;
+    }
+    if !t.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(t)
+}
+
+fn sanitize_appearance_url(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > 4096 {
+        return None;
+    }
+    // Only plain https/http URLs are persisted. Video uploads live in the
+    // browser's IndexedDB and data-URLs stay local, so they never reach the DB.
+    if t.starts_with("https://") || t.starts_with("http://") {
+        if t.contains([' ', '"', '<', '>']) {
+            return None;
+        }
+        return Some(t.to_string());
+    }
+    None
+}
+
+fn appearance_json(a: &users::AppearanceRow) -> serde_json::Value {
+    serde_json::json!({
+        "font": a.font,
+        "font_provider": a.font_provider,
+        "background_url": a.background_url,
+        "background_kind": a.background_kind,
+        "background_dim": a.background_dim,
+        "card_transparency": a.card_transparency,
+        "align": a.align,
+    })
+}
+
+/// Per-user appearance customization (settings panel). Self-only: a user
+/// reads/writes their own font + URL backdrop. Video uploads are never
+/// persisted here — they live in the browser's IndexedDB.
+#[utoipa::path(
+    get,
+    path = "/api/v1/users/{name}/appearance",
+    tag = "users",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username")),
+    responses(
+        (status = 200, description = "Persisted appearance customization", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 403, description = "Not your account", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
+pub async fn get_appearance(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "read") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    if let Err(e) = self_only(&caller, &user.id) {
+        return e;
+    }
+    match users::get_appearance(&db, &user.id) {
+        Ok(a) => Json(appearance_json(&a)).into_response(),
+        Err(e) => ApiError::from(e).into_problem_response(),
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateAppearanceBody {
+    pub font: Option<String>,
+    pub font_provider: Option<String>,
+    pub background_url: Option<String>,
+    pub background_kind: Option<String>,
+    pub background_dim: Option<i64>,
+    pub card_transparency: Option<i64>,
+    pub align: Option<String>,
+}
+
+/// Patch per-user appearance customization (self-only).
+#[utoipa::path(
+    patch,
+    path = "/api/v1/users/{name}/appearance",
+    tag = "users",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("name" = String, Path, description = "Username")),
+    request_body = UpdateAppearanceBody,
+    responses(
+        (status = 200, description = "Updated appearance customization", body = serde_json::Value),
+        (status = 400, description = "Invalid font or backdrop", body = ProblemDetails),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails),
+        (status = 403, description = "Not your account", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
+pub async fn update_appearance(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<UpdateAppearanceBody>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "scrobble") {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(e) => return e.into_problem_response(),
+    };
+    let user = match users::find_user_by_name(&db, &name) {
+        Ok(u) => u,
+        Err(_) => return ApiError::NotFound.into_problem_response(),
+    };
+    if let Err(e) = self_only(&caller, &user.id) {
+        return e;
+    }
+    let font = match body.font.as_deref() {
+        Some(raw) => match sanitize_appearance_font(raw) {
+            Some(clean) => Some(clean),
+            None => {
+                return ApiError::BadRequest(
+                    "font must be letters, numbers and spaces only (max 60 characters)".into(),
+                )
+                .into_problem_response()
+            }
+        },
+        None => None,
+    };
+    let font_provider = match body.font_provider.as_deref() {
+        Some(raw) => {
+            let t = raw.trim();
+            if t != "coollabs" && t != "google" {
+                return ApiError::BadRequest("font_provider must be coollabs or google".into())
+                    .into_problem_response();
+            }
+            Some(t.to_string())
+        }
+        None => None,
+    };
+    // `background_url`: absent keeps, empty string clears, otherwise must be
+    // an http(s) URL. Uploads (IndexedDB video / data-URL images) stay local
+    // and must never be sent here.
+    let background_url: Option<Option<String>> = match body.background_url.as_deref() {
+        None => None,
+        Some(raw) if raw.trim().is_empty() => Some(None),
+        Some(raw) => match sanitize_appearance_url(raw) {
+            Some(clean) => Some(Some(clean)),
+            None => {
+                return ApiError::BadRequest(
+                    "background_url must be an https:// image or video URL".into(),
+                )
+                .into_problem_response()
+            }
+        },
+    };
+    let background_kind = match body.background_kind.as_deref() {
+        Some(raw) => {
+            let t = raw.trim();
+            if t != "image" && t != "video" {
+                return ApiError::BadRequest("background_kind must be image or video".into())
+                    .into_problem_response();
+            }
+            Some(t.to_string())
+        }
+        None => None,
+    };
+    let background_dim = match body.background_dim {
+        Some(v) if (0..=90).contains(&v) => Some(v),
+        Some(_) => {
+            return ApiError::BadRequest("background_dim must be 0-90".into())
+                .into_problem_response()
+        }
+        None => None,
+    };
+    let card_transparency = match body.card_transparency {
+        Some(v) if (0..=80).contains(&v) => Some(v),
+        Some(_) => {
+            return ApiError::BadRequest("card_transparency must be 0-80".into())
+                .into_problem_response()
+        }
+        None => None,
+    };
+    let align = match body.align.as_deref() {
+        Some(raw) => {
+            let t = raw.trim();
+            if t != "left" && t != "center" && t != "right" {
+                return ApiError::BadRequest("align must be left, center or right".into())
+                    .into_problem_response();
+            }
+            Some(t.to_string())
+        }
+        None => None,
+    };
+    // When the kind is not supplied alongside a fresh URL, classify it the
+    // same way the web client does so images and videos render correctly.
+    // Clearing the URL resets the kind to image.
+    let background_kind: Option<String> = match (&background_url, &background_kind) {
+        (Some(None), None) => Some("image".to_string()),
+        (Some(Some(url)), None) => {
+            let no_query = url.split(['?', '#']).next().unwrap_or(url);
+            let lower = no_query.to_ascii_lowercase();
+            if lower.ends_with(".mp4")
+                || lower.ends_with(".webm")
+                || lower.ends_with(".ogv")
+                || lower.ends_with(".ogg")
+                || lower.ends_with(".mov")
+                || lower.ends_with(".m4v")
+            {
+                Some("video".to_string())
+            } else {
+                Some("image".to_string())
+            }
+        }
+        _ => background_kind,
+    };
+    match users::update_appearance(
+        &db,
+        &user.id,
+        font.as_deref(),
+        font_provider.as_deref(),
+        background_url.as_ref().map(|o| o.as_deref()),
+        background_kind.as_deref(),
+        background_dim,
+        card_transparency,
+        align.as_deref(),
+    ) {
+        Ok(a) => Json(appearance_json(&a)).into_response(),
         Err(e) => ApiError::from(e).into_problem_response(),
     }
 }
@@ -2272,6 +2628,19 @@ fn require_admin(db: &rusqlite::Connection, user_id: &str) -> Result<(), Respons
     }
 }
 
+/// Only the main admin (earliest-created admin account) may manage admins:
+/// promoting, demoting, or deleting other admin accounts.
+fn require_main_admin(db: &rusqlite::Connection, user_id: &str) -> Result<(), Response> {
+    if let Err(error) = require_admin(db, user_id) {
+        return Err(error);
+    }
+    match users::main_admin_id(db) {
+        Ok(Some(main)) if main == user_id => Ok(()),
+        Ok(_) => Err(ApiError::Forbidden.into_problem_response()),
+        Err(error) => Err(ApiError::from(error).into_problem_response()),
+    }
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct SuspensionBody {
     pub suspended: bool,
@@ -2299,6 +2668,7 @@ pub async fn admin_list_users(State(state): State<AppState>, headers: HeaderMap)
     if let Err(error) = require_admin(&db, &caller) {
         return error;
     }
+    let main_admin = users::main_admin_id(&db).unwrap_or(None);
     match users::list_admin_accounts(&db) {
         Ok(accounts) => Json(serde_json::json!({
             "items": accounts.into_iter().map(|user| serde_json::json!({
@@ -2308,7 +2678,9 @@ pub async fn admin_list_users(State(state): State<AppState>, headers: HeaderMap)
                 "role": user.role,
                 "created_at": user.created_at,
                 "suspended_at": user.suspended_at,
+                "approved_at": user.approved_at,
                 "is_current": user.id == caller,
+                "is_main_admin": main_admin.as_deref() == Some(user.id.as_str()),
             })).collect::<Vec<_>>(),
         }))
         .into_response(),
@@ -2360,6 +2732,457 @@ pub async fn admin_set_suspension(
         Err(resonance_db::DbError::Conflict) => {
             ApiError::BadRequest("the last active administrator cannot be suspended".into())
                 .into_problem_response()
+        }
+        Err(error) => ApiError::from(error).into_problem_response(),
+    }
+}
+
+/// Runtime server controls for the admin panel (registration switch, user
+/// cap, signup approval). The `--registration-open` CLI flag only seeded the
+/// initial value at startup.
+#[utoipa::path(
+    get,
+    path = "/api/v1/admin/settings",
+    tag = "admin",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Runtime server controls", body = serde_json::Value),
+        (status = 403, description = "Admin role required", body = ProblemDetails)
+    )
+)]
+pub async fn admin_get_settings(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let caller = match native_auth(&state, &headers, "read") {
+        Ok(user) => user,
+        Err(error) => return error,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(error) => return error.into_problem_response(),
+    };
+    if let Err(error) = require_admin(&db, &caller) {
+        return error;
+    }
+    match resonance_db::settings::get_all(&db) {
+        Ok(s) => Json(serde_json::json!({
+            "registration_open": s.registration_open,
+            "require_approval": s.require_approval,
+            "max_users": s.max_users,
+            "user_count": s.user_count,
+            "instance_full": s.max_users.is_some_and(|max| s.user_count >= max),
+        }))
+        .into_response(),
+        Err(error) => ApiError::from(error).into_problem_response(),
+    }
+}
+
+/// Deserialize `Option<Option<i64>>` distinguishing absent (None, keep) from
+/// explicit null (Some(None), lift the cap): serde alone folds both to None.
+fn deserialize_nullable_i64<'de, D>(deserializer: D) -> Result<Option<Option<i64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<i64>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct AdminSettingsBody {
+    pub registration_open: Option<bool>,
+    /// Null (or 0) lifts the cap; a positive number caps total users.
+    /// Absent keeps the current value.
+    #[serde(default, deserialize_with = "deserialize_nullable_i64")]
+    pub max_users: Option<Option<i64>>,
+    pub require_approval: Option<bool>,
+}
+
+/// Patch runtime server controls (admin only).
+#[utoipa::path(
+    patch,
+    path = "/api/v1/admin/settings",
+    tag = "admin",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    request_body = AdminSettingsBody,
+    responses(
+        (status = 200, description = "Updated server controls", body = serde_json::Value),
+        (status = 400, description = "Invalid setting value", body = ProblemDetails),
+        (status = 403, description = "Admin role required", body = ProblemDetails)
+    )
+)]
+pub async fn admin_update_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<AdminSettingsBody>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "scrobble") {
+        Ok(user) => user,
+        Err(error) => return error,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(error) => return error.into_problem_response(),
+    };
+    if let Err(error) = require_admin(&db, &caller) {
+        return error;
+    }
+    // JSON null and 0 both lift the cap; negative values are rejected.
+    let max_users = match body.max_users {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(n)) if n <= 0 => Some(None),
+        Some(Some(n)) => Some(Some(n)),
+    };
+    match resonance_db::settings::update(
+        &db,
+        body.registration_open,
+        max_users,
+        body.require_approval,
+    ) {
+        Ok(s) => Json(serde_json::json!({
+            "registration_open": s.registration_open,
+            "require_approval": s.require_approval,
+            "max_users": s.max_users,
+            "user_count": s.user_count,
+            "instance_full": s.max_users.is_some_and(|max| s.user_count >= max),
+        }))
+        .into_response(),
+        Err(resonance_db::DbError::Auth(message)) => {
+            ApiError::BadRequest(message).into_problem_response()
+        }
+        Err(error) => ApiError::from(error).into_problem_response(),
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ApprovalBody {
+    pub approved: bool,
+}
+
+/// Approve a pending signup, or unapprove an account (admin only).
+/// Unapproving revokes the account's sessions; the last active admin and
+/// your own account cannot be unapproved.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/admin/users/{id}/approval",
+    tag = "admin",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("id" = String, Path, description = "User id")),
+    request_body = ApprovalBody,
+    responses(
+        (status = 200, description = "Approval updated", body = serde_json::Value),
+        (status = 400, description = "Refused by guard", body = ProblemDetails),
+        (status = 403, description = "Admin role required", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
+pub async fn admin_set_approval(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+    Json(body): Json<ApprovalBody>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "scrobble") {
+        Ok(user) => user,
+        Err(error) => return error,
+    };
+    let mut db = match state.lock_db() {
+        Ok(db) => db,
+        Err(error) => return error.into_problem_response(),
+    };
+    if let Err(error) = require_admin(&db, &caller) {
+        return error;
+    }
+    match users::set_approval(&mut db, &caller, &user_id, body.approved) {
+        Ok(u) => Json(serde_json::json!({
+            "user_id": u.id, "username": u.username, "approved": u.approved_at.is_some(),
+        }))
+        .into_response(),
+        Err(resonance_db::DbError::Auth(_)) => {
+            ApiError::BadRequest("cannot unapprove your own account".into())
+                .into_problem_response()
+        }
+        Err(resonance_db::DbError::Conflict) => {
+            ApiError::BadRequest("the last active administrator cannot be unapproved".into())
+                .into_problem_response()
+        }
+        Err(error) => ApiError::from(error).into_problem_response(),
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RoleBody {
+    /// "admin" or "user".
+    pub role: String,
+}
+
+/// Change an account's role (main admin only). Self-changes and demoting the
+/// last active admin are refused.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/admin/users/{id}/role",
+    tag = "admin",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("id" = String, Path, description = "User id")),
+    request_body = RoleBody,
+    responses(
+        (status = 200, description = "Role updated", body = serde_json::Value),
+        (status = 400, description = "Refused by guard", body = ProblemDetails),
+        (status = 403, description = "Admin role required", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
+pub async fn admin_set_role(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+    Json(body): Json<RoleBody>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "scrobble") {
+        Ok(user) => user,
+        Err(error) => return error,
+    };
+    let mut db = match state.lock_db() {
+        Ok(db) => db,
+        Err(error) => return error.into_problem_response(),
+    };
+    if let Err(error) = require_main_admin(&db, &caller) {
+        return error;
+    }
+    match users::set_role(&mut db, &caller, &user_id, body.role.trim()) {
+        Ok(u) => Json(serde_json::json!({
+            "user_id": u.id, "username": u.username, "role": u.role,
+        }))
+        .into_response(),
+        Err(resonance_db::DbError::Auth(message)) => {
+            ApiError::BadRequest(message).into_problem_response()
+        }
+        Err(resonance_db::DbError::Conflict) => {
+            ApiError::BadRequest("the last active administrator cannot be demoted".into())
+                .into_problem_response()
+        }
+        Err(error) => ApiError::from(error).into_problem_response(),
+    }
+}
+
+/// Permanently delete an account and all its data (e.g. declining a signup).
+/// Any admin may delete regular users, but deleting another admin account
+/// requires the main admin. Self-deletion and deleting the last active admin
+/// are refused.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/admin/users/{id}",
+    tag = "admin",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("id" = String, Path, description = "User id")),
+    responses(
+        (status = 200, description = "Account deleted", body = serde_json::Value),
+        (status = 400, description = "Refused by guard", body = ProblemDetails),
+        (status = 403, description = "Admin role required", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
+pub async fn admin_delete_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "scrobble") {
+        Ok(user) => user,
+        Err(error) => return error,
+    };
+    let mut db = match state.lock_db() {
+        Ok(db) => db,
+        Err(error) => return error.into_problem_response(),
+    };
+    if let Err(error) = require_admin(&db, &caller) {
+        return error;
+    }
+    // Managing admins is the main admin's job; anyone with the admin role
+    // may still remove regular users (e.g. declining a signup).
+    let target_is_admin = users::find_user_by_id(&db, &user_id)
+        .map(|u| u.role == "admin")
+        .unwrap_or(false);
+    if target_is_admin {
+        if let Err(error) = require_main_admin(&db, &caller) {
+            return error;
+        }
+    }
+    match users::delete_account(&mut db, &caller, &user_id) {
+        Ok(()) => Json(serde_json::json!({ "user_id": user_id, "deleted": true })).into_response(),
+        Err(resonance_db::DbError::Auth(_)) => {
+            ApiError::BadRequest("cannot delete your own account here".into())
+                .into_problem_response()
+        }
+        Err(resonance_db::DbError::Conflict) => {
+            ApiError::BadRequest("the last active administrator cannot be deleted".into())
+                .into_problem_response()
+        }
+        Err(error) => ApiError::from(error).into_problem_response(),
+    }
+}
+
+/// Active login lockouts from the Last.fm mobile-auth throttle (admin only).
+#[utoipa::path(
+    get,
+    path = "/api/v1/admin/lockouts",
+    tag = "admin",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Active login lockouts", body = serde_json::Value),
+        (status = 403, description = "Admin role required", body = ProblemDetails)
+    )
+)]
+pub async fn admin_list_lockouts(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let caller = match native_auth(&state, &headers, "read") {
+        Ok(user) => user,
+        Err(error) => return error,
+    };
+    {
+        let db = match state.lock_db() {
+            Ok(db) => db,
+            Err(error) => return error.into_problem_response(),
+        };
+        if let Err(error) = require_admin(&db, &caller) {
+            return error;
+        }
+    }
+    let now_ts = chrono::Utc::now().timestamp();
+    let lockouts = state.lockouts.lock().map(|guard| {
+        guard
+            .iter()
+            .map(|(username, (failures, until))| {
+                serde_json::json!({
+                    "username": username,
+                    "failures": failures,
+                    "locked_until": until,
+                    "locked": now_ts < *until,
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    match lockouts {
+        Ok(items) => Json(serde_json::json!({ "items": items })).into_response(),
+        Err(_) => ApiError::Internal.into_problem_response(),
+    }
+}
+
+/// Clear a login lockout (admin only).
+#[utoipa::path(
+    delete,
+    path = "/api/v1/admin/lockouts/{username}",
+    tag = "admin",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("username" = String, Path, description = "Locked username")),
+    responses(
+        (status = 200, description = "Lockout cleared", body = serde_json::Value),
+        (status = 403, description = "Admin role required", body = ProblemDetails)
+    )
+)]
+pub async fn admin_clear_lockout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "scrobble") {
+        Ok(user) => user,
+        Err(error) => return error,
+    };
+    {
+        let db = match state.lock_db() {
+            Ok(db) => db,
+            Err(error) => return error.into_problem_response(),
+        };
+        if let Err(error) = require_admin(&db, &caller) {
+            return error;
+        }
+    }
+    let removed = state
+        .lockouts
+        .lock()
+        .map(|mut guard| guard.remove(username.trim()).is_some())
+        .unwrap_or(false);
+    Json(serde_json::json!({ "username": username, "cleared": removed })).into_response()
+}
+
+/// List another user's login sessions (admin only).
+#[utoipa::path(
+    get,
+    path = "/api/v1/admin/users/{id}/sessions",
+    tag = "admin",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("id" = String, Path, description = "User id")),
+    responses(
+        (status = 200, description = "User sessions", body = serde_json::Value),
+        (status = 403, description = "Admin role required", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
+pub async fn admin_list_user_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "read") {
+        Ok(user) => user,
+        Err(error) => return error,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(error) => return error.into_problem_response(),
+    };
+    if let Err(error) = require_admin(&db, &caller) {
+        return error;
+    }
+    if users::find_user_by_id(&db, &user_id).is_err() {
+        return ApiError::NotFound.into_problem_response();
+    }
+    match users::list_sessions(&db, &user_id) {
+        Ok(sessions) => Json(serde_json::json!({ "items": sessions.iter().map(|session| {
+            serde_json::json!({
+                "id": session.prefix,
+                "client": session.client,
+                "created_at": session.created_at,
+            })
+        }).collect::<Vec<_>>() }))
+        .into_response(),
+        Err(error) => ApiError::from(error).into_problem_response(),
+    }
+}
+
+/// Revoke all of another user's sessions (admin only): signs them out
+/// everywhere on next request.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/admin/users/{id}/sessions",
+    tag = "admin",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(("id" = String, Path, description = "User id")),
+    responses(
+        (status = 200, description = "Sessions revoked", body = serde_json::Value),
+        (status = 403, description = "Admin role required", body = ProblemDetails),
+        (status = 404, description = "User not found", body = ProblemDetails)
+    )
+)]
+pub async fn admin_revoke_user_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "scrobble") {
+        Ok(user) => user,
+        Err(error) => return error,
+    };
+    let db = match state.lock_db() {
+        Ok(db) => db,
+        Err(error) => return error.into_problem_response(),
+    };
+    if let Err(error) = require_admin(&db, &caller) {
+        return error;
+    }
+    if users::find_user_by_id(&db, &user_id).is_err() {
+        return ApiError::NotFound.into_problem_response();
+    }
+    match users::revoke_all_sessions(&db, &user_id) {
+        Ok(revoked) => {
+            Json(serde_json::json!({ "user_id": user_id, "revoked": revoked })).into_response()
         }
         Err(error) => ApiError::from(error).into_problem_response(),
     }

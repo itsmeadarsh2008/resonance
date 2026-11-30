@@ -58,6 +58,18 @@ pub fn followers(conn: &Connection, user_id: &str) -> Result<Vec<String>, DbErro
     Ok(out)
 }
 
+/// Usernames this user follows (one-way "following", including non-mutual).
+/// Distinct from `friends` (mutual only) and `followers` (followed-by).
+pub fn following(conn: &Connection, user_id: &str) -> Result<Vec<String>, DbError> {
+    let mut stmt =
+        conn.prepare("SELECT followed_id FROM follows WHERE follower_id = ?1")?;
+    let mut out: Vec<String> = Vec::new();
+    for row in stmt.query_map(params![user_id], |r| r.get(0))? {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 pub fn block(conn: &Connection, blocker: &str, blocked: &str) -> Result<(), DbError> {
     conn.execute(
         "INSERT OR IGNORE INTO blocks (blocker_id, blocked_id, created_at) VALUES (?1,?2,?3)",

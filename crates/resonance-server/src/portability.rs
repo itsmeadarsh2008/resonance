@@ -17,6 +17,12 @@ use crate::{errors::ApiError, native::native_auth, state::AppState};
 const MAX_ACTIVE_REMOTE_IMPORTS: i64 = 4;
 const REMOTE_IMPORT_TIMEOUT: Duration = Duration::from_secs(45);
 const REMOTE_IMPORT_PAGE_DELAY: Duration = Duration::from_millis(250);
+/// How many history pages to fetch concurrently per import. Network fetch is
+/// the bottleneck (SQLite ingest stays sequential), so a small bounded fan-out
+/// speeds large Last.fm histories several-fold while staying polite to the
+/// provider. Checkpoints are still written in page order, so resume keeps
+/// working unchanged.
+const REMOTE_IMPORT_FETCH_CONCURRENCY: u32 = 5;
 
 fn import_conflict_response() -> Response {
     (
@@ -555,6 +561,104 @@ fn import_is_active(
     .map_err(|error| error.to_string())
 }
 
+/// Outcome of ingesting one fetched history page.
+enum PageOutcome {
+    /// Ingested and checkpointed; more pages remain.
+    Continue,
+    /// Ingested and checkpointed; the import is complete.
+    Done,
+    /// The import was cancelled or superseded; stop quietly.
+    Cancelled,
+}
+
+/// Ingest one fetched page and checkpoint it. Totals, counters, and the
+/// checkpoint advance in page order, so a failed or interrupted import can
+/// resume from the last contiguous page.
+#[allow(clippy::too_many_arguments)]
+fn ingest_fetched_page(
+    state: &AppState,
+    import_id: &str,
+    user_id: &str,
+    dry_run: bool,
+    page: u32,
+    fetched: &resonance_sync::importers::LastfmPage,
+    progress: &mut ImportProgress,
+    report: &mut resonance_sync::importers::ImportReport,
+) -> Result<PageOutcome, String> {
+    use resonance_sync::importers;
+    progress.total_pages = fetched.total_pages;
+    if fetched.total_tracks.is_some() {
+        progress.total_tracks = fetched.total_tracks;
+    }
+    let fetched_count = fetched.drafts.len() as u64;
+    let page_report = match state.lock_db() {
+        Ok(db) => match import_is_active(&db, import_id, user_id) {
+            Ok(true) => importers::ingest_drafts(&db, user_id, &fetched.drafts, dry_run)
+                .map_err(|error| error.to_string()),
+            Ok(false) => return Ok(PageOutcome::Cancelled),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error.to_string()),
+    };
+    let page_report = page_report?;
+    progress.page = page;
+    progress.processed += fetched_count;
+    progress.inserted += page_report.inserted;
+    progress.duplicates += page_report.duplicates;
+    progress.skipped += page_report.skipped;
+    report.inserted += page_report.inserted;
+    report.duplicates += page_report.duplicates;
+    report.skipped += page_report.skipped;
+    let is_complete = page >= progress.total_pages;
+    let status = if is_complete { "completed" } else { "running" };
+    let report_json = serde_json::json!({
+        "inserted": report.inserted,
+        "duplicates": report.duplicates,
+        "skipped": report.skipped,
+    });
+    match persist_remote_import(state, import_id, status, progress, &report_json) {
+        Ok(true) => {}
+        Ok(false) => return Ok(PageOutcome::Cancelled),
+        Err(error) => return Err(error),
+    }
+    Ok(if is_complete {
+        PageOutcome::Done
+    } else {
+        PageOutcome::Continue
+    })
+}
+
+/// Fetch one history page: thin wrapper so parallel tasks share one call site.
+async fn fetch_history_page(
+    client: reqwest::Client,
+    base_url: &'static str,
+    username: String,
+    api_key: Option<String>,
+    source: String,
+    page: u32,
+) -> Result<(u32, resonance_sync::importers::LastfmPage), resonance_sync::importers::ImportError>
+{
+    resonance_sync::importers::fetch_lastfm_page(
+        &client,
+        base_url,
+        &username,
+        api_key.as_deref(),
+        page,
+        &source,
+    )
+    .await
+    .map(|fetched| (page, fetched))
+}
+
+/// Inclusive end of the next parallel fetch chunk: `page` is the last
+/// checkpointed page, `total_pages` the known total. Callers guarantee
+/// `page < total_pages`, so the chunk always holds at least page + 1.
+fn chunk_end(page: u32, total_pages: u32) -> u32 {
+    page
+        .saturating_add(REMOTE_IMPORT_FETCH_CONCURRENCY)
+        .min(total_pages)
+}
+
 async fn run_remote_import(
     state: AppState,
     import_id: String,
@@ -566,7 +670,7 @@ async fn run_remote_import(
     dry_run: bool,
     mut progress: ImportProgress,
 ) {
-    use resonance_sync::importers::{self, ImportReport};
+    use resonance_sync::importers::ImportReport;
 
     let mut report = ImportReport {
         inserted: progress.inserted,
@@ -612,74 +716,104 @@ async fn run_remote_import(
         return;
     }
 
+    // Fetch the next page on its own first: a fresh import learns the real
+    // total here, and a resumed one refreshes a possibly stale total before
+    // fanning out. Fetching beyond the true total would ingest empty pages
+    // and corrupt the contiguous checkpoint, so parallelism starts only once
+    // total_pages is known fresh.
     let mut page = progress.page.saturating_add(1).max(1);
-    loop {
-        let fetched = match importers::fetch_lastfm_page(
-            &client,
-            &base_url,
-            &username,
-            api_key.as_deref(),
-            page,
-            &source,
-        )
-        .await
-        {
-            Ok(page) => page,
-            Err(error) => {
-                fail_remote_import(&state, &import_id, &progress, &report, error.to_string());
-                return;
-            }
-        };
-        progress.total_pages = fetched.total_pages;
-        if fetched.total_tracks.is_some() {
-            progress.total_tracks = fetched.total_tracks;
-        }
-        let fetched_count = fetched.drafts.len() as u64;
-        let page_report = match state.lock_db() {
-            Ok(db) => match import_is_active(&db, &import_id, &user_id) {
-                Ok(true) => importers::ingest_drafts(&db, &user_id, &fetched.drafts, dry_run)
-                    .map_err(|error| error.to_string()),
-                Ok(false) => return,
-                Err(error) => Err(error),
-            },
-            Err(error) => Err(error.to_string()),
-        };
-        let page_report = match page_report {
-            Ok(report) => report,
-            Err(error) => {
-                fail_remote_import(&state, &import_id, &progress, &report, error);
-                return;
-            }
-        };
-
-        progress.page = page;
-        progress.processed += fetched_count;
-        progress.inserted += page_report.inserted;
-        progress.duplicates += page_report.duplicates;
-        progress.skipped += page_report.skipped;
-        report.inserted += page_report.inserted;
-        report.duplicates += page_report.duplicates;
-        report.skipped += page_report.skipped;
-        let is_complete = page >= progress.total_pages;
-        let status = if is_complete { "completed" } else { "running" };
-        let report_json = serde_json::json!({
-            "inserted": report.inserted,
-            "duplicates": report.duplicates,
-            "skipped": report.skipped,
-        });
-        match persist_remote_import(&state, &import_id, status, &progress, &report_json) {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(error) => {
-                fail_remote_import(&state, &import_id, &progress, &report, error);
-                return;
+    match fetch_history_page(
+        client.clone(),
+        base_url,
+        username.clone(),
+        api_key.clone(),
+        source.clone(),
+        page,
+    )
+    .await
+    {
+        Ok((_, fetched)) => {
+            match ingest_fetched_page(
+                &state,
+                &import_id,
+                &user_id,
+                dry_run,
+                page,
+                &fetched,
+                &mut progress,
+                &mut report,
+            ) {
+                Ok(PageOutcome::Continue) => {}
+                Ok(PageOutcome::Done) | Ok(PageOutcome::Cancelled) => return,
+                Err(error) => {
+                    fail_remote_import(&state, &import_id, &progress, &report, error);
+                    return;
+                }
             }
         }
-        if is_complete {
+        Err(error) => {
+            fail_remote_import(&state, &import_id, &progress, &report, error.to_string());
             return;
         }
+    }
 
-        page += 1;
+    // Fetch the remaining pages in bounded parallel chunks, then ingest each
+    // chunk in page order so checkpoints stay contiguous and resume works.
+    // The SQLite lock is only held for the short sequential ingests, never
+    // across network awaits.
+    while page < progress.total_pages {
+        let end = chunk_end(page, progress.total_pages);
+        let mut fetches = tokio::task::JoinSet::new();
+        for next in (page + 1)..=end {
+            fetches.spawn(fetch_history_page(
+                client.clone(),
+                base_url,
+                username.clone(),
+                api_key.clone(),
+                source.clone(),
+                next,
+            ));
+        }
+        let mut fetched_pages = Vec::with_capacity((end - page) as usize);
+        let mut fetch_error: Option<String> = None;
+        while let Some(joined) = fetches.join_next().await {
+            match joined {
+                Ok(Ok((fetched_page, fetched))) => fetched_pages.push((fetched_page, fetched)),
+                Ok(Err(error)) => {
+                    fetch_error = Some(error.to_string());
+                    break;
+                }
+                Err(join_error) => {
+                    fetch_error = Some(join_error.to_string());
+                    break;
+                }
+            }
+        }
+        if let Some(error) = fetch_error {
+            fail_remote_import(&state, &import_id, &progress, &report, error);
+            return;
+        }
+        fetched_pages.sort_by_key(|(fetched_page, _)| *fetched_page);
+        for (fetched_page, fetched) in &fetched_pages {
+            match ingest_fetched_page(
+                &state,
+                &import_id,
+                &user_id,
+                dry_run,
+                *fetched_page,
+                fetched,
+                &mut progress,
+                &mut report,
+            ) {
+                Ok(PageOutcome::Continue) => {}
+                Ok(PageOutcome::Done) | Ok(PageOutcome::Cancelled) => return,
+                Err(error) => {
+                    fail_remote_import(&state, &import_id, &progress, &report, error);
+                    return;
+                }
+            }
+            page = *fetched_page;
+        }
         tokio::time::sleep(REMOTE_IMPORT_PAGE_DELAY).await;
     }
 }
@@ -813,7 +947,7 @@ pub async fn export_data(
 
 #[cfg(test)]
 mod tests {
-    use super::provider_base_url;
+    use super::{chunk_end, provider_base_url, REMOTE_IMPORT_FETCH_CONCURRENCY};
 
     #[test]
     fn remote_import_urls_are_limited_to_the_selected_provider() {
@@ -828,5 +962,144 @@ mod tests {
         assert!(provider_base_url("lastfm", Some("http://ws.audioscrobbler.com")).is_err());
         assert!(provider_base_url("lastfm", Some("https://127.0.0.1")).is_err());
         assert!(provider_base_url("librefm", Some("https://libre.fm.attacker.example")).is_err());
+    }
+
+    struct MockHistory {
+        current: std::sync::atomic::AtomicUsize,
+        max: std::sync::atomic::AtomicUsize,
+        pages: u32,
+        per_page: u32,
+        delay_ms: u64,
+    }
+
+    async fn mock_recent_tracks(
+        axum::extract::State(mock): axum::extract::State<std::sync::Arc<MockHistory>>,
+        axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+    ) -> axum::Json<serde_json::Value> {
+        use std::sync::atomic::Ordering;
+        let in_flight = mock.current.fetch_add(1, Ordering::SeqCst) + 1;
+        mock.max.fetch_max(in_flight, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(mock.delay_ms)).await;
+        let page: u32 = query.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+        let tracks: Vec<serde_json::Value> = (0..mock.per_page)
+            .map(|i| {
+                let n = (page - 1) * mock.per_page + i;
+                serde_json::json!({
+                    "artist": {"#text": format!("Parallel Artist {n}")},
+                    "name": format!("Parallel Track {n}"),
+                    "album": {"#text": ""},
+                    "date": {"uts": format!("{}", 1_700_000_000 + n as i64)},
+                })
+            })
+            .collect();
+        mock.current.fetch_sub(1, Ordering::SeqCst);
+        axum::Json(serde_json::json!({
+            "recenttracks": {
+                "@attr": {
+                    "totalPages": mock.pages.to_string(),
+                    "total": (mock.pages * mock.per_page).to_string(),
+                },
+                "track": tracks,
+            }
+        }))
+    }
+
+    #[tokio::test]
+    async fn parallel_import_ingests_every_page_once() {
+        use crate::state::{AppState, ResConfig};
+        use resonance_db::{open, social, users};
+
+        const PAGES: u32 = 11;
+        const PER_PAGE: u32 = 2;
+        let mock = std::sync::Arc::new(MockHistory {
+            current: std::sync::atomic::AtomicUsize::new(0),
+            max: std::sync::atomic::AtomicUsize::new(0),
+            pages: PAGES,
+            per_page: PER_PAGE,
+            delay_ms: 100,
+        });
+        let app = axum::Router::new()
+            .route("/2.0/", axum::routing::get(mock_recent_tracks))
+            .with_state(mock.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base_url: &'static str =
+            Box::leak(format!("http://127.0.0.1:{port}").into_boxed_str());
+
+        let state = AppState::new(open(":memory:").unwrap(), ResConfig::default());
+        let user_id = {
+            let db = state.lock_db().unwrap();
+            let user = users::create_user(&db, "parallelimport", "Parallel Import", "password123", "user")
+                .unwrap();
+            social::create_import(&db, &user.id, "lastfm", false).unwrap();
+            user.id
+        };
+        let import_id: String = {
+            let db = state.lock_db().unwrap();
+            db.query_row("SELECT id FROM imports", [], |r| r.get(0)).unwrap()
+        };
+
+        super::run_remote_import(
+            state.clone(),
+            import_id.clone(),
+            user_id.clone(),
+            "lastfm".to_string(),
+            "mockuser".to_string(),
+            None,
+            base_url,
+            false,
+            super::ImportProgress {
+                total_pages: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let db = state.lock_db().unwrap();
+        let status: String = db
+            .query_row(
+                "SELECT status FROM imports WHERE id = ?1",
+                rusqlite::params![import_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "completed");
+        let inserted: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM listens WHERE user_id = ?1",
+                rusqlite::params![user_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(inserted, (PAGES * PER_PAGE) as i64);
+        assert!(
+            mock.max.load(std::sync::atomic::Ordering::SeqCst) > 1,
+            "expected overlapping page fetches"
+        );
+    }
+
+    #[test]
+    fn parallel_chunks_cover_every_page_exactly_once() {
+        // Simulate chunking over several totals: every page after the first
+        // must appear in exactly one chunk, in order.
+        for total in [1u32, 2, 5, 6, 7, 12, 200] {
+            let mut covered: Vec<u32> = Vec::new();
+            let mut page = 1u32;
+            while page < total {
+                let end = chunk_end(page, total);
+                assert!(end > page && end <= total, "bad chunk {page}..={end} of {total}");
+                assert!(
+                    end - page <= REMOTE_IMPORT_FETCH_CONCURRENCY,
+                    "chunk exceeds concurrency bound"
+                );
+                covered.extend((page + 1)..=end);
+                page = end;
+            }
+            let expected: Vec<u32> = (2..=total).collect();
+            assert_eq!(covered, expected, "pages missed or duplicated for total={total}");
+        }
     }
 }

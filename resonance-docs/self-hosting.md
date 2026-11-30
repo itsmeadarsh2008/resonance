@@ -7,10 +7,12 @@ for running that separately are below.
 
 ## Before you expose it
 
-> **Registration warning:** open registration is enabled by default. In the
-> current server, the CLI has no supported switch to turn it off. Keep a new
-> instance on localhost or a private network (for example, Tailscale) unless
-> you have independently restricted registration at your reverse proxy.
+> **Registration warning:** open registration is enabled by default. An admin
+> can close it at runtime, cap total users, or require approval for new
+> signups from the Admin panel (Server controls). Until you have done so,
+> keep a new instance on localhost or a private network (for example,
+> Tailscale) unless you have independently restricted registration at your
+> reverse proxy.
 
 The server does not terminate HTTPS. Do not expose the API or web UI directly to
 the public internet over plain HTTP: session tokens and client credentials
@@ -73,8 +75,9 @@ passed as command-line arguments can be visible briefly to other local
 processes and may be saved in shell history, so run this on a trusted host and
 use your shell's history-safe secret-entry method.
 
-Open registration remains enabled after this step in the current implementation.
-Creating an administrator does not close public registration.
+Open registration remains enabled after this step. Creating an administrator
+does not close public registration — close it (or set a user cap / approval
+requirement) from the Admin panel under Server controls.
 
 ## Run the web UI separately (optional)
 

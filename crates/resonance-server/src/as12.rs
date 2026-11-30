@@ -59,6 +59,9 @@ pub async fn handshake(
         Ok(u) => u,
         Err(_) => return as12::HandshakeResponse::BadAuth.render().into_response(),
     };
+    if user.suspended_at.is_some() || user.approved_at.is_none() {
+        return as12::HandshakeResponse::BadAuth.render().into_response();
+    }
     // Stored verifier is md5(app_password); recompute md5(verifier + ts).
     let mut stmt = match db
         .prepare("SELECT md5_verifier FROM app_passwords WHERE user_id = ?1 AND revoked_at IS NULL")

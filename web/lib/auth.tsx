@@ -23,7 +23,11 @@ interface AuthCtx {
   /** undefined while the stored session is hydrating. */
   session: Session | null | undefined;
   login: (username: string, password: string) => Promise<void>;
-  register: (username: string, password: string, opts?: RegisterOptions) => Promise<void>;
+  register: (
+    username: string,
+    password: string,
+    opts?: RegisterOptions,
+  ) => Promise<{ approved: boolean }>;
   /** Patch the locally cached profile after a settings edit. */
   updateSession: (patch: {
     username?: string;
@@ -84,12 +88,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const register = useCallback(
-    async (username: string, password: string, opts: RegisterOptions = {}) => {
+    async (
+      username: string,
+      password: string,
+      opts: RegisterOptions = {},
+    ): Promise<{ approved: boolean }> => {
       const res = await endpoints.register(username, password, opts);
       if (!res.ok) {
         throw new Error(await problemDetail(res, "registration failed"));
       }
-      await login(username, password);
+      // Instances with signup approval hold new accounts as pending; those
+      // cannot sign in until an admin approves them.
+      const created = (await res.json()) as { approved?: boolean };
+      const approved = created.approved !== false;
+      if (approved) {
+        await login(username, password);
+      }
+      return { approved };
     },
     [login],
   );

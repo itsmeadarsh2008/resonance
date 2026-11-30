@@ -22,7 +22,20 @@ CREATE TABLE IF NOT EXISTS users (
     phase          TEXT NOT NULL DEFAULT 'cold',
     role           TEXT NOT NULL DEFAULT 'user',
     suspended_at   INTEGER,
-    created_at     INTEGER NOT NULL
+    created_at     INTEGER NOT NULL,
+    approved_at    INTEGER,
+    appearance_font TEXT NOT NULL DEFAULT '',
+    appearance_font_provider TEXT NOT NULL DEFAULT 'coollabs',
+    appearance_background_url TEXT,
+    appearance_background_kind TEXT NOT NULL DEFAULT 'image',
+    appearance_background_dim INTEGER NOT NULL DEFAULT 60,
+    appearance_card_transparency INTEGER NOT NULL DEFAULT 0,
+    appearance_align TEXT NOT NULL DEFAULT 'center'
+);
+
+CREATE TABLE IF NOT EXISTS instance_settings (
+    key          TEXT PRIMARY KEY,
+    value        TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS app_passwords (

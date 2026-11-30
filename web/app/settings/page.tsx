@@ -13,7 +13,12 @@ import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { UserAvatar } from "@/components/user-avatar";
-import { useAppearance, type Align, type FontProvider } from "@/components/appearance";
+import {
+  useAppearance,
+  type Align,
+  type FontProvider,
+  type ServerAppearance,
+} from "@/components/appearance";
 
 interface Rule {
   id: string;
@@ -130,6 +135,46 @@ export default function SettingsPage() {
   useEffect(() => {
     setAvatarDraft(session?.avatar ?? null);
   }, [session?.avatar]);
+
+  // Pull server-persisted customization (font + URL backdrop + layout) once
+  // per sign-in and merge it into the local appearance. Video uploads stay
+  // local and are never overwritten by a server URL.
+  const appearanceImportedFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (!session) return;
+    if (appearanceImportedFor.current === session.username) return;
+    appearanceImportedFor.current = session.username;
+    let live = true;
+    api<ServerAppearance>(`/api/v1/users/${session.username}/appearance`, session.token)
+      .then((server) => {
+        if (!live) return;
+        appearance.importServerAppearance(server);
+        if (server.font) setFontDraft(server.font);
+      })
+      .catch(() => {
+        /* first run or offline: keep local appearance */
+      });
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session?.username]);
+
+  useEffect(() => {
+    setFontDraft((draft) => (draft === "" ? appearance.settings.font : draft));
+  }, [appearance.settings.font]);
+
+  async function persistAppearance(patch: Partial<Record<string, string | number>>) {
+    if (!session) return;
+    try {
+      await api(`/api/v1/users/${session.username}/appearance`, session.token, {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      });
+    } catch {
+      /* local appearance already updated; server sync is best-effort */
+    }
+  }
 
   useEffect(() => {
     if (session === null) router.replace("/login");
@@ -299,7 +344,15 @@ export default function SettingsPage() {
     setFontNote("Loading…");
     try {
       const err = await appearance.applyFontName(fontDraft, appearance.settings.fontProvider);
-      setFontNote(err ?? `“${fontDraft.trim()}” applied to the whole app.`);
+      if (!err) {
+        setFontNote(`“${fontDraft.trim()}” applied to the whole app.`);
+        await persistAppearance({
+          font: fontDraft.trim(),
+          font_provider: appearance.settings.fontProvider,
+        });
+      } else {
+        setFontNote(err);
+      }
     } finally {
       setFontBusy(false);
     }
@@ -309,6 +362,7 @@ export default function SettingsPage() {
     if (fontBusy || p === appearance.settings.fontProvider) return;
     if (!appearance.settings.font) {
       appearance.setFontProvider(p);
+      await persistAppearance({ font_provider: p });
       return;
     }
     setFontBusy(true);
@@ -316,35 +370,75 @@ export default function SettingsPage() {
     try {
       // Re-validate through the new host; the old setup stays on failure.
       const err = await appearance.applyFontName(appearance.settings.font, p);
-      setFontNote(err ?? `“${appearance.settings.font}” now loads from ${p === "coollabs" ? "the Coollabs proxy" : "Google Fonts"}.`);
+      if (!err) {
+        setFontNote(`“${appearance.settings.font}” now loads from ${p === "coollabs" ? "the Coollabs proxy" : "Google Fonts"}.`);
+        await persistAppearance({
+          font: appearance.settings.font,
+          font_provider: p,
+        });
+      } else {
+        setFontNote(err);
+      }
     } finally {
       setFontBusy(false);
     }
   }
 
+  async function clearFontChoice() {
+    appearance.clearFont();
+    setFontDraft("");
+    setFontNote("Back to the theme default.");
+    await persistAppearance({ font: "" });
+  }
+
   function applyBackgroundUrl() {
-    const err = appearance.setBackgroundUrl(bgDraft);
-    setBgNote(err ?? "Backdrop updated.");
-    if (!err) setBgDraft("");
+    const raw = bgDraft;
+    const err = appearance.setBackgroundUrl(raw);
+    if (err) {
+      setBgNote(err);
+      return;
+    }
+    setBgNote("Backdrop updated.");
+    setBgDraft("");
+    // URL backdrops persist to the account; uploads stay in this browser.
+    const clean = raw.trim();
+    const noQuery = clean.split(/[?#]/)[0].toLowerCase();
+    const kind =
+      /\.(mp4|webm|ogv|ogg|mov|m4v)$/.test(noQuery) || /^data:video\//i.test(clean)
+        ? "video"
+        : "image";
+    void persistAppearance({ background_url: clean, background_kind: kind });
   }
 
   async function uploadBackground(file: File | undefined) {
     if (!file || bgBusy) return;
+    const isVideo = file.type.startsWith("video/");
     setBgBusy(true);
     setBgNote(
-      file.type.startsWith("video/")
-        ? "Storing video…"
-        : "Resizing photo to fit browser storage…",
+      isVideo ? "Storing video…" : "Resizing photo to fit browser storage…",
     );
     try {
       const err = await appearance.setBackgroundFile(file);
-      setBgNote(
-        err ??
-          (file.type.startsWith("video/") ? "Video backdrop updated." : "Backdrop updated."),
-      );
+      if (err) {
+        setBgNote(err);
+        return;
+      }
+      if (isVideo) {
+        // Video uploads live in this browser's IndexedDB and are never
+        // sent to the database.
+        setBgNote("Video backdrop updated — kept in this browser only.");
+      } else {
+        setBgNote("Backdrop updated.");
+      }
     } finally {
       setBgBusy(false);
     }
+  }
+
+  async function clearBackdrop() {
+    appearance.clearBackground();
+    setBgNote("Backdrop removed.");
+    await persistAppearance({ background_url: "" });
   }
 
   async function pickProfileAvatar(file: File | undefined) {
@@ -488,6 +582,20 @@ export default function SettingsPage() {
     const next = [...providerOrder];
     const [item] = next.splice(index, 1);
     next.splice(target, 0, item);
+    setProviderOrder(next);
+    setProviderNote(null);
+    setProviderError(null);
+  }
+
+  const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const [dropIndex, setDropIndex] = useState<number | null>(null);
+
+  function reorderProvider(from: number, to: number) {
+    if (from === to || from < 0 || to < 0) return;
+    if (from >= providerOrder.length || to >= providerOrder.length) return;
+    const next = [...providerOrder];
+    const [item] = next.splice(from, 1);
+    next.splice(to, 0, item);
     setProviderOrder(next);
     setProviderNote(null);
     setProviderError(null);
@@ -679,7 +787,8 @@ export default function SettingsPage() {
         <CardHeader>
           <CardTitle>Appearance</CardTitle>
           <CardDescription>
-            Layout, typeface and backdrop. Stored in this browser only.
+            Layout, typeface and backdrop. Typeface and URL backdrops sync to your
+            account; video uploads stay in this browser only.
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-6">
@@ -688,7 +797,10 @@ export default function SettingsPage() {
             <ToggleGroup
               value={[appearance.settings.align]}
               onValueChange={(v) => {
-                if (v[0]) appearance.setAlign(v[0] as Align);
+                if (v[0]) {
+                  appearance.setAlign(v[0] as Align);
+                  void persistAppearance({ align: v[0] });
+                }
               }}
               aria-labelledby="align-label"
             >
@@ -738,11 +850,7 @@ export default function SettingsPage() {
                 <Button
                   variant="outline"
                   disabled={fontBusy}
-                  onClick={() => {
-                    appearance.clearFont();
-                    setFontDraft("");
-                    setFontNote("Back to the theme default.");
-                  }}
+                  onClick={() => void clearFontChoice()}
                 >
                   Default
                 </Button>
@@ -794,10 +902,7 @@ export default function SettingsPage() {
                   }}
                 />
                 {hasBackdrop && (
-                  <Button variant="ghost" onClick={() => {
-                    appearance.clearBackground();
-                    setBgNote("Backdrop removed.");
-                  }}>
+                  <Button variant="ghost" onClick={() => void clearBackdrop()}>
                     Clear
                   </Button>
                 )}
@@ -814,7 +919,11 @@ export default function SettingsPage() {
                 max={90}
                 step={5}
                 value={appearance.settings.backgroundDim}
-                onChange={(e) => appearance.setBackgroundDim(Number(e.target.value))}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  appearance.setBackgroundDim(v);
+                  void persistAppearance({ background_dim: v });
+                }}
                 className="w-full max-w-xs accent-primary"
               />
               <span className="font-mono text-sm tabular-nums">
@@ -837,7 +946,11 @@ export default function SettingsPage() {
                   max={80}
                   step={5}
                   value={appearance.settings.cardTransparency}
-                  onChange={(e) => appearance.setCardTransparency(Number(e.target.value))}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    appearance.setCardTransparency(v);
+                    void persistAppearance({ card_transparency: v });
+                  }}
                   className="w-full max-w-xs accent-primary"
                 />
                 <span className="font-mono text-sm tabular-nums">
@@ -893,8 +1006,9 @@ export default function SettingsPage() {
         <CardHeader>
           <CardTitle>Metadata priority</CardTitle>
           <CardDescription>
-            Enable or disable providers, then order the ones in use. Higher-ranked providers win
-            ties when resolving tracks.
+            Enable or disable providers, then drag to order the ones in use (or use
+            Up / Down). Higher-ranked providers win ties when resolving tracks.
+            Press Save priority to persist the order.
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-3 text-sm">
@@ -902,9 +1016,46 @@ export default function SettingsPage() {
             {providerOrder.map((p, index) => (
               <div
                 key={p.id}
-                className="flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2"
+                draggable={!providerBusy}
+                onDragStart={(e) => {
+                  setDragIndex(index);
+                  setDropIndex(null);
+                  e.dataTransfer.effectAllowed = "move";
+                  e.dataTransfer.setData("text/plain", p.id);
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = "move";
+                  if (dropIndex !== index) setDropIndex(index);
+                }}
+                onDragLeave={() => {
+                  if (dropIndex === index) setDropIndex(null);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  if (dragIndex !== null) reorderProvider(dragIndex, index);
+                  setDragIndex(null);
+                  setDropIndex(null);
+                }}
+                onDragEnd={() => {
+                  setDragIndex(null);
+                  setDropIndex(null);
+                }}
+                aria-grabbed={dragIndex === index}
+                className={`flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2 ${
+                  dropIndex === index && dragIndex !== null && dragIndex !== index
+                    ? "border-primary ring-1 ring-primary"
+                    : ""
+                } ${dragIndex === index ? "opacity-60" : ""}`}
               >
                 <div className="flex min-w-0 items-center gap-2">
+                  <span
+                    className="cursor-grab touch-none select-none text-muted-foreground"
+                    title="Drag to reorder"
+                    aria-hidden="true"
+                  >
+                    ⠿
+                  </span>
                   <span className="w-5 text-xs font-mono text-muted-foreground">{index + 1}.</span>
                   <span className="font-medium">{PROVIDER_LABELS[p.id] ?? p.name ?? p.id}</span>
                   <span className="font-mono text-xs text-muted-foreground">({p.id})</span>

@@ -21,6 +21,10 @@ export interface SessionUser {
 export interface SetupInfo {
   first_user: boolean;
   registration_open: boolean;
+  require_approval?: boolean;
+  max_users?: number | null;
+  user_count?: number;
+  instance_full?: boolean;
 }
 
 export interface RegisterOptions {

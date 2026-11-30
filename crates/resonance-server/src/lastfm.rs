@@ -217,7 +217,7 @@ async fn handle_mobile_session(
             )));
         }
     };
-    if user.suspended_at.is_some() {
+    if user.suspended_at.is_some() || user.approved_at.is_none() {
         fail();
         return Err(ApiError::LastFm(LastFmError::authentication_failed(
             "Authentication Failed",

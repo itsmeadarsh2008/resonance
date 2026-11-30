@@ -44,6 +44,9 @@ export default function FriendsPage() {
   const base = session ? `/api/v1/users/${session.username}` : null;
   const friends = useApi<{ items: { username: string }[] }>(session ? `${base}/friends` : null);
   const followers = useApi<{ items: { username: string }[] }>(session ? `${base}/followers` : null);
+  const following = useApi<{ items: { username: string }[] }>(
+    session ? `${base}/following` : null,
+  );
   const feed = useApi<{ items: FeedItem[] }>(session ? `${base}/feed?limit=50` : null);
   const notes = useApi<{ items: { id: string; kind: string; text: string; read: boolean }[] }>(
     session ? `${base}/notifications` : null,
@@ -67,12 +70,18 @@ export default function FriendsPage() {
 
   if (!session) return null;
 
+  function reloadSocial() {
+    friends.reload();
+    followers.reload();
+    following.reload();
+  }
+
   async function follow(username: string) {
     await api("/api/v1/follow", session!.token, {
       method: "POST",
       body: JSON.stringify({ username }),
     });
-    friends.reload();
+    reloadSocial();
     setName("");
   }
 
@@ -81,7 +90,7 @@ export default function FriendsPage() {
       method: "POST",
       body: JSON.stringify({ username }),
     });
-    friends.reload();
+    reloadSocial();
   }
 
   async function markRead() {
@@ -167,6 +176,9 @@ export default function FriendsPage() {
         <TabsList>
           <TabsTrigger value="feed">Feed</TabsTrigger>
           <TabsTrigger value="friends">Friends ({formatNumber(friends.data?.items.length ?? 0)})</TabsTrigger>
+          <TabsTrigger value="following">
+            Following ({formatNumber(following.data?.items.length ?? 0)})
+          </TabsTrigger>
           <TabsTrigger value="followers">Followers ({formatNumber(followers.data?.items.length ?? 0)})</TabsTrigger>
           <TabsTrigger value="notes">
             Notifications ({notes.data?.items.filter((n) => !n.read).length ?? 0})
@@ -249,7 +261,74 @@ export default function FriendsPage() {
                       <IconUser />
                     </EmptyMedia>
                     <EmptyTitle>No friends yet</EmptyTitle>
-                    <EmptyDescription>Mutual follows show up here.</EmptyDescription>
+                    <EmptyDescription>
+                      Mutual follows only — one-way follows live under Following / Followers.
+                    </EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
+              )}
+            </CardContent>
+          </Card>
+        </TabsContent>
+        <TabsContent value="following">
+          <Card>
+            <CardContent className="flex flex-col gap-1 pt-4 text-sm">
+              {following.data?.items.length ? (
+                following.data.items.map((f) => {
+                  const isMutual = friends.data?.items.some((m) => m.username === f.username);
+                  return (
+                    <div
+                      key={f.username}
+                      className="flex flex-wrap items-center justify-between gap-2 py-1"
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Avatar className="size-6 rounded-md">
+                          <AvatarFallback className="rounded-md text-[10px]">
+                            {initials(f.username)}
+                          </AvatarFallback>
+                        </Avatar>
+                        <Link
+                          className="underline-offset-4 hover:underline"
+                          href={`/user/${f.username}`}
+                        >
+                          {f.username}
+                        </Link>
+                        {isMutual ? (
+                          <Badge variant="outline" className="text-[11px]">
+                            Mutual
+                          </Badge>
+                        ) : (
+                          <Badge variant="secondary" className="text-[11px]">
+                            Awaiting follow back
+                          </Badge>
+                        )}
+                      </span>
+                      <span className="flex shrink-0 gap-1">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => {
+                            setCompareData(null);
+                            setCompareWith(f.username);
+                          }}
+                        >
+                          Compare
+                        </Button>
+                        <Button variant="ghost" size="sm" onClick={() => unfollow(f.username)}>
+                          Unfollow
+                        </Button>
+                      </span>
+                    </div>
+                  );
+                })
+              ) : (
+                <Empty>
+                  <EmptyHeader>
+                    <EmptyMedia variant="icon">
+                      <IconUser />
+                    </EmptyMedia>
+                    <EmptyTitle>Not following anyone yet</EmptyTitle>
+                    <EmptyDescription>Use the box above to follow someone.</EmptyDescription>
                   </EmptyHeader>
                 </Empty>
               )}
@@ -259,16 +338,53 @@ export default function FriendsPage() {
         <TabsContent value="followers">
           <Card>
             <CardContent className="flex flex-col gap-1 pt-4 text-sm">
-              {followers.data?.items.map((f) => (
-                <div key={f.username} className="flex items-center gap-2">
-                  <Avatar className="size-6 rounded-md">
-                    <AvatarFallback className="rounded-md text-[10px]">{initials(f.username)}</AvatarFallback>
-                  </Avatar>
-                  <Link className="underline-offset-4 hover:underline" href={`/user/${f.username}`}>
-                    {f.username}
-                  </Link>
-                </div>
-              ))}
+              {followers.data?.items.length ? (
+                followers.data.items.map((f) => {
+                  const alreadyFollowing = following.data?.items.some(
+                    (m) => m.username === f.username,
+                  );
+                  return (
+                    <div
+                      key={f.username}
+                      className="flex flex-wrap items-center justify-between gap-2 py-1"
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Avatar className="size-6 rounded-md">
+                          <AvatarFallback className="rounded-md text-[10px]">
+                            {initials(f.username)}
+                          </AvatarFallback>
+                        </Avatar>
+                        <Link
+                          className="underline-offset-4 hover:underline"
+                          href={`/user/${f.username}`}
+                        >
+                          {f.username}
+                        </Link>
+                        {alreadyFollowing ? (
+                          <Badge variant="outline" className="text-[11px]">
+                            Mutual
+                          </Badge>
+                        ) : null}
+                      </span>
+                      {!alreadyFollowing && (
+                        <Button variant="ghost" size="sm" onClick={() => follow(f.username)}>
+                          Follow back
+                        </Button>
+                      )}
+                    </div>
+                  );
+                })
+              ) : (
+                <Empty>
+                  <EmptyHeader>
+                    <EmptyMedia variant="icon">
+                      <IconUser />
+                    </EmptyMedia>
+                    <EmptyTitle>No followers yet</EmptyTitle>
+                    <EmptyDescription>People who follow you show up here.</EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
+              )}
             </CardContent>
           </Card>
         </TabsContent>

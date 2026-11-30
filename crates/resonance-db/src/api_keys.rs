@@ -98,7 +98,8 @@ pub fn user_for_api_key(conn: &Connection, key: &str) -> Result<(String, String)
         .query_row(
             "SELECT k.id, k.user_id, k.scopes FROM api_keys k
              JOIN users u ON u.id = k.user_id
-             WHERE k.key_hash = ?1 AND k.revoked_at IS NULL AND u.suspended_at IS NULL",
+             WHERE k.key_hash = ?1 AND k.revoked_at IS NULL AND u.suspended_at IS NULL
+               AND u.approved_at IS NOT NULL",
             params![auth::token_hash(key)],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )

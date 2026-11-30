@@ -8,6 +8,7 @@ pub mod listens;
 pub mod oauth;
 pub mod recommendations;
 pub mod schema;
+pub mod settings;
 pub mod social;
 pub mod stats;
 pub mod users;
@@ -42,15 +43,56 @@ pub fn open(path: &str) -> Result<Connection, DbError> {
 fn migrate(conn: &Connection) -> Result<(), DbError> {
     add_column_if_missing(conn, "users", "avatar", "TEXT")?;
     add_column_if_missing(conn, "users", "suspended_at", "INTEGER")?;
+    if add_column_if_missing(conn, "users", "approved_at", "INTEGER")? {
+        // Accounts created before approval existed are grandfathered in.
+        // This runs exactly once (when the column is created), so later
+        // pending signups (approved_at NULL) are never auto-approved.
+        conn.execute_batch(
+            "UPDATE users SET approved_at = created_at WHERE approved_at IS NULL",
+        )?;
+    }
+    add_column_if_missing(conn, "users", "appearance_font", "TEXT NOT NULL DEFAULT ''")?;
+    add_column_if_missing(
+        conn,
+        "users",
+        "appearance_font_provider",
+        "TEXT NOT NULL DEFAULT 'coollabs'",
+    )?;
+    add_column_if_missing(conn, "users", "appearance_background_url", "TEXT")?;
+    add_column_if_missing(
+        conn,
+        "users",
+        "appearance_background_kind",
+        "TEXT NOT NULL DEFAULT 'image'",
+    )?;
+    add_column_if_missing(
+        conn,
+        "users",
+        "appearance_background_dim",
+        "INTEGER NOT NULL DEFAULT 60",
+    )?;
+    add_column_if_missing(
+        conn,
+        "users",
+        "appearance_card_transparency",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    add_column_if_missing(
+        conn,
+        "users",
+        "appearance_align",
+        "TEXT NOT NULL DEFAULT 'center'",
+    )?;
     Ok(())
 }
 
+/// Adds the column when missing; returns true when it was created.
 fn add_column_if_missing(
     conn: &Connection,
     table: &str,
     column: &str,
     ty: &str,
-) -> Result<(), DbError> {
+) -> Result<bool, DbError> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let exists = stmt
         .query_map([], |r| r.get::<_, String>(1))?
@@ -59,8 +101,9 @@ fn add_column_if_missing(
     drop(stmt);
     if !exists {
         conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"))?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]
