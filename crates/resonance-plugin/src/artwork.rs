@@ -158,7 +158,6 @@ async fn track_cover(artist: &str, track: &str, album: Option<&str>) -> (Option<
     // finally the headliner with the tag-stripped title.
     let primary = primary_artist(artist);
     let short = short_title(track);
-    let dz = Deezer;
     let mut queries = vec![
         (artist.to_string(), track.to_string()),
         (primary.clone(), track.to_string()),
@@ -166,35 +165,59 @@ async fn track_cover(artist: &str, track: &str, album: Option<&str>) -> (Option<
     if short != track {
         queries.push((primary.clone(), short.clone()));
     }
+    // Providers index halfwidth forms: fullwidth CJK queries miss, so try
+    // the folded variants too (dedup keeps the list short when identical).
+    let hw_artist = halfwidth(artist);
+    let hw_track = halfwidth(track);
+    let has_halfwidth_variant = hw_artist != artist || hw_track != track;
+    if has_halfwidth_variant {
+        queries.push((hw_artist.clone(), hw_track.clone()));
+    }
     queries.dedup();
-    for (who, what) in queries {
-        if let Ok(hits) = dz
-            .search(&SearchQuery {
-                artist: who,
-                track: what,
-                album: album.map(|s| s.into()),
-                limit: 5,
-            })
-            .await
-        {
-            let hit = hits.into_iter().find(|c| same_artist(artist, &c.artist));
-            if let Some(c) = hit {
-                if let Some(url) = c.cover_url {
-                    return (
-                        Some(Artwork {
-                            url,
-                            source: "deezer".into(),
-                            attribution: c.attribution,
-                        }),
-                        false,
-                    );
-                }
+    // Variants fan out concurrently; priority order is restored afterwards
+    // so the first-listed formulation still wins.
+    let mut dz_set = tokio::task::JoinSet::new();
+    for (i, (who, what)) in queries.into_iter().enumerate() {
+        let album = album.map(|s| s.to_string());
+        dz_set.spawn(async move {
+            let hits = Deezer
+                .search(&SearchQuery {
+                    artist: who,
+                    track: what,
+                    album,
+                    limit: 5,
+                })
+                .await
+                .unwrap_or_default();
+            (i, hits)
+        });
+    }
+    let mut dz_results = Vec::new();
+    while let Some(joined) = dz_set.join_next().await {
+        if let Ok(result) = joined {
+            dz_results.push(result);
+        }
+    }
+    dz_results.sort_by_key(|(i, _)| *i);
+    for (_, hits) in dz_results {
+        let hit = hits.into_iter().find(|c| same_artist(artist, &c.artist));
+        if let Some(c) = hit {
+            if let Some(url) = c.cover_url {
+                return (
+                    Some(Artwork {
+                        url,
+                        source: "deezer".into(),
+                        attribution: c.attribution,
+                    }),
+                    false,
+                );
             }
         }
     }
     // iTunes search is fuzzy: full credit first, then progressively
-    // shorter title/headliner combinations. The artist-match guard below
-    // still rejects wrong-artist hits, so extra attempts only add recall.
+    // shorter title/headliner combinations (plus halfwidth variants for
+    // CJK). The artist-match guard below still rejects wrong-artist hits,
+    // so extra attempts only add recall.
     let mut attempts = vec![(artist.to_string(), track.to_string())];
     if short != track {
         attempts.push((artist.to_string(), short.clone()));
@@ -205,33 +228,48 @@ async fn track_cover(artist: &str, track: &str, album: Option<&str>) -> (Option<
             attempts.push((primary, short.clone()));
         }
     }
+    if has_halfwidth_variant {
+        attempts.push((hw_artist, hw_track));
+    }
     attempts.dedup();
-    let it = Itunes;
-    for (who, attempt) in attempts {
-        if let Ok(hits) = it
-            .search(&SearchQuery {
-                artist: who,
-                track: attempt,
-                album: album.map(|s| s.into()),
-                limit: 5,
-            })
-            .await
-        {
-            // Same artist-match rule as the Deezer branch: a cover from the
-            // wrong artist is worse than no cover (iTunes search is fuzzy and
-            // the first hit is often unrelated, e.g. "Ride Silver" -> Morcheeba).
-            let hit = hits.into_iter().find(|c| same_artist(artist, &c.artist));
-            if let Some(c) = hit {
-                if let Some(url) = c.cover_url {
-                    return (
-                        Some(Artwork {
-                            url: url.replace("100x100", "600x600"),
-                            source: "itunes".into(),
-                            attribution: None,
-                        }),
-                        false,
-                    );
-                }
+    let mut it_set = tokio::task::JoinSet::new();
+    for (i, (who, attempt)) in attempts.into_iter().enumerate() {
+        let album = album.map(|s| s.to_string());
+        it_set.spawn(async move {
+            let hits = Itunes
+                .search(&SearchQuery {
+                    artist: who,
+                    track: attempt,
+                    album,
+                    limit: 5,
+                })
+                .await
+                .unwrap_or_default();
+            (i, hits)
+        });
+    }
+    let mut it_results = Vec::new();
+    while let Some(joined) = it_set.join_next().await {
+        if let Ok(result) = joined {
+            it_results.push(result);
+        }
+    }
+    it_results.sort_by_key(|(i, _)| *i);
+    for (_, hits) in it_results {
+        // Same artist-match rule as the Deezer branch: a cover from the
+        // wrong artist is worse than no cover (iTunes search is fuzzy and
+        // the first hit is often unrelated, e.g. "Ride Silver" -> Morcheeba).
+        let hit = hits.into_iter().find(|c| same_artist(artist, &c.artist));
+        if let Some(c) = hit {
+            if let Some(url) = c.cover_url {
+                return (
+                    Some(Artwork {
+                        url: url.replace("100x100", "600x600"),
+                        source: "itunes".into(),
+                        attribution: None,
+                    }),
+                    false,
+                );
             }
         }
     }
@@ -285,25 +323,46 @@ fn norm(s: &str) -> String {
         .collect()
 }
 
+/// Canonical credit for comparison: diacritics folded, collaboration
+/// separators unified ("milet×MAN WITH A MISSION" and iTunes' romaji-plus-
+/// "&" credit "milet & MAN WITH A MISSION" compare equal), spacing around
+/// the separators normalized.
+fn credit_key(credit: &str) -> String {
+    norm(credit)
+        .replace(&['×', '✕', '✖', '＆', '、'][..], "&")
+        .replace(" x ", " & ")
+        .split('&')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" & ")
+}
+
 /// Same-artist check with normalization: a cover from the wrong artist is
-/// worse than no cover, but "Elley Duhé" and "elley duhe" are the same.
+/// worse than no cover, but "Elley Duhé" and "elley duhe" are the same —
+/// and so are "milet×MAN WITH A MISSION" and "milet & MAN WITH A MISSION".
 fn same_artist(credit: &str, candidate: &str) -> bool {
-    let a = norm(credit);
-    let b = norm(candidate);
+    let a = credit_key(credit);
+    let b = credit_key(candidate);
     b.contains(&*a) || a.contains(&*b)
 }
 
 /// First/primary artist of a multi-artist credit ("A, B & C" -> "A").
 /// Providers match the headliner far better than the full credit string.
+/// Handles CJK credits too: ×/✕/✖ and 、 separate collaborators in
+/// Japanese credits ("milet×MAN WITH A MISSION" -> "milet"), and ＆ is
+/// the fullwidth ampersand.
 fn primary_artist(artist: &str) -> String {
     let lower = artist.to_lowercase();
     let mut cut = artist.len();
-    for sep in [",", "&", "/", ";"] {
+    for sep in [
+        ",", "&", "/", ";", "×", "✕", "✖", "、", "＆",
+    ] {
         if let Some(i) = artist.find(sep) {
             cut = cut.min(i);
         }
     }
-    for word in [" feat", " ft ", " vs ", " with ", " pres"] {
+    for word in [" feat", " ft ", " vs ", " with ", " pres", " x "] {
         if let Some(i) = lower.find(word) {
             cut = cut.min(i);
         }
@@ -314,6 +373,23 @@ fn primary_artist(artist: &str) -> String {
     } else {
         head.to_string()
     }
+}
+
+/// Fold fullwidth ASCII (！-～, U+FF01–U+FF5E) to halfwidth and the
+/// ideographic space (U+3000) to a plain space. Providers index the
+/// halfwidth forms, so CJK queries with fullwidth characters miss.
+fn halfwidth(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c == '　' {
+                ' '
+            } else if ('！'..='～').contains(&c) {
+                char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// Strip a trailing " - ..." version tag ("Song - GTA Online Tape" ->
@@ -335,7 +411,8 @@ fn short_title(track: &str) -> String {
     strip_hyphen_suffix(&t).unwrap_or(t)
 }
 
-/// Strip one trailing " (...)" or " [...]" suffix, if present.
+/// Strip one trailing " (...)", " [...]", or "【...】" suffix, if present.
+/// The lenticular brackets carry Japanese edition tags ("【初回限定盤】").
 /// Returns None when there is nothing to strip.
 fn strip_trailing_suffix(track: &str) -> Option<String> {
     let t = track.trim_end();
@@ -343,6 +420,8 @@ fn strip_trailing_suffix(track: &str) -> Option<String> {
         '('
     } else if t.ends_with(']') {
         '['
+    } else if t.ends_with('】') {
+        '【'
     } else {
         return None;
     };
@@ -404,9 +483,11 @@ async fn album_cover(artist: &str, album: &str) -> (Option<Artwork>, bool) {
         })
     };
     let artist_hit = |r: &AlbumHit| {
-        r.artist
-            .as_deref()
-            .is_some_and(|a| a.to_lowercase().contains(&al) || al.contains(&a.to_lowercase()))
+        r.artist.as_deref().is_some_and(|a| {
+            let candidate = credit_key(a);
+            let want = credit_key(&al);
+            candidate.contains(&want) || want.contains(&candidate)
+        })
     };
     let scoped = format!(
         "https://itunes.apple.com/search?term={}&entity=album&attribute=artistTerm&limit=25",
@@ -423,15 +504,18 @@ async fn album_cover(artist: &str, album: &str) -> (Option<Artwork>, bool) {
                 attribution: None,
             })
     };
-    if let Some(body) = fetch(&scoped).await {
+    // Scoped and generic searches fan out together; the scoped artist
+    // list wins ties because generic search ranks short titles badly.
+    let term = urlencode(format!("{artist} {album}"));
+    let url = format!("https://itunes.apple.com/search?term={term}&entity=album&limit=5");
+    let (scoped_body, generic_body) = tokio::join!(fetch(&scoped), fetch(&url));
+    if let Some(body) = scoped_body {
         if let Some(art) = itunes_hit(&body) {
             return (Some(art), false);
         }
     }
     // Fallback: generic search, artist match required.
-    let term = urlencode(format!("{artist} {album}"));
-    let url = format!("https://itunes.apple.com/search?term={term}&entity=album&limit=5");
-    if let Some(body) = fetch(&url).await {
+    if let Some(body) = generic_body {
         if let Some(art) = itunes_hit(&body) {
             return (Some(art), false);
         }
@@ -898,11 +982,14 @@ async fn innertube_cover(artist: &str, title: &str) -> Option<Artwork> {
 /// Used only alongside an exact title match, so one shared member is
 /// strong identity evidence, not a loose guess.
 fn credit_members(credit: &str) -> Vec<String> {
-    credit
+    // Same separator folding as credit_key so CJK collabs split too.
+    let folded = norm(credit)
+        .replace(&['×', '✕', '✖', '＆', '、'][..], "&")
+        .replace(" x ", " & ");
+    folded
         .split([',', '&', '/', ';'])
-        .map(|m| m.trim())
-        .filter(|m| norm(m).len() >= 3)
-        .map(norm)
+        .map(|m| m.trim().to_string())
+        .filter(|m| m.len() >= 3)
         .collect()
 }
 
@@ -1048,7 +1135,13 @@ mod artwork_tests {
             "The Independeners"
         );
         assert_eq!(primary_artist("milet & MAN WITH A MISSION"), "milet");
+        assert_eq!(primary_artist("milet×MAN WITH A MISSION"), "milet");
+        assert_eq!(primary_artist("milet✕MAN WITH A MISSION"), "milet");
+        assert_eq!(primary_artist("A、B"), "A");
+        assert_eq!(primary_artist("A＆B"), "A");
+        assert_eq!(primary_artist("Artist X Someone"), "Artist");
         assert_eq!(primary_artist("Ride"), "Ride");
+        assert_eq!(primary_artist("X Ambassadors"), "X Ambassadors");
         assert_eq!(primary_artist("Artist feat. Someone"), "Artist");
     }
 
@@ -1060,7 +1153,16 @@ mod artwork_tests {
             "MIDDLE OF THE NIGHT"
         );
         assert_eq!(short_title("REACH OUT (From \"eFootball\")"), "REACH OUT");
+        assert_eq!(short_title("コイコガレ【初回限定盤】"), "コイコガレ");
         assert_eq!(short_title("Alison"), "Alison");
+    }
+
+    #[test]
+    fn halfwidth_folds_fullwidth_query_forms() {
+        use super::halfwidth;
+        assert_eq!(halfwidth("ｍｉｌｅｔ　コイコガレ！"), "milet コイコガレ!");
+        assert_eq!(halfwidth("Slowdive"), "Slowdive");
+        assert_eq!(halfwidth("コイコガレ"), "コイコガレ");
     }
 
     #[test]
@@ -1070,6 +1172,24 @@ mod artwork_tests {
         assert!(same_artist("Beyonce", "Beyoncé"));
         assert!(!same_artist("Ride", "Morcheeba"));
         assert!(!same_artist("Top Dawg Entertainment", "FLIXTERR"));
+    }
+
+    #[test]
+    fn artist_match_unifies_collab_separators() {
+        use super::same_artist;
+        assert!(same_artist(
+            "milet×MAN WITH A MISSION",
+            "milet & MAN WITH A MISSION"
+        ));
+        assert!(same_artist(
+            "milet & MAN WITH A MISSION",
+            "milet×MAN WITH A MISSION"
+        ));
+        assert!(!same_artist(
+            "milet×MAN",
+            "MAN WITH A MISSION & Someone Else"
+        ));
+        assert!(same_artist("A、B", "A & B"));
     }
 
     #[test]

@@ -204,7 +204,10 @@ impl MetadataProvider for ReccoBeats {
     }
 
     async fn search(&self, query: &SearchQuery) -> Result<Vec<Candidate>, ProviderError> {
-        let term = format!("{} {}", query.artist, query.track);
+        // searchText matches against track titles, so an "artist + title"
+        // term goes quiet whenever the artist is not literally in the
+        // title. Query the title and let the resolver match the artist.
+        let term = query.track.clone();
         let url = format!(
             "https://api.reccobeats.com/v1/track/search?searchText={}&size={}",
             urlencoding(term),
