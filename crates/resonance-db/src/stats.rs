@@ -3,12 +3,12 @@
 //! `aggregate_daily` is maintained on every insert/delete and can be fully
 //! rebuilt from the listen log (`resonance admin rebuild-stats`). All
 //! aggregates are derived and rebuildable — the log stays the source of
-//! truth.
+//! truth. Days are computed in Rust (`day_of`) so no SQL date function is
+//! needed on either backend.
 
 use chrono::{TimeZone, Utc};
-use rusqlite::{params, Connection};
 
-use crate::DbError;
+use crate::{db::Db, DbError};
 
 fn day_of(ts: i64) -> String {
     Utc.timestamp_opt(ts, 0)
@@ -18,64 +18,158 @@ fn day_of(ts: i64) -> String {
 }
 
 /// Increment the daily cell for a fresh listen.
-pub fn record_play(
-    conn: &Connection,
+pub async fn record_play(
+    db: &Db,
     user_id: &str,
     listened_at: i64,
     artist: &str,
     track: &str,
 ) -> Result<(), DbError> {
-    conn.execute(
+    sqlx::query(
         "INSERT INTO aggregate_daily (user_id, day, artist, track, plays)
-         VALUES (?1,?2,?3,?4,1)
+         VALUES ($1, $2, $3, $4, 1)
          ON CONFLICT(user_id, day, artist, track) DO UPDATE SET plays = plays + 1",
-        params![user_id, day_of(listened_at), artist, track],
-    )?;
+    )
+    .bind(user_id)
+    .bind(day_of(listened_at))
+    .bind(artist)
+    .bind(track)
+    .execute(db.pool())
+    .await?;
+    Ok(())
+}
+
+pub async fn record_play_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    user_id: &str,
+    listened_at: i64,
+    artist: &str,
+    track: &str,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "INSERT INTO aggregate_daily (user_id, day, artist, track, plays)
+         VALUES ($1, $2, $3, $4, 1)
+         ON CONFLICT(user_id, day, artist, track) DO UPDATE SET plays = plays + 1",
+    )
+    .bind(user_id)
+    .bind(day_of(listened_at))
+    .bind(artist)
+    .bind(track)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
 /// Decrement the daily cell for a deleted listen.
-pub fn unrecord_play(
-    conn: &Connection,
+pub async fn unrecord_play(
+    db: &Db,
     user_id: &str,
     listened_at: i64,
     artist: &str,
     track: &str,
 ) -> Result<(), DbError> {
-    conn.execute(
+    let day = day_of(listened_at);
+    sqlx::query(
         "UPDATE aggregate_daily SET plays = plays - 1
-         WHERE user_id = ?1 AND day = ?2 AND artist = ?3 AND track = ?4",
-        params![user_id, day_of(listened_at), artist, track],
-    )?;
-    conn.execute(
-        "DELETE FROM aggregate_daily WHERE user_id = ?1 AND day = ?2 AND artist = ?3 AND track = ?4 AND plays <= 0",
-        params![user_id, day_of(listened_at), artist, track],
-    )?;
+         WHERE user_id = $1 AND day = $2 AND artist = $3 AND track = $4",
+    )
+    .bind(user_id)
+    .bind(&day)
+    .bind(artist)
+    .bind(track)
+    .execute(db.pool())
+    .await?;
+    sqlx::query(
+        "DELETE FROM aggregate_daily
+         WHERE user_id = $1 AND day = $2 AND artist = $3 AND track = $4 AND plays <= 0",
+    )
+    .bind(user_id)
+    .bind(&day)
+    .bind(artist)
+    .bind(track)
+    .execute(db.pool())
+    .await?;
+    Ok(())
+}
+
+pub async fn unrecord_play_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    user_id: &str,
+    listened_at: i64,
+    artist: &str,
+    track: &str,
+) -> Result<(), DbError> {
+    let day = day_of(listened_at);
+    sqlx::query(
+        "UPDATE aggregate_daily SET plays = plays - 1
+         WHERE user_id = $1 AND day = $2 AND artist = $3 AND track = $4",
+    )
+    .bind(user_id)
+    .bind(&day)
+    .bind(artist)
+    .bind(track)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM aggregate_daily
+         WHERE user_id = $1 AND day = $2 AND artist = $3 AND track = $4 AND plays <= 0",
+    )
+    .bind(user_id)
+    .bind(&day)
+    .bind(artist)
+    .bind(track)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
 /// Targeted recompute for one user (late imports, re-resolution, merges).
-pub fn rebuild_user(conn: &Connection, user_id: &str) -> Result<i64, DbError> {
-    conn.execute("DELETE FROM aggregate_daily WHERE user_id = ?1", params![user_id])?;
-    let n = conn.execute(
-        "INSERT INTO aggregate_daily (user_id, day, artist, track, plays)
-         SELECT user_id, date(listened_at, 'unixepoch'), raw_artist, raw_track, COUNT(*)
-         FROM listens WHERE user_id = ?1
-         GROUP BY user_id, date(listened_at, 'unixepoch'), raw_artist, raw_track",
-        params![user_id],
-    )?;
-    Ok(n as i64)
+/// Days come from Rust (`day_of`) instead of `date(…, 'unixepoch')`.
+pub async fn rebuild_user(db: &Db, user_id: &str) -> Result<i64, DbError> {
+    let rows: Vec<(i64, String, String)> =
+        sqlx::query_as("SELECT listened_at, raw_artist, raw_track FROM listens WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_all(db.pool())
+            .await?;
+    let mut tx = db.pool().begin().await?;
+    sqlx::query("DELETE FROM aggregate_daily WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    // Aggregate in Rust: one grouped pass, then batch the cell writes.
+    let mut cells: std::collections::BTreeMap<(String, String, String), i64> =
+        std::collections::BTreeMap::new();
+    for (listened_at, artist, track) in rows {
+        *cells
+            .entry((day_of(listened_at), artist, track))
+            .or_insert(0) += 1;
+    }
+    let n = cells.len() as i64;
+    for ((day, artist, track), plays) in cells {
+        sqlx::query(
+            "INSERT INTO aggregate_daily (user_id, day, artist, track, plays)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(user_id)
+        .bind(day)
+        .bind(artist)
+        .bind(track)
+        .bind(plays)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(n)
 }
 
 /// Streak: consecutive UTC days with ≥1 play, ending at the latest play day.
-pub fn streak_days(conn: &Connection, user_id: &str) -> Result<i64, DbError> {
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT day FROM aggregate_daily WHERE user_id = ?1 ORDER BY day DESC",
-    )?;
-    let mut days: Vec<String> = Vec::new();
-    for row in stmt.query_map(params![user_id], |r| r.get::<_, String>(0))? {
-        days.push(row?);
-    }
+pub async fn streak_days(db: &Db, user_id: &str) -> Result<i64, DbError> {
+    let days: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT day FROM aggregate_daily WHERE user_id = $1 ORDER BY day DESC",
+    )
+    .bind(user_id)
+    .fetch_all(db.pool())
+    .await?;
     let mut streak = 0i64;
     let mut expect: Option<chrono::NaiveDate> = None;
     for day in &days {
@@ -100,11 +194,24 @@ pub fn streak_days(conn: &Connection, user_id: &str) -> Result<i64, DbError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{listens, open, users};
+    use crate::{db::Db, listens, schema, users};
 
-    fn seed(conn: &Connection) -> String {
-        let uid = users::create_user(conn, "s", "S", "pw123456", "user").unwrap().id;
-        for (ts, track) in [(1_700_000_000, "A"), (1_700_000_060, "A"), (1_700_086_400, "B")] {
+    async fn test_db() -> Db {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        schema::setup_sqlite(&db).await.unwrap();
+        db
+    }
+
+    async fn seed(db: &Db) -> String {
+        let uid = users::create_user(db, "s", "S", "pw123456", "user")
+            .await
+            .unwrap()
+            .id;
+        for (ts, track) in [
+            (1_700_000_000, "A"),
+            (1_700_000_060, "A"),
+            (1_700_086_400, "B"),
+        ] {
             let ins = listens::ListenInsert {
                 user_id: uid.clone(),
                 listened_at: ts,
@@ -118,25 +225,25 @@ mod tests {
                 additional: "{}".into(),
                 visibility: 0,
             };
-            let _ = listens::insert_listen(conn, &ins);
+            let _ = listens::insert_listen(db, &ins).await;
         }
         uid
     }
 
-    #[test]
-    fn rebuild_matches_incremental_state() {
-        let conn = open(":memory:").unwrap();
-        let uid = seed(&conn);
-        let n = rebuild_user(&conn, &uid).unwrap();
+    #[tokio::test]
+    async fn rebuild_matches_incremental_state() {
+        let db = test_db().await;
+        let uid = seed(&db).await;
+        let n = rebuild_user(&db, &uid).await.unwrap();
         assert_eq!(n, 2, "two distinct day/track cells");
-        let cells: i64 = conn
-            .query_row(
-                "SELECT SUM(plays) FROM aggregate_daily WHERE user_id = ?1",
-                params![uid],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let cells: i64 = sqlx::query_scalar(
+            "SELECT CAST(SUM(plays) AS BIGINT) FROM aggregate_daily WHERE user_id = $1",
+        )
+        .bind(&uid)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
         assert_eq!(cells, 3);
-        assert!(streak_days(&conn, &uid).unwrap() >= 1);
+        assert!(streak_days(&db, &uid).await.unwrap() >= 1);
     }
 }

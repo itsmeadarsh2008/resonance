@@ -6,10 +6,9 @@
 
 use chrono::Utc;
 use resonance_core::auth;
-use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
-use crate::DbError;
+use crate::{db::Db, DbError};
 
 pub struct ApiKeyRow {
     pub id: String,
@@ -26,13 +25,13 @@ fn now() -> i64 {
 
 /// Mint a key for `user_id`. Returns the plaintext key (shown once) and the
 /// stored row metadata.
-pub fn mint_api_key(
-    conn: &Connection,
+pub async fn mint_api_key(
+    db: &Db,
     user_id: &str,
     label: &str,
     scopes: &str,
 ) -> Result<(String, ApiKeyRow), DbError> {
-    if !crate::users::is_active_user(conn, user_id)? {
+    if !crate::users::is_active_user(db, user_id).await? {
         return Err(DbError::NotFound);
     }
     let id = Uuid::now_v7().to_string();
@@ -40,19 +39,19 @@ pub fn mint_api_key(
     // `rk_` + 8 characters is enough to recognize a key in the UI.
     let prefix: String = key.chars().take(11).collect();
     let created_at = now();
-    conn.execute(
+    sqlx::query(
         "INSERT INTO api_keys (id, user_id, label, prefix, key_hash, scopes, created_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![
-            id,
-            user_id,
-            label,
-            prefix,
-            auth::token_hash(&key),
-            scopes,
-            created_at
-        ],
-    )?;
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(&id)
+    .bind(user_id)
+    .bind(label)
+    .bind(&prefix)
+    .bind(auth::token_hash(&key))
+    .bind(scopes)
+    .bind(created_at)
+    .execute(db.pool())
+    .await?;
     Ok((
         key,
         ApiKeyRow {
@@ -66,82 +65,100 @@ pub fn mint_api_key(
     ))
 }
 
-pub fn list_api_keys(conn: &Connection, user_id: &str) -> Result<Vec<ApiKeyRow>, DbError> {
-    let mut stmt = conn.prepare(
+pub async fn list_api_keys(db: &Db, user_id: &str) -> Result<Vec<ApiKeyRow>, DbError> {
+    let rows: Vec<(String, String, String, String, i64, Option<i64>)> = sqlx::query_as(
         "SELECT id, label, prefix, scopes, created_at, last_used_at FROM api_keys
-         WHERE user_id = ?1 AND revoked_at IS NULL ORDER BY created_at DESC",
-    )?;
-    let rows = stmt.query_map(params![user_id], |r| {
-        Ok(ApiKeyRow {
-            id: r.get(0)?,
-            label: r.get(1)?,
-            prefix: r.get(2)?,
-            scopes: r.get(3)?,
-            created_at: r.get(4)?,
-            last_used_at: r.get(5)?,
-        })
-    })?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+         WHERE user_id = $1 AND revoked_at IS NULL ORDER BY created_at DESC",
+    )
+    .bind(user_id)
+    .fetch_all(db.pool())
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, label, prefix, scopes, created_at, last_used_at)| ApiKeyRow {
+                id,
+                label,
+                prefix,
+                scopes,
+                created_at,
+                last_used_at,
+            },
+        )
+        .collect())
 }
 
-pub fn revoke_api_key(conn: &Connection, user_id: &str, id: &str) -> Result<bool, DbError> {
-    Ok(conn.execute(
-        "UPDATE api_keys SET revoked_at = ?1
-         WHERE user_id = ?2 AND id = ?3 AND revoked_at IS NULL",
-        params![now(), user_id, id],
-    )? > 0)
+pub async fn revoke_api_key(db: &Db, user_id: &str, id: &str) -> Result<bool, DbError> {
+    let n = sqlx::query(
+        "UPDATE api_keys SET revoked_at = $1
+         WHERE user_id = $2 AND id = $3 AND revoked_at IS NULL",
+    )
+    .bind(now())
+    .bind(user_id)
+    .bind(id)
+    .execute(db.pool())
+    .await?
+    .rows_affected();
+    Ok(n > 0)
 }
 
 /// Resolve a plaintext key to `(user_id, scopes)` and record its use.
-pub fn user_for_api_key(conn: &Connection, key: &str) -> Result<(String, String), DbError> {
-    let row: Option<(String, String, String)> = conn
-        .query_row(
-            "SELECT k.id, k.user_id, k.scopes FROM api_keys k
-             JOIN users u ON u.id = k.user_id
-             WHERE k.key_hash = ?1 AND k.revoked_at IS NULL AND u.suspended_at IS NULL
-               AND u.approved_at IS NOT NULL",
-            params![auth::token_hash(key)],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
+pub async fn user_for_api_key(db: &Db, key: &str) -> Result<(String, String), DbError> {
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT k.id, k.user_id, k.scopes FROM api_keys k
+         JOIN users u ON u.id = k.user_id
+         WHERE k.key_hash = $1 AND k.revoked_at IS NULL AND u.suspended_at IS NULL
+           AND u.approved_at IS NOT NULL",
+    )
+    .bind(auth::token_hash(key))
+    .fetch_optional(db.pool())
+    .await?;
     let (id, user_id, scopes) = row.ok_or(DbError::NotFound)?;
-    conn.execute(
-        "UPDATE api_keys SET last_used_at = ?1 WHERE id = ?2",
-        params![now(), id],
-    )?;
+    sqlx::query("UPDATE api_keys SET last_used_at = $1 WHERE id = $2")
+        .bind(now())
+        .bind(&id)
+        .execute(db.pool())
+        .await?;
     Ok((user_id, scopes))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::open;
-    use crate::users::create_user;
+    use crate::{db::Db, schema, users::create_user};
 
-    #[test]
-    fn mint_list_resolve_revoke() {
-        let conn = open(":memory:").unwrap();
-        let user = create_user(&conn, "keyring", "Keyring", "password1", "user").unwrap();
-        let (key, row) = mint_api_key(&conn, &user.id, "laptop", "read").unwrap();
+    async fn test_db() -> Db {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        schema::setup_sqlite(&db).await.unwrap();
+        db
+    }
+
+    #[tokio::test]
+    async fn mint_list_resolve_revoke() {
+        let db = test_db().await;
+        let user = create_user(&db, "keyring", "Keyring", "password1", "user")
+            .await
+            .unwrap();
+        let (key, row) = mint_api_key(&db, &user.id, "laptop", "read").await.unwrap();
         assert!(key.starts_with("rk_"));
         assert_eq!(row.label, "laptop");
         assert_eq!(row.scopes, "read");
 
-        let listed = list_api_keys(&conn, &user.id).unwrap();
+        let listed = list_api_keys(&db, &user.id).await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, row.id);
         assert_eq!(listed[0].last_used_at, None);
 
-        let (uid, scopes) = user_for_api_key(&conn, &key).unwrap();
+        let (uid, scopes) = user_for_api_key(&db, &key).await.unwrap();
         assert_eq!(uid, user.id);
         assert_eq!(scopes, "read");
-        assert!(user_for_api_key(&conn, "rk_wrong").is_err());
-        assert!(list_api_keys(&conn, &user.id).unwrap()[0]
+        assert!(user_for_api_key(&db, "rk_wrong").await.is_err());
+        assert!(list_api_keys(&db, &user.id).await.unwrap()[0]
             .last_used_at
             .is_some());
 
-        assert!(revoke_api_key(&conn, &user.id, &row.id).unwrap());
-        assert!(user_for_api_key(&conn, &key).is_err());
-        assert!(list_api_keys(&conn, &user.id).unwrap().is_empty());
+        assert!(revoke_api_key(&db, &user.id, &row.id).await.unwrap());
+        assert!(user_for_api_key(&db, &key).await.is_err());
+        assert!(list_api_keys(&db, &user.id).await.unwrap().is_empty());
     }
 }
