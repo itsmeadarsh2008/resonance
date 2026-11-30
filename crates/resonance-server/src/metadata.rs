@@ -17,7 +17,7 @@ use axum::{
 };
 use resonance_plugin::{
     declarative::DeclarativeProvider,
-    providers_gated::{AppleMusic, CatalogCreds, Qobuz, Tidal},
+    providers_gated::{CatalogCreds, Tidal},
     providers_musicbrainz::MusicBrainz,
     providers_public::{Deezer, Itunes, ReccoBeats},
     resolver, MetadataProvider,
@@ -35,8 +35,8 @@ async fn is_admin(state: &AppState, user_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-const DEFAULT_PROVIDER_ORDER: [&str; 7] =
-    ["musicbrainz", "tidal", "qobuz", "apple", "itunes", "deezer", "reccobeats"];
+const DEFAULT_PROVIDER_ORDER: [&str; 5] =
+    ["musicbrainz", "tidal", "itunes", "deezer", "reccobeats"];
 const PUBLIC_PROVIDER_IDS: [&str; 4] = ["musicbrainz", "itunes", "deezer", "reccobeats"];
 const PRIORITY_PLUGIN_ID: &str = "dev.resonance.metadata.priority";
 const CUSTOM_PLUGIN_PREFIX: &str = "dev.resonance.metadata.custom.";
@@ -169,8 +169,6 @@ async fn provider_configured(db: &resonance_db::db::Db, id: &str) -> bool {
     };
     match id {
         "tidal" => credentials.tidal_configured(),
-        "qobuz" => credentials.api_token.is_some(),
-        "apple" => credentials.api_token.is_some(),
         _ => true,
     }
 }
@@ -281,26 +279,6 @@ async fn provider_by_id(db: &resonance_db::db::Db, id: &str) -> Option<Box<dyn M
             creds
                 .tidal_configured()
                 .then(|| Box::new(Tidal { creds: Some(creds) }) as Box<dyn MetadataProvider>)
-        }
-        "qobuz" => {
-            let creds = read_plugin_row(db, &builtin_plugin_id(id))
-                .await
-                .and_then(|(_, value)| serde_json::from_value::<CatalogCreds>(value).ok())?;
-            creds
-                .api_token
-                .is_some()
-                .then(|| Box::new(Qobuz { creds: Some(creds) }) as Box<dyn MetadataProvider>)
-        }
-        "apple" => {
-            let creds = read_plugin_row(db, &builtin_plugin_id(id))
-                .await
-                .and_then(|(_, value)| serde_json::from_value::<CatalogCreds>(value).ok())?;
-            creds.api_token.is_some().then(|| {
-                Box::new(AppleMusic {
-                    creds: Some(creds),
-                    storefront: "us".to_string(),
-                }) as Box<dyn MetadataProvider>
-            })
         }
         "itunes" => Some(Box::new(Itunes)),
         "deezer" => Some(Box::new(Deezer)),

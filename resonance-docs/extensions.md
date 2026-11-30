@@ -67,8 +67,7 @@ The native API exposes:
 
 All write endpoints require an administrator account. Public built-in providers
 (`musicbrainz`, `itunes`, `deezer`, `reccobeats`) are enabled by default;
-gated providers (`tidal`, `qobuz`, `apple`) stay disabled until credentials
-are configured. ReccoBeats needs no key and returns ISRCs plus Spotify IDs
+the gated `tidal` provider stays disabled until credentials are configured. ReccoBeats needs no key and returns ISRCs plus Spotify IDs
 (no album or cover art), so it serves as a low-priority fallback whose
 matches the resolver merges with richer providers.
 Disabling a provider removes it from the resolution chain without deleting its

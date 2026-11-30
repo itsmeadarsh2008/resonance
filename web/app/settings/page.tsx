@@ -74,14 +74,12 @@ const DELETION_OPTIONS: { id: DeletionCategory; label: string; detail: string }[
 const PROVIDER_LABELS: Record<string, string> = {
   musicbrainz: "MusicBrainz",
   tidal: "TIDAL",
-  qobuz: "Qobuz",
-  apple: "Apple Music",
   itunes: "iTunes",
   deezer: "Deezer",
   reccobeats: "ReccoBeats",
 };
 
-const DEFAULT_PROVIDER_ORDER = ["musicbrainz", "tidal", "qobuz", "apple", "itunes", "deezer", "reccobeats"];
+const DEFAULT_PROVIDER_ORDER = ["musicbrainz", "tidal", "itunes", "deezer", "reccobeats"];
 
 export default function SettingsPage() {
   const { session, updateSession, logout } = useAuth();
