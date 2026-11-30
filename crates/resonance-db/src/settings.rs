@@ -3,9 +3,7 @@
 //! admin can change them at runtime; the `--registration-open` CLI flag only
 //! seeds the initial value on first startup.
 
-use rusqlite::{params, Connection, OptionalExtension};
-
-use crate::DbError;
+use crate::{db::Db, DbError};
 
 const KEY_REGISTRATION_OPEN: &str = "registration_open";
 const KEY_MAX_USERS: &str = "max_users";
@@ -19,16 +17,13 @@ pub struct InstanceSettings {
     pub user_count: i64,
 }
 
-fn get_raw(conn: &Connection, key: &str) -> Result<Option<String>, DbError> {
-    Ok(conn
-        .query_row(
-            "SELECT value FROM instance_settings WHERE key = ?1",
-            params![key],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(DbError::from)?
-        .flatten())
+async fn get_raw(db: &Db, key: &str) -> Result<Option<String>, DbError> {
+    sqlx::query_scalar::<_, Option<String>>("SELECT value FROM instance_settings WHERE key = $1")
+        .bind(key)
+        .fetch_optional(db.pool())
+        .await
+        .map(|row| row.flatten())
+        .map_err(DbError::Sqlx)
 }
 
 fn parse_bool(raw: Option<String>, default: bool) -> bool {
@@ -44,58 +39,71 @@ fn parse_cap(raw: Option<String>) -> Option<i64> {
     (value >= 1).then_some(value)
 }
 
-/// Seed defaults on first startup. `INSERT OR IGNORE` keeps panel edits: the
-/// CLI flag only wins when the row does not exist yet.
-pub fn seed_defaults(conn: &Connection, registration_open: bool) -> Result<(), DbError> {
-    conn.execute(
-        "INSERT OR IGNORE INTO instance_settings (key, value) VALUES (?1, ?2)",
-        params![KEY_REGISTRATION_OPEN, if registration_open { "1" } else { "0" }],
-    )?;
-    conn.execute(
-        "INSERT OR IGNORE INTO instance_settings (key, value) VALUES (?1, '0')",
-        params![KEY_MAX_USERS],
-    )?;
-    conn.execute(
-        "INSERT OR IGNORE INTO instance_settings (key, value) VALUES (?1, '0')",
-        params![KEY_REQUIRE_APPROVAL],
-    )?;
+/// Seed defaults on first startup. `INSERT … ON CONFLICT DO NOTHING` keeps
+/// panel edits: the CLI flag only wins when the row does not exist yet.
+pub async fn seed_defaults(db: &Db, registration_open: bool) -> Result<(), DbError> {
+    let open = if registration_open { "1" } else { "0" };
+    for (key, value) in [
+        (KEY_REGISTRATION_OPEN, open),
+        (KEY_MAX_USERS, "0"),
+        (KEY_REQUIRE_APPROVAL, "0"),
+    ] {
+        sqlx::query(
+            "INSERT INTO instance_settings (key, value) VALUES ($1, $2)
+             ON CONFLICT(key) DO NOTHING",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(db.pool())
+        .await
+        .map_err(DbError::Sqlx)?;
+    }
     Ok(())
 }
 
-pub fn user_count(conn: &Connection) -> Result<i64, DbError> {
-    Ok(conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?)
+pub async fn user_count(db: &Db) -> Result<i64, DbError> {
+    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users")
+        .fetch_one(db.pool())
+        .await
+        .map_err(DbError::Sqlx)
 }
 
 /// Read the full runtime settings snapshot.
-pub fn get_all(conn: &Connection) -> Result<InstanceSettings, DbError> {
+pub async fn get_all(db: &Db) -> Result<InstanceSettings, DbError> {
     Ok(InstanceSettings {
-        registration_open: parse_bool(get_raw(conn, KEY_REGISTRATION_OPEN)?, true),
-        max_users: parse_cap(get_raw(conn, KEY_MAX_USERS)?),
-        require_approval: parse_bool(get_raw(conn, KEY_REQUIRE_APPROVAL)?, false),
-        user_count: user_count(conn)?,
+        registration_open: parse_bool(get_raw(db, KEY_REGISTRATION_OPEN).await?, true),
+        max_users: parse_cap(get_raw(db, KEY_MAX_USERS).await?),
+        require_approval: parse_bool(get_raw(db, KEY_REQUIRE_APPROVAL).await?, false),
+        user_count: user_count(db).await?,
     })
 }
 
 /// True when a new signup would exceed the configured user cap.
-pub fn cap_reached(conn: &Connection) -> Result<bool, DbError> {
-    let settings = get_all(conn)?;
-    Ok(settings.max_users.is_some_and(|max| settings.user_count >= max))
+pub async fn cap_reached(db: &Db) -> Result<bool, DbError> {
+    let settings = get_all(db).await?;
+    Ok(settings
+        .max_users
+        .is_some_and(|max| settings.user_count >= max))
 }
 
 /// Patch runtime settings. `None` keeps the current value; `Some(None)` on
 /// the cap lifts it (unlimited).
-pub fn update(
-    conn: &Connection,
+pub async fn update(
+    db: &Db,
     registration_open: Option<bool>,
     max_users: Option<Option<i64>>,
     require_approval: Option<bool>,
 ) -> Result<InstanceSettings, DbError> {
     if let Some(open) = registration_open {
-        conn.execute(
-            "INSERT INTO instance_settings (key, value) VALUES (?1, ?2)
+        sqlx::query(
+            "INSERT INTO instance_settings (key, value) VALUES ($1, $2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![KEY_REGISTRATION_OPEN, if open { "1" } else { "0" }],
-        )?;
+        )
+        .bind(KEY_REGISTRATION_OPEN)
+        .bind(if open { "1" } else { "0" })
+        .execute(db.pool())
+        .await
+        .map_err(DbError::Sqlx)?;
     }
     if let Some(cap) = max_users {
         match cap {
@@ -103,62 +111,79 @@ pub fn update(
                 return Err(DbError::Auth("user cap must be at least 1".into()));
             }
             Some(n) => {
-                conn.execute(
-                    "INSERT INTO instance_settings (key, value) VALUES (?1, ?2)
+                sqlx::query(
+                    "INSERT INTO instance_settings (key, value) VALUES ($1, $2)
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    params![KEY_MAX_USERS, n.to_string()],
-                )?;
+                )
+                .bind(KEY_MAX_USERS)
+                .bind(n.to_string())
+                .execute(db.pool())
+                .await
+                .map_err(DbError::Sqlx)?;
             }
             None => {
-                conn.execute(
-                    "INSERT INTO instance_settings (key, value) VALUES (?1, '0')
+                sqlx::query(
+                    "INSERT INTO instance_settings (key, value) VALUES ($1, '0')
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    params![KEY_MAX_USERS],
-                )?;
+                )
+                .bind(KEY_MAX_USERS)
+                .execute(db.pool())
+                .await
+                .map_err(DbError::Sqlx)?;
             }
         }
     }
     if let Some(approval) = require_approval {
-        conn.execute(
-            "INSERT INTO instance_settings (key, value) VALUES (?1, ?2)
+        sqlx::query(
+            "INSERT INTO instance_settings (key, value) VALUES ($1, $2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![KEY_REQUIRE_APPROVAL, if approval { "1" } else { "0" }],
-        )?;
+        )
+        .bind(KEY_REQUIRE_APPROVAL)
+        .bind(if approval { "1" } else { "0" })
+        .execute(db.pool())
+        .await
+        .map_err(DbError::Sqlx)?;
     }
-    get_all(conn)
+    get_all(db).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::open;
+    use crate::{db::Db, schema};
 
-    #[test]
-    fn defaults_seed_once_and_cli_flag_only_seeds() {
-        let conn = open(":memory:").unwrap();
-        seed_defaults(&conn, false).unwrap();
-        let settings = get_all(&conn).unwrap();
+    async fn test_db() -> Db {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        schema::setup_sqlite(&db).await.unwrap();
+        db
+    }
+
+    #[tokio::test]
+    async fn defaults_seed_once_and_cli_flag_only_seeds() {
+        let db = test_db().await;
+        seed_defaults(&db, false).await.unwrap();
+        let settings = get_all(&db).await.unwrap();
         assert!(!settings.registration_open);
         assert_eq!(settings.max_users, None);
         assert!(!settings.require_approval);
         // A later seed (e.g. restart with a different flag) must not clobber.
-        seed_defaults(&conn, true).unwrap();
-        assert!(!get_all(&conn).unwrap().registration_open);
+        seed_defaults(&db, true).await.unwrap();
+        assert!(!get_all(&db).await.unwrap().registration_open);
     }
 
-    #[test]
-    fn cap_round_trip_and_rejection() {
-        let conn = open(":memory:").unwrap();
-        seed_defaults(&conn, true).unwrap();
-        assert!(!cap_reached(&conn).unwrap());
-        update(&conn, None, Some(Some(2)), None).unwrap();
-        assert_eq!(get_all(&conn).unwrap().max_users, Some(2));
-        assert!(update(&conn, None, Some(Some(0)), None).is_err());
-        assert!(update(&conn, None, Some(Some(-3)), None).is_err());
-        update(&conn, None, Some(None), None).unwrap();
-        assert_eq!(get_all(&conn).unwrap().max_users, None);
-        update(&conn, Some(false), None, Some(true)).unwrap();
-        let settings = get_all(&conn).unwrap();
+    #[tokio::test]
+    async fn cap_round_trip_and_rejection() {
+        let db = test_db().await;
+        seed_defaults(&db, true).await.unwrap();
+        assert!(!cap_reached(&db).await.unwrap());
+        update(&db, None, Some(Some(2)), None).await.unwrap();
+        assert_eq!(get_all(&db).await.unwrap().max_users, Some(2));
+        assert!(update(&db, None, Some(Some(0)), None).await.is_err());
+        assert!(update(&db, None, Some(Some(-3)), None).await.is_err());
+        update(&db, None, Some(None), None).await.unwrap();
+        assert_eq!(get_all(&db).await.unwrap().max_users, None);
+        update(&db, Some(false), None, Some(true)).await.unwrap();
+        let settings = get_all(&db).await.unwrap();
         assert!(!settings.registration_open);
         assert!(settings.require_approval);
     }

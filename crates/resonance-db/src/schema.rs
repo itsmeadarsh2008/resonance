@@ -1,9 +1,10 @@
 //! Solo-profile schema (SPEC §5.2, §16).
 //!
-//! SQLite is the supported single-user profile; the SQL avoids
-//! Postgres-only constructs so the same statements run on Postgres in the
-//! Community/Public profiles. Monthly partitioning and ClickHouse (§5.3)
-//! apply to those profiles, not here.
+//! SQLite is the supported single-user profile. The Community/Public
+//! profiles use the versioned DDL under `migrations/postgres/`; both sides
+//! keep the same table and column names (migration plan §5).
+
+use crate::{db::Db, DbError};
 
 pub const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS users (
@@ -325,3 +326,77 @@ CREATE TABLE IF NOT EXISTS audit_log (
     created_at INTEGER NOT NULL
 );
 "#;
+
+/// Apply the Solo (SQLite) schema plus additive migrations for databases
+/// created by older releases. Idempotent: every step is safe to re-run.
+pub async fn setup_sqlite(db: &Db) -> Result<(), DbError> {
+    for stmt in SCHEMA_SQL.split(';') {
+        let stmt = stmt.trim();
+        if stmt.is_empty() {
+            continue;
+        }
+        // Audited: statements come from the hardcoded SCHEMA_SQL above.
+        sqlx::query(sqlx::AssertSqlSafe(stmt))
+            .execute(db.pool())
+            .await
+            .map_err(DbError::Sqlx)?;
+    }
+    // Columns added after the table was created: backfill pre-existing files.
+    const COLUMNS: &[(&str, &str)] = &[
+        ("avatar", "TEXT"),
+        ("suspended_at", "INTEGER"),
+        ("approved_at", "INTEGER"),
+        ("appearance_font", "TEXT NOT NULL DEFAULT ''"),
+        (
+            "appearance_font_provider",
+            "TEXT NOT NULL DEFAULT 'coollabs'",
+        ),
+        ("appearance_background_url", "TEXT"),
+        (
+            "appearance_background_kind",
+            "TEXT NOT NULL DEFAULT 'image'",
+        ),
+        ("appearance_background_dim", "INTEGER NOT NULL DEFAULT 60"),
+        ("appearance_card_transparency", "INTEGER NOT NULL DEFAULT 0"),
+        ("appearance_align", "TEXT NOT NULL DEFAULT 'center'"),
+    ];
+    for (column, ty) in COLUMNS {
+        if add_column_if_missing(db, "users", column, ty).await? && *column == "approved_at" {
+            // Accounts created before approval existed are grandfathered in.
+            // Runs exactly once (when the column is created), so later
+            // pending signups (approved_at NULL) are never auto-approved.
+            sqlx::query("UPDATE users SET approved_at = created_at WHERE approved_at IS NULL")
+                .execute(db.pool())
+                .await
+                .map_err(DbError::Sqlx)?;
+        }
+    }
+    Ok(())
+}
+
+/// Add the column when missing; returns true when it was created.
+async fn add_column_if_missing(
+    db: &Db,
+    table: &str,
+    column: &str,
+    ty: &str,
+) -> Result<bool, DbError> {
+    // Audited: `table`/`column`/`ty` are hardcoded internal names from the
+    // COLUMNS table above, never user input (identifiers cannot be bound).
+    let existing: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT name FROM pragma_table_info('{table}')"
+    )))
+    .fetch_all(db.pool())
+    .await
+    .map_err(DbError::Sqlx)?;
+    if existing.iter().any(|name| name == column) {
+        return Ok(false);
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE {table} ADD COLUMN {column} {ty}"
+    )))
+    .execute(db.pool())
+    .await
+    .map_err(DbError::Sqlx)?;
+    Ok(true)
+}
