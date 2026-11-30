@@ -4,6 +4,7 @@
 //! Postgres in the Community/Public profiles.
 
 pub mod api_keys;
+pub mod db;
 pub mod listens;
 pub mod oauth;
 pub mod recommendations;
@@ -20,6 +21,10 @@ use thiserror::Error;
 pub enum DbError {
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("database error: {0}")]
+    Sqlx(#[from] sqlx::Error),
+    #[error("migration error: {0}")]
+    Migrate(#[from] sqlx::migrate::MigrateError),
     #[error("not found")]
     NotFound,
     #[error("already exists")]
