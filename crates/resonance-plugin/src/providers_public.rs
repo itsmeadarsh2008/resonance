@@ -137,6 +137,96 @@ impl MetadataProvider for Itunes {
     }
 }
 
+/// ReccoBeats (https://reccobeats.com): key-less Spotify-mirror metadata.
+/// Search returns tracks with ISRCs and Spotify IDs but no album or cover
+/// art, so it slots in as a low-priority fallback whose main value is exact
+/// ISRC/Spotify-id matching for the resolver to merge with richer providers.
+pub struct ReccoBeats;
+
+impl ReccoBeats {
+    fn parse_search(value: &serde_json::Value) -> Vec<Candidate> {
+        value
+            .get("content")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|track| {
+                let title = str_field(track, "trackTitle");
+                if title.is_empty() {
+                    return None;
+                }
+                let artist = track
+                    .get("artists")
+                    .and_then(|v| v.as_array())
+                    .and_then(|v| v.first())
+                    .map(|a| str_field(a, "name"))
+                    .unwrap_or_default();
+                if artist.is_empty() {
+                    return None;
+                }
+                let mut ids = HashMap::new();
+                if let Some(id) = track.get("id").and_then(|v| v.as_str()) {
+                    ids.insert("reccobeats".to_string(), id.to_string());
+                }
+                if let Some(isrc) = track.get("isrc").and_then(|v| v.as_str()) {
+                    if !isrc.is_empty() {
+                        ids.insert("isrc".to_string(), isrc.to_string());
+                    }
+                }
+                if let Some(spotify) = track
+                    .get("href")
+                    .and_then(|v| v.as_str())
+                    .and_then(|href| href.rsplit('/').next())
+                    .filter(|id| !id.is_empty())
+                {
+                    ids.insert("spotify".to_string(), spotify.to_string());
+                }
+                Some(Candidate {
+                    provider: "reccobeats".into(),
+                    title,
+                    artist,
+                    album: None,
+                    duration_ms: track.get("durationMs").and_then(|v| v.as_u64()),
+                    ids,
+                    cover_url: None,
+                    attribution: Some("Data from ReccoBeats".into()),
+                    ..Default::default()
+                })
+            })
+            .collect()
+    }
+}
+
+#[async_trait]
+impl MetadataProvider for ReccoBeats {
+    fn id(&self) -> &str {
+        "reccobeats"
+    }
+
+    async fn search(&self, query: &SearchQuery) -> Result<Vec<Candidate>, ProviderError> {
+        let term = format!("{} {}", query.artist, query.track);
+        let url = format!(
+            "https://api.reccobeats.com/v1/track/search?searchText={}&size={}",
+            urlencoding(term),
+            query.limit.min(10)
+        );
+        let response = http_client()
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| ProviderError::Http(self.id().into(), e.to_string()))?;
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(ProviderError::RateLimited(self.id().into()));
+        }
+        let body = response
+            .bytes()
+            .await
+            .map_err(|e| ProviderError::Http(self.id().into(), e.to_string()))?;
+        let value = bounded(body).map_err(|_| ProviderError::Parse(self.id().into()))?;
+        Ok(Self::parse_search(&value))
+    }
+}
+
 pub struct Deezer;
 
 impl Deezer {
@@ -319,7 +409,7 @@ fn urlencoding(s: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_artist_radio;
+    use super::{parse_artist_radio, ReccoBeats};
 
     #[test]
     fn deezer_maps_isrc_and_cover() {
@@ -332,6 +422,29 @@ mod tests {
         let items = v["data"].as_array().unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["isrc"], "USABC0000001");
+    }
+
+    #[test]
+    fn reccobeats_maps_isrc_spotify_ids_without_album_or_cover() {
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{"content": [{"id": "25c8ca63-5895-4572-84eb-a7040bc08c4d",
+                "trackTitle": "Blinding Lights", "durationMs": 200040, "isrc": "USUG11904206",
+                "href": "https://open.spotify.com/track/0VjIjW4GlUZAMYd2vXMi3b",
+                "artists": [{"name": "The Weeknd"}]},
+                {"trackTitle": "", "artists": [{"name": "Missing title"}]}]}"#,
+        )
+        .unwrap();
+        let items = ReccoBeats::parse_search(&value);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].provider, "reccobeats");
+        assert_eq!(items[0].title, "Blinding Lights");
+        assert_eq!(items[0].artist, "The Weeknd");
+        assert_eq!(items[0].album, None);
+        assert_eq!(items[0].duration_ms, Some(200_040));
+        assert_eq!(items[0].ids["reccobeats"], "25c8ca63-5895-4572-84eb-a7040bc08c4d");
+        assert_eq!(items[0].ids["isrc"], "USUG11904206");
+        assert_eq!(items[0].ids["spotify"], "0VjIjW4GlUZAMYd2vXMi3b");
+        assert_eq!(items[0].cover_url, None);
     }
 
     #[test]

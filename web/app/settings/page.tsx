@@ -78,9 +78,10 @@ const PROVIDER_LABELS: Record<string, string> = {
   apple: "Apple Music",
   itunes: "iTunes",
   deezer: "Deezer",
+  reccobeats: "ReccoBeats",
 };
 
-const DEFAULT_PROVIDER_ORDER = ["musicbrainz", "tidal", "qobuz", "apple", "itunes", "deezer"];
+const DEFAULT_PROVIDER_ORDER = ["musicbrainz", "tidal", "qobuz", "apple", "itunes", "deezer", "reccobeats"];
 
 export default function SettingsPage() {
   const { session, updateSession, logout } = useAuth();

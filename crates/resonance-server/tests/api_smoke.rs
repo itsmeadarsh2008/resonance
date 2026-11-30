@@ -1045,7 +1045,7 @@ async fn tidal_provider_configuration_and_status_lifecycle() {
         .collect();
     assert_eq!(
         ids,
-        vec!["deezer", "tidal", "musicbrainz", "qobuz", "apple", "itunes"]
+        vec!["deezer", "tidal", "musicbrainz", "qobuz", "apple", "itunes", "reccobeats"]
     );
 }
 
@@ -1278,7 +1278,8 @@ async fn metadata_provider_enable_disable_and_custom_registration() {
             "tidal",
             "qobuz",
             "apple",
-            "itunes"
+            "itunes",
+            "reccobeats"
         ]
     );
 

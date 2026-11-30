@@ -19,7 +19,7 @@ use resonance_plugin::{
     declarative::DeclarativeProvider,
     providers_gated::{AppleMusic, CatalogCreds, Qobuz, Tidal},
     providers_musicbrainz::MusicBrainz,
-    providers_public::{Deezer, Itunes},
+    providers_public::{Deezer, Itunes, ReccoBeats},
     resolver, MetadataProvider,
 };
 use serde::{Deserialize, Serialize};
@@ -35,9 +35,9 @@ async fn is_admin(state: &AppState, user_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-const DEFAULT_PROVIDER_ORDER: [&str; 6] =
-    ["musicbrainz", "tidal", "qobuz", "apple", "itunes", "deezer"];
-const PUBLIC_PROVIDER_IDS: [&str; 3] = ["musicbrainz", "itunes", "deezer"];
+const DEFAULT_PROVIDER_ORDER: [&str; 7] =
+    ["musicbrainz", "tidal", "qobuz", "apple", "itunes", "deezer", "reccobeats"];
+const PUBLIC_PROVIDER_IDS: [&str; 4] = ["musicbrainz", "itunes", "deezer", "reccobeats"];
 const PRIORITY_PLUGIN_ID: &str = "dev.resonance.metadata.priority";
 const CUSTOM_PLUGIN_PREFIX: &str = "dev.resonance.metadata.custom.";
 const MAX_CUSTOM_ID_LEN: usize = 64;
@@ -304,6 +304,7 @@ async fn provider_by_id(db: &resonance_db::db::Db, id: &str) -> Option<Box<dyn M
         }
         "itunes" => Some(Box::new(Itunes)),
         "deezer" => Some(Box::new(Deezer)),
+        "reccobeats" => Some(Box::new(ReccoBeats)),
         custom => {
             let config = custom_config(db, custom).await?;
             let mut provider = DeclarativeProvider::from_manifest(&config.manifest).ok()?;
