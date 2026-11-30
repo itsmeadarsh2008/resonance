@@ -5,18 +5,20 @@ use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
 };
-use resonance_db::{api_keys, listens, open, users};
+use resonance_db::{api_keys, db::Db, listens, schema, users};
 use resonance_server::{router, AppState, ResConfig};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use tower::ServiceExt;
 
-fn state() -> AppState {
+async fn state() -> AppState {
     let config = ResConfig {
         relaxed_signature: true,
         ..ResConfig::default()
     };
-    AppState::new(open(":memory:").unwrap(), config)
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    schema::setup_sqlite(&db).await.unwrap();
+    AppState::new(db, config)
 }
 
 async fn call(app: &axum::Router, req: Request<Body>) -> (StatusCode, Vec<u8>) {
@@ -66,7 +68,7 @@ fn signed(method: &str, extra: &[(&str, &str)]) -> HashMap<String, String> {
 
 #[tokio::test]
 async fn full_loop_register_login_scrobble_read_export() {
-    let app_state = state();
+    let app_state = state().await;
     let app = router(app_state.clone());
 
     // Register + login.
@@ -100,10 +102,13 @@ async fn full_loop_register_login_scrobble_read_export() {
         .unwrap()
         .to_string();
     {
-        let db = app_state.db.lock().unwrap();
-        let user = users::find_user_by_name(&db, "harness").unwrap();
-        assert!(users::list_pats(&db, &user.id).unwrap().is_empty());
-        assert_eq!(users::user_for_session(&db, &first_token).unwrap(), user.id);
+        let db = &app_state.db;
+        let user = users::find_user_by_name(db, "harness").await.unwrap();
+        assert!(users::list_pats(db, &user.id).await.unwrap().is_empty());
+        assert_eq!(
+            users::user_for_session(db, &first_token).await.unwrap(),
+            user.id
+        );
     }
 
     let (_, second_login) = call(
@@ -402,28 +407,33 @@ async fn full_loop_register_login_scrobble_read_export() {
         serde_json::from_slice::<Value>(&body).unwrap()["revoked"],
         true
     );
-    let db = app_state.db.lock().unwrap();
-    let user = users::find_user_by_name(&db, "harness").unwrap();
-    assert!(users::user_for_session(&db, &logout_token).is_err());
-    assert_eq!(users::list_sessions(&db, &user.id).unwrap().len(), 1);
+    let db = &app_state.db;
+    let user = users::find_user_by_name(db, "harness").await.unwrap();
+    assert!(users::user_for_session(db, &logout_token).await.is_err());
+    assert_eq!(users::list_sessions(db, &user.id).await.unwrap().len(), 1);
 }
 
 #[tokio::test]
 async fn recommendation_stream_emits_provisional_and_final_rankings() {
-    let conn = open(":memory:").unwrap();
-    let target =
-        users::create_user(&conn, "stream-target", "Stream Target", "password", "user").unwrap();
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    schema::setup_sqlite(&db).await.unwrap();
+    let target = users::create_user(&db, "stream-target", "Stream Target", "password", "user")
+        .await
+        .unwrap();
     let neighbor = users::create_user(
-        &conn,
+        &db,
         "stream-neighbor",
         "Stream Neighbor",
         "password",
         "user",
     )
+    .await
     .unwrap();
-    let token = users::mint_pat(&conn, &target.id, "stream test", "read").unwrap();
+    let token = users::mint_pat(&db, &target.id, "stream test", "read")
+        .await
+        .unwrap();
     listens::insert_listen(
-        &conn,
+        &db,
         &listens::ListenInsert {
             user_id: neighbor.id,
             listened_at: chrono::Utc::now().timestamp(),
@@ -438,9 +448,10 @@ async fn recommendation_stream_emits_provisional_and_final_rankings() {
             visibility: 0,
         },
     )
+    .await
     .unwrap();
     let app = router(AppState::new(
-        conn,
+        db,
         ResConfig {
             relaxed_signature: true,
             ..ResConfig::default()
@@ -473,7 +484,7 @@ async fn recommendation_stream_emits_provisional_and_final_rankings() {
 
 #[tokio::test]
 async fn per_account_api_keys_authenticate_and_revoke() {
-    let app = router(state());
+    let app = router(state().await);
     let (status, _) = call(
         &app,
         json_req(
@@ -603,7 +614,7 @@ async fn per_account_api_keys_authenticate_and_revoke() {
 
 #[tokio::test]
 async fn scrobble_api_key_can_set_nowplaying_without_creating_a_listen() {
-    let app_state = state();
+    let app_state = state().await;
     let app = router(app_state.clone());
     let (status, _) = call(
         &app,
@@ -621,9 +632,12 @@ async fn scrobble_api_key_can_set_nowplaying_without_creating_a_listen() {
     assert_eq!(status, StatusCode::CREATED);
 
     let api_key = {
-        let db = app_state.db.lock().unwrap();
-        let user = users::find_user_by_name(&db, "nowplayinguser").unwrap();
-        api_keys::mint_api_key(&db, &user.id, "now-playing test", "scrobble")
+        let db = &app_state.db;
+        let user = users::find_user_by_name(db, "nowplayinguser")
+            .await
+            .unwrap();
+        api_keys::mint_api_key(db, &user.id, "now-playing test", "scrobble")
+            .await
             .unwrap()
             .0
     };
@@ -655,18 +669,18 @@ async fn scrobble_api_key_can_set_nowplaying_without_creating_a_listen() {
     assert_eq!(response["now_playing"]["artist"], "Dua Lipa");
     assert_eq!(response["now_playing"]["track"], "Houdini");
 
-    let db = app_state.db.lock().unwrap();
-    let user = users::find_user_by_name(&db, "nowplayinguser").unwrap();
-    assert_eq!(listens::listen_count(&db, &user.id).unwrap(), 0);
-    let ttl_secs: i64 = db
-        .query_row(
-            "SELECT expires_at - started_at FROM nowplaying WHERE user_id = ?1",
-            [&user.id],
-            |row| row.get(0),
-        )
+    let db = &app_state.db;
+    let user = users::find_user_by_name(db, "nowplayinguser")
+        .await
         .unwrap();
+    assert_eq!(listens::listen_count(db, &user.id).await.unwrap(), 0);
+    let ttl_secs: i64 =
+        sqlx::query_scalar("SELECT expires_at - started_at FROM nowplaying WHERE user_id = $1")
+            .bind(&user.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     assert_eq!(ttl_secs, 180);
-    drop(db);
 
     let (status, _) = call(
         &app,
@@ -711,17 +725,17 @@ async fn scrobble_api_key_can_set_nowplaying_without_creating_a_listen() {
     assert_eq!(response["now_playing"]["artist"], "Portishead");
     assert_eq!(response["now_playing"]["track"], "Roads");
 
-    let db = app_state.db.lock().unwrap();
-    let user = users::find_user_by_name(&db, "nowplayinguser").unwrap();
-    assert_eq!(listens::listen_count(&db, &user.id).unwrap(), 0);
-    let (row_count, artist, ttl_secs): (i64, String, i64) = db
-        .query_row(
-            "SELECT COUNT(*), MAX(artist), MAX(expires_at - started_at)
-             FROM nowplaying WHERE user_id = ?1",
-            [&user.id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
+    let db = &app_state.db;
+    let user = users::find_user_by_name(db, "nowplayinguser")
+        .await
         .unwrap();
+    assert_eq!(listens::listen_count(db, &user.id).await.unwrap(), 0);
+    let (row_count, artist, ttl_secs): (i64, String, i64) =
+        sqlx::query_as("SELECT COUNT(*), MAX(artist), MAX(expires_at - started_at) FROM nowplaying WHERE user_id = $1")
+            .bind(&user.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     assert_eq!(row_count, 1);
     assert_eq!(artist, "Portishead");
     assert_eq!(ttl_secs, 300);
@@ -729,7 +743,7 @@ async fn scrobble_api_key_can_set_nowplaying_without_creating_a_listen() {
 
 #[tokio::test]
 async fn openapi_document_is_served() {
-    let app = router(state());
+    let app = router(state().await);
     let (status, body) = call(
         &app,
         Request::builder()
@@ -781,7 +795,7 @@ async fn openapi_document_is_served() {
 
 #[tokio::test]
 async fn tidal_provider_configuration_and_status_lifecycle() {
-    let app = router(state());
+    let app = router(state().await);
 
     // First registered user is admin; second is regular user.
     let (status, _) = call(
@@ -1050,7 +1064,7 @@ endpoints:
 
 #[tokio::test]
 async fn metadata_provider_enable_disable_and_custom_registration() {
-    let app = router(state());
+    let app = router(state().await);
 
     async fn register_and_login(app: &axum::Router, username: &str) -> String {
         let (status, _) = call(
@@ -1368,7 +1382,7 @@ async fn custom_provider_is_queried_by_metadata_search() {
         }
     });
 
-    let app = router(state());
+    let app = router(state().await);
     let (status, _) = call(
         &app,
         json_req(
@@ -1455,21 +1469,26 @@ endpoints:
 
 #[tokio::test]
 async fn import_status_reports_progress_only_to_its_owner() {
-    let app_state = state();
+    let app_state = state().await;
     let import_id = {
-        let db = app_state.lock_db().unwrap();
-        let owner =
-            users::create_user(&db, "importowner", "Import Owner", "password123", "user").unwrap();
-        users::create_user(&db, "importother", "Import Other", "password123", "user").unwrap();
-        let import_id =
-            resonance_db::social::create_import(&db, &owner.id, "lastfm", false).unwrap();
+        let db = &app_state.db;
+        let owner = users::create_user(db, "importowner", "Import Owner", "password123", "user")
+            .await
+            .unwrap();
+        users::create_user(db, "importother", "Import Other", "password123", "user")
+            .await
+            .unwrap();
+        let import_id = resonance_db::social::create_import(db, &owner.id, "lastfm", false)
+            .await
+            .unwrap();
         resonance_db::social::update_import(
-            &db,
+            db,
             &import_id,
             "running",
             Some(r#"{"page":3,"total_pages":10,"processed":500}"#),
             Some(r#"{"inserted":480,"duplicates":20,"skipped":0}"#),
         )
+        .await
         .unwrap();
         import_id
     };
@@ -1550,16 +1569,19 @@ async fn import_status_reports_progress_only_to_its_owner() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 
     let failed_import_id = {
-        let db = app_state.lock_db().unwrap();
-        let user = users::find_user_by_name(&db, "importowner").unwrap();
-        let id = resonance_db::social::create_import(&db, &user.id, "lastfm", false).unwrap();
+        let db = &app_state.db;
+        let user = users::find_user_by_name(db, "importowner").await.unwrap();
+        let id = resonance_db::social::create_import(db, &user.id, "lastfm", false)
+            .await
+            .unwrap();
         resonance_db::social::update_import(
-            &db,
+            db,
             &id,
             "failed",
             Some(r#"{"page":3,"total_pages":10,"processed":500}"#),
             Some(r#"{"error":"provider unavailable"}"#),
         )
+        .await
         .unwrap();
         id
     };
@@ -1585,40 +1607,37 @@ async fn import_status_reports_progress_only_to_its_owner() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let status: String = app_state
-        .lock_db()
-        .unwrap()
-        .query_row(
-            "SELECT status FROM imports WHERE id = ?1",
-            rusqlite::params![failed_import_id],
-            |row| row.get(0),
-        )
+    let status: String = sqlx::query_scalar("SELECT status FROM imports WHERE id = $1")
+        .bind(&failed_import_id)
+        .fetch_one(app_state.db.pool())
+        .await
         .unwrap();
     assert_eq!(status, "failed");
 }
 
 #[tokio::test]
 async fn suspended_users_are_excluded_from_public_search() {
-    let app_state = state();
+    let app_state = state().await;
     let (caller, suspended) = {
-        let db = app_state.lock_db().unwrap();
-        let caller =
-            users::create_user(&db, "searchcaller", "Search Caller", "password123", "user")
-                .unwrap();
+        let db = &app_state.db;
+        let caller = users::create_user(db, "searchcaller", "Search Caller", "password123", "user")
+            .await
+            .unwrap();
         let suspended = users::create_user(
-            &db,
+            db,
             "searchsuspended",
             "Search Suspended",
             "password123",
             "user",
         )
+        .await
         .unwrap();
         for (user_id, track) in [
             (caller.id.as_str(), "visible marker"),
             (suspended.id.as_str(), "suspended marker"),
         ] {
             listens::insert_listen(
-                &db,
+                db,
                 &listens::ListenInsert {
                     user_id: user_id.to_string(),
                     listened_at: 1_700_000_000 + i64::from(track.starts_with("suspended")),
@@ -1633,13 +1652,14 @@ async fn suspended_users_are_excluded_from_public_search() {
                     visibility: 0,
                 },
             )
+            .await
             .unwrap();
         }
-        db.execute(
-            "UPDATE users SET suspended_at = 1 WHERE id = ?1",
-            rusqlite::params![suspended.id],
-        )
-        .unwrap();
+        sqlx::query("UPDATE users SET suspended_at = 1 WHERE id = $1")
+            .bind(&suspended.id)
+            .execute(db.pool())
+            .await
+            .unwrap();
         (caller, suspended)
     };
     let app = router(app_state);
@@ -1689,7 +1709,7 @@ async fn suspended_users_are_excluded_from_public_search() {
 
 #[tokio::test]
 async fn account_privacy_password_deletion_and_admin_controls() {
-    let app_state = state();
+    let app_state = state().await;
     let app = router(app_state.clone());
     for username in ["account-admin", "account-member"] {
         let (status, _) = call(
@@ -1819,8 +1839,8 @@ async fn account_privacy_password_deletion_and_admin_controls() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 
     let legacy_login_token = {
-        let db = app_state.db.lock().unwrap();
-        users::mint_pat(&db, &member_id, "login", "*").unwrap()
+        let db = &app_state.db;
+        users::mint_pat(db, &member_id, "login", "*").await.unwrap()
     };
     let (status, body) = call(
         &app,
@@ -2022,21 +2042,24 @@ async fn account_privacy_password_deletion_and_admin_controls() {
 
 #[tokio::test]
 async fn taste_comparison_uses_coverage_rating_and_preserves_overlap_metrics() {
-    let app_state = state();
+    let app_state = state().await;
     let (caller, other, token) = {
-        let db = app_state.lock_db().unwrap();
+        let db = &app_state.db;
         let caller = users::create_user(
-            &db,
+            db,
             "compare-caller",
             "Compare Caller",
             "password123",
             "user",
         )
+        .await
         .unwrap();
-        let other =
-            users::create_user(&db, "compare-other", "Compare Other", "password123", "user")
-                .unwrap();
-        let token = users::mint_pat(&db, &caller.id, "compare test", "read").unwrap();
+        let other = users::create_user(db, "compare-other", "Compare Other", "password123", "user")
+            .await
+            .unwrap();
+        let token = users::mint_pat(db, &caller.id, "compare test", "read")
+            .await
+            .unwrap();
 
         for index in 0..25 {
             let artist = format!("Shared Artist {index}");
@@ -2052,7 +2075,7 @@ async fn taste_comparison_uses_coverage_rating_and_preserves_overlap_metrics() {
                 };
                 for play in 0..play_count {
                     listens::insert_listen(
-                        &db,
+                        db,
                         &listens::ListenInsert {
                             user_id: user_id.clone(),
                             listened_at: 1_800_000_000 + index * 200 + play,
@@ -2067,6 +2090,7 @@ async fn taste_comparison_uses_coverage_rating_and_preserves_overlap_metrics() {
                             visibility: 0,
                         },
                     )
+                    .await
                     .unwrap();
                 }
             }
@@ -2074,7 +2098,7 @@ async fn taste_comparison_uses_coverage_rating_and_preserves_overlap_metrics() {
         for index in 0..55 {
             for (user_id, prefix) in [(&caller.id, "Caller-only"), (&other.id, "Other-only")] {
                 listens::insert_listen(
-                    &db,
+                    db,
                     &listens::ListenInsert {
                         user_id: user_id.clone(),
                         listened_at: 1_800_000_100 + index,
@@ -2089,6 +2113,7 @@ async fn taste_comparison_uses_coverage_rating_and_preserves_overlap_metrics() {
                         visibility: 0,
                     },
                 )
+                .await
                 .unwrap();
             }
         }
@@ -2122,13 +2147,10 @@ async fn taste_comparison_uses_coverage_rating_and_preserves_overlap_metrics() {
 
 #[tokio::test]
 async fn admin_server_controls_cap_approval_roles_and_login_gates() {
-    let app_state = state();
+    let app_state = state().await;
     let app = router(app_state.clone());
 
-    async fn register(
-        app: &axum::Router,
-        username: &str,
-    ) -> (StatusCode, serde_json::Value) {
+    async fn register(app: &axum::Router, username: &str) -> (StatusCode, serde_json::Value) {
         let (status, body) = call(
             app,
             json_req(
@@ -2147,10 +2169,7 @@ async fn admin_server_controls_cap_approval_roles_and_login_gates() {
         (status, value)
     }
 
-    async fn login_status(
-        app: &axum::Router,
-        username: &str,
-    ) -> (StatusCode, serde_json::Value) {
+    async fn login_status(app: &axum::Router, username: &str) -> (StatusCode, serde_json::Value) {
         let (status, body) = call(
             app,
             json_req(
@@ -2181,8 +2200,7 @@ async fn admin_server_controls_cap_approval_roles_and_login_gates() {
         ),
     )
     .await;
-    let admin_token: String = serde_json::from_slice::<Value>(&body)
-        .unwrap()["token"]
+    let admin_token: String = serde_json::from_slice::<Value>(&body).unwrap()["token"]
         .as_str()
         .unwrap()
         .to_string();
@@ -2269,11 +2287,18 @@ async fn admin_server_controls_cap_approval_roles_and_login_gates() {
 
     // Approval queue: signup is pending, login is refused, approval unlocks.
     let (status, created) = register(&app, "controls-pending").await;
-    assert_eq!(status, StatusCode::CREATED, "pending signup failed: {created}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "pending signup failed: {created}"
+    );
     assert_eq!(created["approved"], false);
     let (status, body) = login_status(&app, "controls-pending").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(body["detail"].as_str().unwrap().contains("pending approval"));
+    assert!(body["detail"]
+        .as_str()
+        .unwrap()
+        .contains("pending approval"));
 
     let (status, body) = call(
         &app,
@@ -2451,7 +2476,7 @@ async fn admin_server_controls_cap_approval_roles_and_login_gates() {
 
 #[tokio::test]
 async fn main_admin_manages_admins_and_profiles_mark_them() {
-    let app_state = state();
+    let app_state = state().await;
     let app = router(app_state.clone());
 
     async fn register(app: &axum::Router, username: &str) {
