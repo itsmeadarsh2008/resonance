@@ -1,7 +1,6 @@
 //! Exporters: lossless JSONL, CSV, ListenBrainz JSON, Last.fm-style JSON (§12.2).
 
-use resonance_db::listens;
-use rusqlite::Connection;
+use resonance_db::{db::Db, listens};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -13,8 +12,8 @@ pub enum ExportError {
 }
 
 /// Lossless export: every listen with raw + resolved + metadata.
-pub fn to_jsonl(conn: &Connection, user_id: &str) -> Result<String, ExportError> {
-    let rows = listens::recent_listens(conn, user_id, i64::MAX, None)?;
+pub async fn to_jsonl(db: &Db, user_id: &str) -> Result<String, ExportError> {
+    let rows = listens::recent_listens(db, user_id, i64::MAX, None).await?;
     let mut out = String::new();
     for r in rows {
         out.push_str(
@@ -33,10 +32,12 @@ pub fn to_jsonl(conn: &Connection, user_id: &str) -> Result<String, ExportError>
     Ok(out)
 }
 
-pub fn to_csv(conn: &Connection, user_id: &str) -> Result<String, ExportError> {
-    let rows = listens::recent_listens(conn, user_id, i64::MAX, None)?;
+pub async fn to_csv(db: &Db, user_id: &str) -> Result<String, ExportError> {
+    let rows = listens::recent_listens(db, user_id, i64::MAX, None).await?;
     let mut writer = csv::Writer::from_writer(Vec::new());
-    writer.write_record(["listened_at", "artist", "track", "album"]).unwrap();
+    writer
+        .write_record(["listened_at", "artist", "track", "album"])
+        .unwrap();
     for r in &rows {
         writer
             .write_record([
@@ -51,8 +52,8 @@ pub fn to_csv(conn: &Connection, user_id: &str) -> Result<String, ExportError> {
 }
 
 /// ListenBrainz-format JSON: `[{listened_at, track_metadata}]`.
-pub fn to_listenbrainz(conn: &Connection, user_id: &str) -> Result<String, ExportError> {
-    let rows = listens::recent_listens(conn, user_id, i64::MAX, None)?;
+pub async fn to_listenbrainz(db: &Db, user_id: &str) -> Result<String, ExportError> {
+    let rows = listens::recent_listens(db, user_id, i64::MAX, None).await?;
     let items: Vec<_> = rows
         .iter()
         .map(|r| {
@@ -70,8 +71,8 @@ pub fn to_listenbrainz(conn: &Connection, user_id: &str) -> Result<String, Expor
 }
 
 /// Last.fm-style JSON (`user.getRecentTracks` shape) for client migration.
-pub fn to_lastfm(conn: &Connection, username: &str, user_id: &str) -> Result<String, ExportError> {
-    let rows = listens::recent_listens(conn, user_id, i64::MAX, None)?;
+pub async fn to_lastfm(db: &Db, username: &str, user_id: &str) -> Result<String, ExportError> {
+    let rows = listens::recent_listens(db, user_id, i64::MAX, None).await?;
     let tracks: Vec<_> = rows
         .iter()
         .map(|r| {
@@ -83,20 +84,23 @@ pub fn to_lastfm(conn: &Connection, username: &str, user_id: &str) -> Result<Str
             })
         })
         .collect();
-    Ok(serde_json::json!({ "recenttracks": { "@attr": { "user": username }, "track": tracks } }).to_string())
+    Ok(
+        serde_json::json!({ "recenttracks": { "@attr": { "user": username }, "track": tracks } })
+            .to_string(),
+    )
 }
 
-pub fn export(
-    conn: &Connection,
+pub async fn export(
+    db: &Db,
     username: &str,
     user_id: &str,
     format: &str,
 ) -> Result<(String, &'static str), ExportError> {
     match format {
-        "jsonl" => Ok((to_jsonl(conn, user_id)?, "application/x-ndjson")),
-        "csv" => Ok((to_csv(conn, user_id)?, "text/csv")),
-        "listenbrainz" => Ok((to_listenbrainz(conn, user_id)?, "application/json")),
-        "lastfm" => Ok((to_lastfm(conn, username, user_id)?, "application/json")),
+        "jsonl" => Ok((to_jsonl(db, user_id).await?, "application/x-ndjson")),
+        "csv" => Ok((to_csv(db, user_id).await?, "text/csv")),
+        "listenbrainz" => Ok((to_listenbrainz(db, user_id).await?, "application/json")),
+        "lastfm" => Ok((to_lastfm(db, username, user_id).await?, "application/json")),
         other => Err(ExportError::Format(other.to_string())),
     }
 }

@@ -1,7 +1,6 @@
 //! Importers: Last.fm pull, ListenBrainz JSON, Spotify history, CSV (§12.1).
 
-use resonance_db::{listens, social};
-use rusqlite::Connection;
+use resonance_db::{db::Db, listens, social};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use thiserror::Error;
@@ -28,23 +27,23 @@ pub struct Draft {
 }
 
 /// Run drafts through ingest: idempotent, counted, checkpointed.
-pub fn run_drafts(
-    conn: &Connection,
+pub async fn run_drafts(
+    db: &Db,
     import_id: &str,
     user_id: &str,
     drafts: &[Draft],
     dry_run: bool,
 ) -> Result<ImportReport, ImportError> {
-    let report = ingest_drafts(conn, user_id, drafts, dry_run)?;
+    let report = ingest_drafts(db, user_id, drafts, dry_run).await?;
     let report_json =
         serde_json::to_string(&report).map_err(|e| ImportError::Parse(e.to_string()))?;
-    social::update_import(conn, import_id, "completed", None, Some(&report_json))?;
+    social::update_import(db, import_id, "completed", None, Some(&report_json)).await?;
     Ok(report)
 }
 
 /// Ingest one batch without changing the import job's status.
-pub fn ingest_drafts(
-    conn: &Connection,
+pub async fn ingest_drafts(
+    db: &Db,
     user_id: &str,
     drafts: &[Draft],
     dry_run: bool,
@@ -73,7 +72,7 @@ pub fn ingest_drafts(
             additional: "{}".into(),
             visibility: 0,
         };
-        let (_, fresh) = listens::insert_listen(conn, &ins)?;
+        let (_, fresh) = listens::insert_listen(db, &ins).await?;
         if fresh {
             inserted += 1;
         } else {
@@ -162,20 +161,20 @@ pub fn parse_spotify(text: &str) -> Result<Vec<Draft>, ImportError> {
         if r.ms_played.unwrap_or(0) < 30_000 {
             continue;
         }
-        let (Some(track), Some(artist)) =
-            (r.master_metadata_track_name, r.master_metadata_album_artist_name)
-        else {
+        let (Some(track), Some(artist)) = (
+            r.master_metadata_track_name,
+            r.master_metadata_album_artist_name,
+        ) else {
             continue;
         };
         if track.is_empty() || artist.is_empty() {
             continue;
         }
-        let listened_at = r
-            .ts
-            .as_deref()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| d.timestamp())
-            .unwrap_or(0);
+        let listened_at =
+            r.ts.as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.timestamp())
+                .unwrap_or(0);
         out.push(Draft {
             artist,
             track,
@@ -202,7 +201,9 @@ pub fn parse_csv(text: &str, source: &str) -> Result<Vec<Draft>, ImportError> {
         .collect();
     let col = |name: &str| headers.iter().position(|h| h == name);
     let (Some(ai), Some(ti)) = (col("artist"), col("track")) else {
-        return Err(ImportError::Parse("csv needs artist and track columns".into()));
+        return Err(ImportError::Parse(
+            "csv needs artist and track columns".into(),
+        ));
     };
     let album_i = col("album");
     let ts_i = col("listened_at").or_else(|| col("timestamp"));
@@ -438,7 +439,8 @@ mod tests {
 
     #[test]
     fn lb_json_and_jsonl_parse() {
-        let arr = r#"[{"listened_at": 100, "track_metadata": {"artist_name": "A", "track_name": "T"}}]"#;
+        let arr =
+            r#"[{"listened_at": 100, "track_metadata": {"artist_name": "A", "track_name": "T"}}]"#;
         assert_eq!(parse_listenbrainz(arr, "lb").unwrap().len(), 1);
         let jsonl = "{\"listened_at\": 100, \"track_metadata\": {\"artist_name\": \"A\", \"track_name\": \"T\"}}\n";
         assert_eq!(parse_listenbrainz(jsonl, "lb").unwrap().len(), 1);
@@ -605,13 +607,19 @@ mod tests {
         assert_eq!(page.total_pages, 1);
     }
 
-    #[test]
-    fn run_drafts_is_idempotent() {
-        let conn = resonance_db::open(":memory:").unwrap();
-        let uid = resonance_db::users::create_user(&conn, "u", "U", "password1", "user")
+    #[tokio::test]
+    async fn run_drafts_is_idempotent() {
+        let db = resonance_db::db::Db::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        resonance_db::schema::setup_sqlite(&db).await.unwrap();
+        let uid = resonance_db::users::create_user(&db, "u", "U", "password1", "user")
+            .await
             .unwrap()
             .id;
-        let id = social::create_import(&conn, &uid, "test", false).unwrap();
+        let id = social::create_import(&db, &uid, "test", false)
+            .await
+            .unwrap();
         let drafts = vec![Draft {
             artist: "A".into(),
             track: "T".into(),
@@ -620,19 +628,21 @@ mod tests {
             duration_ms: None,
             source: "t".into(),
         }];
-        let r1 = run_drafts(&conn, &id, &uid, &drafts, false).unwrap();
-        let r2 = run_drafts(&conn, &id, &uid, &drafts, false).unwrap();
+        let r1 = run_drafts(&db, &id, &uid, &drafts, false).await.unwrap();
+        let r2 = run_drafts(&db, &id, &uid, &drafts, false).await.unwrap();
         assert_eq!((r1.inserted, r2.duplicates), (1, 1));
-        let dry = run_drafts(&conn, &id, &uid, &drafts, true).unwrap();
+        let dry = run_drafts(&db, &id, &uid, &drafts, true).await.unwrap();
         assert_eq!((dry.inserted, dry.duplicates), (0, 0));
-        let dry_import_id = social::create_import(&conn, &uid, "test", true).unwrap();
-        run_drafts(&conn, &dry_import_id, &uid, &drafts, true).unwrap();
-        let status: String = conn
-            .query_row(
-                "SELECT status FROM imports WHERE id = ?1",
-                rusqlite::params![dry_import_id],
-                |row| row.get(0),
-            )
+        let dry_import_id = social::create_import(&db, &uid, "test", true)
+            .await
+            .unwrap();
+        run_drafts(&db, &dry_import_id, &uid, &drafts, true)
+            .await
+            .unwrap();
+        let status: String = sqlx::query_scalar("SELECT status FROM imports WHERE id = $1")
+            .bind(&dry_import_id)
+            .fetch_one(db.pool())
+            .await
             .unwrap();
         assert_eq!(status, "completed");
     }

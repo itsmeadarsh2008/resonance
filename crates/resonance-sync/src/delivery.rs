@@ -7,8 +7,7 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use resonance_db::social;
-use rusqlite::Connection;
+use resonance_db::{db::Db, social};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
@@ -137,7 +136,10 @@ pub struct WebhookSender;
 impl DestinationSender for WebhookSender {
     async fn send(&self, config: &DestConfig, payload: &serde_json::Value) -> Result<(), String> {
         if !url_is_global(&config.url) {
-            return Err(format!("webhook url rejected (non-global host): {}", config.url));
+            return Err(format!(
+                "webhook url rejected (non-global host): {}",
+                config.url
+            ));
         }
         let mut req = reqwest::Client::new().post(&config.url).json(payload);
         if let Some(token) = &config.token {
@@ -216,7 +218,10 @@ impl DestinationSender for ListenBrainzSender {
             }]
         });
         let resp = reqwest::Client::new()
-            .post(format!("{}/1/submit-listens", self.base_url.trim_end_matches('/')))
+            .post(format!(
+                "{}/1/submit-listens",
+                self.base_url.trim_end_matches('/')
+            ))
             .header("Authorization", format!("Token {token}"))
             .json(&body)
             .send()
@@ -239,32 +244,41 @@ pub fn backoff_secs(attempts: i64) -> Option<i64> {
 }
 
 /// Pump due deliveries once. Senders are keyed by destination kind.
-pub async fn pump_once(conn: &Connection) -> PumpStats {
+pub async fn pump_once(db: &Db) -> PumpStats {
     let senders: HashMap<&str, Box<dyn DestinationSender>> = HashMap::from([
-        ("webhook", Box::new(WebhookSender) as Box<dyn DestinationSender>),
+        (
+            "webhook",
+            Box::new(WebhookSender) as Box<dyn DestinationSender>,
+        ),
         (
             "lastfm",
-            Box::new(LastFmCompatSender { base_url: "https://ws.audioscrobbler.com".into() })
-                as Box<dyn DestinationSender>,
+            Box::new(LastFmCompatSender {
+                base_url: "https://ws.audioscrobbler.com".into(),
+            }) as Box<dyn DestinationSender>,
         ),
         (
             "listenbrainz",
-            Box::new(ListenBrainzSender { base_url: "https://api.listenbrainz.org".into() })
-                as Box<dyn DestinationSender>,
+            Box::new(ListenBrainzSender {
+                base_url: "https://api.listenbrainz.org".into(),
+            }) as Box<dyn DestinationSender>,
         ),
     ]);
-    let mut stats = PumpStats { delivered: 0, retried: 0, dead_lettered: 0 };
-    let due = social::due_deliveries(conn, 100).unwrap_or_default();
+    let mut stats = PumpStats {
+        delivered: 0,
+        retried: 0,
+        dead_lettered: 0,
+    };
+    let due = social::due_deliveries(db, 100).await.unwrap_or_default();
     for (id, dest_id, _listen, payload, attempts) in due {
-        let dest: Option<(String, String)> = conn
-            .query_row(
-                "SELECT kind, config FROM destinations WHERE id = ?1 AND enabled = 1",
-                rusqlite::params![dest_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .ok();
+        let dest: Option<(String, String)> =
+            sqlx::query_as("SELECT kind, config FROM destinations WHERE id = $1 AND enabled = 1")
+                .bind(&dest_id)
+                .fetch_optional(db.pool())
+                .await
+                .ok()
+                .flatten();
         let Some((kind, config)) = dest else {
-            let _ = social::delivery_failed(conn, &id, "destination gone", None);
+            let _ = social::delivery_failed(db, &id, "destination gone", None).await;
             stats.dead_lettered += 1;
             continue;
         };
@@ -284,40 +298,45 @@ pub async fn pump_once(conn: &Connection) -> PumpStats {
         };
         match result {
             Ok(()) => {
-                let _ = social::delivery_done(conn, &id);
+                let _ = social::delivery_done(db, &id).await;
                 stats.delivered += 1;
             }
-            Err(e) => {
-                match backoff_secs(attempts) {
-                    Some(delay) => {
-                        let _ = social::delivery_failed(conn, &id, &e, Some(delay));
-                        stats.retried += 1;
-                    }
-                    None => {
-                        let _ = social::delivery_failed(conn, &id, &e, None);
-                        stats.dead_lettered += 1;
-                    }
+            Err(e) => match backoff_secs(attempts) {
+                Some(delay) => {
+                    let _ = social::delivery_failed(db, &id, &e, Some(delay)).await;
+                    stats.retried += 1;
                 }
-            }
+                None => {
+                    let _ = social::delivery_failed(db, &id, &e, None).await;
+                    stats.dead_lettered += 1;
+                }
+            },
         }
     }
     stats
 }
 
 /// Enqueue a listen to every enabled destination of a user (§11.2 fan-out).
-pub fn fanout(conn: &Connection, user_id: &str, payload: &serde_json::Value) {
-    let dests = social::user_destinations(conn, user_id).unwrap_or_default();
+pub async fn fanout(db: &Db, user_id: &str, payload: &serde_json::Value) {
+    let dests = social::user_destinations(db, user_id)
+        .await
+        .unwrap_or_default();
     for d in dests.into_iter().filter(|d| d.enabled) {
         // Private listens never leave the instance (§9.3).
-        if payload.get("private").and_then(|p| p.as_bool()).unwrap_or(false) {
+        if payload
+            .get("private")
+            .and_then(|p| p.as_bool())
+            .unwrap_or(false)
+        {
             continue;
         }
         let _ = social::enqueue_delivery(
-            conn,
+            db,
             &d.id,
             payload.get("id").and_then(|v| v.as_str()),
             &payload.to_string(),
-        );
+        )
+        .await;
     }
 }
 
@@ -346,19 +365,35 @@ mod tests {
         assert_eq!(backoff_secs(100), None);
     }
 
-    #[test]
-    fn fanout_skips_private_and_disabled() {
-        let conn = resonance_db::open(":memory:").unwrap();
-        let uid = resonance_db::users::create_user(&conn, "u", "U", "password1", "user")
+    #[tokio::test]
+    async fn fanout_skips_private_and_disabled() {
+        let db = resonance_db::db::Db::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        resonance_db::schema::setup_sqlite(&db).await.unwrap();
+        let uid = resonance_db::users::create_user(&db, "u", "U", "password1", "user")
+            .await
             .unwrap()
             .id;
-        let d1 = social::add_destination(&conn, &uid, "webhook", "{}").unwrap();
-        let _d2 = social::add_destination(&conn, &uid, "webhook", "{}").unwrap();
-        conn.execute("UPDATE destinations SET enabled = 0 WHERE id = ?1", rusqlite::params![d1])
+        let d1 = social::add_destination(&db, &uid, "webhook", "{}")
+            .await
             .unwrap();
-        fanout(&conn, &uid, &serde_json::json!({"id": "l1", "private": false}));
-        assert_eq!(social::due_deliveries(&conn, 10).unwrap().len(), 1);
-        fanout(&conn, &uid, &serde_json::json!({"id": "l2", "private": true}));
-        assert_eq!(social::due_deliveries(&conn, 10).unwrap().len(), 1);
+        let _d2 = social::add_destination(&db, &uid, "webhook", "{}")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE destinations SET enabled = 0 WHERE id = $1")
+            .bind(&d1)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        fanout(
+            &db,
+            &uid,
+            &serde_json::json!({"id": "l1", "private": false}),
+        )
+        .await;
+        assert_eq!(social::due_deliveries(&db, 10).await.unwrap().len(), 1);
+        fanout(&db, &uid, &serde_json::json!({"id": "l2", "private": true})).await;
+        assert_eq!(social::due_deliveries(&db, 10).await.unwrap().len(), 1);
     }
 }

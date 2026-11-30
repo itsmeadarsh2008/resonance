@@ -16,4 +16,4 @@ thiserror = { workspace = true }
 chrono = { workspace = true }
 csv = { workspace = true }
 async-trait = { workspace = true }
-rusqlite = { workspace = true }
+sqlx = { workspace = true }
