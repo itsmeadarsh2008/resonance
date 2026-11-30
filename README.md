@@ -58,8 +58,7 @@ Extension contributors: see the [Resonance developer docs](resonance-docs/README
 - `crates/resonance-server` — protocol adapters + native API + OAuth2
 - `crates/resonance` — the `resonance` binary (`all-in-one`, `admin …`)
 - `web/` — Next.js + shadcn UI (dashboard, history, friends, Wrapped,
-  import/export, settings, admin) with an islandcn Dynamic Island for
-  now-playing; `web/e2e/smoke.mjs` is the browser harness
+  import/export, settings, admin); `web/e2e/smoke.mjs` is the browser harness
 
 ## Status
 
