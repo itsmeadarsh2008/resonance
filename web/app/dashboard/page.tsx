@@ -137,6 +137,11 @@ function FeatureCard({
   plays: number;
   fallback: string;
 }) {
+  const initials = (
+    <div className="flex aspect-square w-full items-center justify-center font-mono text-4xl font-bold text-muted-foreground">
+      {fallback}
+    </div>
+  );
   return (
     <div className="relative overflow-hidden rounded-lg border bg-muted">
       {image ? (
@@ -145,11 +150,10 @@ function FeatureCard({
           alt={title}
           eager
           className="aspect-square w-full"
+          fallback={initials}
         />
       ) : (
-        <div className="flex aspect-square w-full items-center justify-center font-mono text-4xl font-bold text-muted-foreground">
-          {fallback}
-        </div>
+        initials
       )}
       <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/20 to-transparent" />
       <div className="absolute inset-x-0 bottom-0 p-4">

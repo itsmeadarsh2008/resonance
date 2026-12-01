@@ -109,33 +109,54 @@ fn cache_put(key: &str, val: &ArtworkResult, ttl: Duration) {
     }
 }
 
-async fn deezer_artist_picture(artist: &str) -> Option<Artwork> {
-    #[derive(Deserialize)]
-    struct ArtistHit {
-        id: u64,
-    }
-    #[derive(Deserialize)]
-    struct ArtistSearch {
-        data: Vec<ArtistHit>,
-    }
-    #[derive(Deserialize)]
-    struct ArtistDetail {
-        picture_xl: Option<String>,
-    }
-    let q = urlencode(artist.to_string());
-    let found: ArtistSearch = super::provider::http_client()
+#[derive(Debug, Deserialize)]
+struct ArtistHit {
+    id: u64,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct ArtistSearch {
+    data: Vec<ArtistHit>,
+}
+
+async fn deezer_artist_search(query: &str) -> Vec<ArtistHit> {
+    let q = urlencode(query.to_string());
+    let resp = match super::provider::http_client()
         .get(format!(
             "https://api.deezer.com/search/artist?q={q}&limit=5"
         ))
         .send()
         .await
-        .ok()?
-        .json()
+    {
+        Ok(resp) => resp,
+        Err(_) => return Vec::new(),
+    };
+    resp.json::<ArtistSearch>()
         .await
-        .ok()?;
-    let hit = found.data.into_iter().next()?;
+        .map(|found| found.data)
+        .unwrap_or_default()
+}
+
+/// Hits whose credit names the queried artist, in rank order. Deezer ranks
+/// loosely and the top result is often a namesake or a compilation credit,
+/// so the blind first hit is never taken: a stranger's face on the tile is
+/// worse than initials. Pure so tests can pin the selection rule.
+fn matching_hits<'a>(
+    artist: &'a str,
+    hits: &'a [ArtistHit],
+) -> impl Iterator<Item = &'a ArtistHit> {
+    hits.iter()
+        .filter(move |hit| same_artist(artist, &hit.name))
+}
+
+async fn deezer_picture_for_id(id: u64) -> Option<Artwork> {
+    #[derive(Deserialize)]
+    struct ArtistDetail {
+        picture_xl: Option<String>,
+    }
     let detail: ArtistDetail = super::provider::http_client()
-        .get(format!("https://api.deezer.com/artist/{}", hit.id))
+        .get(format!("https://api.deezer.com/artist/{id}"))
         .send()
         .await
         .ok()?
@@ -147,6 +168,32 @@ async fn deezer_artist_picture(artist: &str) -> Option<Artwork> {
         source: "deezer".into(),
         attribution: Some("Image from Deezer".into()),
     })
+}
+
+/// Artist profile picture with an identity guard: only a hit whose credit
+/// names the queried artist is used, trying each name match until one has
+/// pixels. A full collab credit rarely exists as one catalog entry, so a
+/// miss falls back to the headliner alone ("milet & MAN WITH A MISSION"
+/// -> "milet"): the headliner is a real member of the credit, so their
+/// photo still identifies the tile. A definitive miss returns None and the
+/// tile renders initials, never a stranger's face.
+async fn deezer_artist_picture(artist: &str) -> Option<Artwork> {
+    let hits = deezer_artist_search(artist).await;
+    for hit in matching_hits(artist, &hits) {
+        if let Some(art) = deezer_picture_for_id(hit.id).await {
+            return Some(art);
+        }
+    }
+    let headliner = primary_artist(artist);
+    if headliner != artist {
+        let hits = deezer_artist_search(&headliner).await;
+        for hit in matching_hits(&headliner, &hits) {
+            if let Some(art) = deezer_picture_for_id(hit.id).await {
+                return Some(art);
+            }
+        }
+    }
+    None
 }
 
 /// Cover plus whether the CAA stage went Down (transient). Deezer/iTunes
@@ -1094,6 +1141,31 @@ fn urlencode(s: String) -> String {
 /// tiles recover on their own once the provider is back.
 const DOWN_TTL: Duration = Duration::from_secs(60);
 
+/// Cache TTL for a resolved result: hits live a day, definitive misses 30
+/// minutes, transient outages 60 seconds. What counts as a hit follows the
+/// request: a track/album lookup hit when it found a cover, an artist-only
+/// lookup when it found an artist image. An artist-only miss is still a
+/// miss — caching it for the hit TTL pinned gray tiles for a full day
+/// after one transient provider failure, and client retries could never
+/// fix it because the server kept serving the cached null.
+fn cache_ttl_for(cover_requested: bool, result: &ArtworkResult, down: bool) -> Duration {
+    if cover_requested {
+        if result.cover_url.is_some() {
+            HIT_TTL
+        } else if down {
+            DOWN_TTL
+        } else {
+            MISS_TTL
+        }
+    } else if result.artist_image.is_some() {
+        HIT_TTL
+    } else if down {
+        DOWN_TTL
+    } else {
+        MISS_TTL
+    }
+}
+
 /// Covers + artist image for one entity, cached. Never errors.
 pub async fn artwork_for(artist: &str, track: Option<&str>, album: Option<&str>) -> ArtworkResult {
     let key = cache_key(artist, track, album);
@@ -1117,15 +1189,8 @@ pub async fn artwork_for(artist: &str, track: Option<&str>, album: Option<&str>)
     // Hits cache for a day. Definitive misses cache 30min. A transient
     // outage (MB/CAA down) caches only 60s: long enough to survive one
     // page of tiles, short enough that recovery shows up on its own.
-    // Artist-only lookups always cache.
     let cover_requested = track.is_some() || album.is_some();
-    let ttl = if result.cover_url.is_some() || !cover_requested {
-        HIT_TTL
-    } else if down {
-        DOWN_TTL
-    } else {
-        MISS_TTL
-    };
+    let ttl = cache_ttl_for(cover_requested, &result, down);
     cache_put(&key, &result, ttl);
     result
 }
@@ -1429,6 +1494,97 @@ mod artwork_tests {
         // A query that is ONLY packaging words falls back to all words.
         assert!(title_matches("OST", "OST"));
         assert!(!title_matches("", "Anything"));
+    }
+
+    #[test]
+    fn cache_ttl_treats_artist_only_miss_as_miss() {
+        use super::{cache_ttl_for, Artwork, ArtworkResult, DOWN_TTL, HIT_TTL, MISS_TTL};
+        fn art() -> Artwork {
+            Artwork {
+                url: "https://example.invalid/x.jpg".into(),
+                source: "test".into(),
+                attribution: None,
+            }
+        }
+        let empty = ArtworkResult::default();
+        // The reported bug: an artist-only lookup that found no image is a
+        // miss (30min), not a day-long gray tile after one failed fetch.
+        assert_eq!(cache_ttl_for(false, &empty, false), MISS_TTL);
+        assert_eq!(
+            cache_ttl_for(
+                false,
+                &ArtworkResult {
+                    artist_image: Some(art()),
+                    ..Default::default()
+                },
+                false
+            ),
+            HIT_TTL
+        );
+        assert_eq!(cache_ttl_for(false, &empty, true), DOWN_TTL);
+        // Cover-request behavior is unchanged: covers decide.
+        assert_eq!(
+            cache_ttl_for(
+                true,
+                &ArtworkResult {
+                    cover_url: Some(art()),
+                    ..Default::default()
+                },
+                false
+            ),
+            HIT_TTL
+        );
+        assert_eq!(cache_ttl_for(true, &empty, false), MISS_TTL);
+        assert_eq!(cache_ttl_for(true, &empty, true), DOWN_TTL);
+    }
+
+    #[test]
+    fn matching_hits_skips_unrelated_first_hit() {
+        use super::{matching_hits, ArtistHit};
+        // Live Deezer ranking for the collab credit: a solo artist first.
+        let hits = vec![
+            ArtistHit {
+                id: 8623006,
+                name: "Aimer".to_string(),
+            },
+            ArtistHit {
+                id: 5797990,
+                name: "MAN WITH A MISSION".to_string(),
+            },
+        ];
+        let ids: Vec<u64> = matching_hits("milet & MAN WITH A MISSION", &hits)
+            .map(|h| h.id)
+            .collect();
+        // Only the credit member survives — never Aimer's face on the tile.
+        assert_eq!(ids, vec![5797990]);
+    }
+
+    #[test]
+    fn matching_hits_keeps_exact_credit_first() {
+        use super::{matching_hits, ArtistHit};
+        let hits = vec![
+            ArtistHit {
+                id: 1362735,
+                name: "Charlie Puth".to_string(),
+            },
+            ArtistHit {
+                id: 11239321,
+                name: "Charlie Puth".to_string(),
+            },
+        ];
+        let ids: Vec<u64> = matching_hits("Charlie Puth", &hits).map(|h| h.id).collect();
+        assert_eq!(ids, vec![1362735, 11239321]);
+    }
+
+    #[test]
+    fn matching_hits_empty_without_credit_match() {
+        use super::{matching_hits, ArtistHit};
+        let hits = vec![ArtistHit {
+            id: 1,
+            name: "Morcheeba".to_string(),
+        }];
+        assert!(matching_hits("Ride", &hits).next().is_none());
+        assert!(matching_hits("Ride", &[]).next().is_none());
     }
 
     #[test]
