@@ -170,7 +170,7 @@ async fn read_context(state: &AppState, user_id: &str) -> Result<UserContext, Ap
         .unwrap_or_default();
     // One grouped pass (plan §9: no per-item round trips).
     let raw_history: Vec<(String, String, i64, i64, i64, Option<i64>)> = sqlx::query_as(
-        "SELECT l.raw_artist, l.raw_track, COUNT(*), MAX(l.listened_at),
+        "SELECT MIN(l.raw_artist), MIN(l.raw_track), COUNT(*), MAX(l.listened_at),
                 MAX(CASE WHEN v.user_id IS NOT NULL THEN 1 ELSE 0 END),
                 MAX(l.duration_ms)
          FROM listens l LEFT JOIN loves v ON v.user_id = l.user_id
@@ -262,7 +262,7 @@ async fn read_context(state: &AppState, user_id: &str) -> Result<UserContext, Ap
         });
     }
     let top_artists: Vec<String> = sqlx::query_scalar(
-        "SELECT raw_artist FROM listens WHERE user_id = $1
+        "SELECT MIN(raw_artist) FROM listens WHERE user_id = $1
          GROUP BY lower(trim(raw_artist)) ORDER BY COUNT(*) DESC LIMIT 3",
     )
     .bind(user_id)
@@ -273,7 +273,7 @@ async fn read_context(state: &AppState, user_id: &str) -> Result<UserContext, Ap
     let mut picks = Vec::new();
     let mut source = "community";
     let rows: Vec<(String, String, i64, Option<i64>, i64)> = sqlx::query_as(
-        "SELECT l.raw_artist, l.raw_track, COUNT(*) AS plays,
+        "SELECT MIN(l.raw_artist), MIN(l.raw_track), COUNT(*) AS plays,
                 MAX(l.duration_ms), MIN(l.listened_at)
          FROM listens l
          WHERE l.user_id != $1
@@ -284,7 +284,7 @@ async fn read_context(state: &AppState, user_id: &str) -> Result<UserContext, Ap
                  AND lower(trim(mine.raw_track)) = lower(trim(l.raw_track))
            )
          GROUP BY lower(trim(l.raw_artist)), lower(trim(l.raw_track))
-         ORDER BY plays DESC, lower(l.raw_artist), lower(l.raw_track)
+         ORDER BY plays DESC, MIN(l.raw_artist), MIN(l.raw_track)
          LIMIT 500",
     )
     .bind(user_id)
@@ -1214,7 +1214,7 @@ pub async fn rebuild_embeddings_for_db(
     let mut profiles = 0;
     for (user_id, source_count) in users {
         let rows: Vec<(String, String, i64, i64)> = sqlx::query_as(
-            "SELECT raw_artist, raw_track, CAST(COUNT(*) AS BIGINT), MAX(listened_at)
+            "SELECT MIN(raw_artist), MIN(raw_track), CAST(COUNT(*) AS BIGINT), MAX(listened_at)
              FROM listens WHERE user_id = $1
              GROUP BY lower(trim(raw_artist)), lower(trim(raw_track))
              ORDER BY MAX(listened_at) DESC LIMIT 500",
@@ -1379,6 +1379,59 @@ mod tests {
             updates.iter().map(|update| update.done).collect::<Vec<_>>(),
             vec![false, false, true]
         );
+    }
+
+    /// Portable `read_context`: the grouped history/community queries must
+    /// run on both backends. Postgres rejects bare columns under
+    /// `lower(trim(...))` grouping, which SQLite silently accepts — so this
+    /// runs against live Postgres when `TEST_DATABASE_URL` is set (CI
+    /// `postgres` job) and SQLite otherwise.
+    #[tokio::test]
+    async fn read_context_groups_history_on_both_backends() {
+        let db = if let Ok(url) = std::env::var("TEST_DATABASE_URL") {
+            Db::connect(&url).await.unwrap()
+        } else {
+            test_db().await
+        };
+        // Hermetic reruns on a shared database.
+        for stale in ["pg-group-target", "pg-group-neighbour"] {
+            sqlx::query("DELETE FROM users WHERE username = $1")
+                .bind(stale)
+                .execute(db.pool())
+                .await
+                .unwrap();
+        }
+        let target = users::create_user(&db, "pg-group-target", "Target", "password", "user")
+            .await
+            .unwrap();
+        let neighbour =
+            users::create_user(&db, "pg-group-neighbour", "Neighbour", "password", "user")
+                .await
+                .unwrap();
+        let now = Utc::now().timestamp();
+        // Case variants merge into one grouped history row.
+        add_listen(&db, &target.id, "Slowdive", "Alison", now - 60).await;
+        add_listen(&db, &target.id, "slowdive", "alison", now - 50).await;
+        add_listen(&db, &neighbour.id, "Slowdive", "Alison", now - 40).await;
+        add_listen(&db, &neighbour.id, "New Artist", "New Track", now - 30).await;
+        let state = AppState::new(db.clone(), Default::default());
+
+        let context = read_context(&state, &target.id).await.unwrap();
+        assert_eq!(context.history.len(), 1);
+        assert_eq!(context.history[0].plays, 2);
+        assert_eq!(context.source, "community");
+        assert!(context
+            .picks
+            .iter()
+            .any(|pick| pick.track.title == "New Track"));
+
+        for stale in ["pg-group-target", "pg-group-neighbour"] {
+            sqlx::query("DELETE FROM users WHERE username = $1")
+                .bind(stale)
+                .execute(db.pool())
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]

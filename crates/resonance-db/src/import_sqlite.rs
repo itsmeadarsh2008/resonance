@@ -14,12 +14,6 @@ enum ColKind {
     Text,
 }
 
-#[derive(Clone)]
-enum Val {
-    Int(Option<i64>),
-    Text(Option<String>),
-}
-
 struct TableSpec {
     name: &'static str,
     cols: &'static [(&'static str, ColKind)],
@@ -432,32 +426,42 @@ async fn copy_table(src: &Db, dst: &Db, spec: &TableSpec) -> Result<i64, DbError
     use sqlx::Row;
     let mut copied = 0i64;
     for chunk in rows.chunks(200) {
-        let mut qb = sqlx::QueryBuilder::new(format!(
-            "INSERT INTO {} ({}) ",
+        // Numbered placeholders: `QueryBuilder::push_bind` emits `?`
+        // through the `Any` driver, which Postgres rejects (see `Placeholders`).
+        let mut sql = format!(
+            "INSERT INTO {} ({}) VALUES ",
             spec.name,
             cols.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")
-        ));
-        qb.push_values(chunk, |mut b, row| {
+        );
+        let mut ph = crate::db::Placeholders::default();
+        for (i, _) in chunk.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            sql.push('(');
+            for (j, _) in cols.iter().enumerate() {
+                if j > 0 {
+                    sql.push_str(", ");
+                }
+                ph.push_sql(&mut sql);
+            }
+            sql.push(')');
+        }
+        sql.push_str(" ON CONFLICT DO NOTHING");
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for row in chunk {
             for (i, (_, kind)) in cols.iter().enumerate() {
-                let val = match kind {
-                    ColKind::Int => Val::Int(row.try_get::<Option<i64>, usize>(i).unwrap_or(None)),
+                match kind {
+                    ColKind::Int => {
+                        query = query.bind(row.try_get::<Option<i64>, usize>(i).unwrap_or(None));
+                    }
                     ColKind::Text => {
-                        Val::Text(row.try_get::<Option<String>, usize>(i).unwrap_or(None))
-                    }
-                };
-                match val {
-                    Val::Int(v) => {
-                        b.push_bind(v);
-                    }
-                    Val::Text(v) => {
-                        b.push_bind(v);
+                        query = query.bind(row.try_get::<Option<String>, usize>(i).unwrap_or(None));
                     }
                 }
             }
-        });
-        qb.push(" ON CONFLICT DO NOTHING");
-        copied += qb
-            .build()
+        }
+        copied += query
             .execute(dst.pool())
             .await
             .map_err(DbError::Sqlx)?

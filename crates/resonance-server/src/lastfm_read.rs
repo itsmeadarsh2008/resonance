@@ -284,7 +284,7 @@ async fn top_query(
     include_private: bool,
     limit: i64,
 ) -> Result<Vec<(String, String, String, i64)>, ApiError> {
-    use sqlx::QueryBuilder;
+    use resonance_db::db::Placeholders;
     // Returns (artist, album, track, plays).
     let now_ts = chrono::Utc::now().timestamp();
     let since = from.or_else(|| window.map(|w| now_ts - w));
@@ -294,36 +294,53 @@ async fn top_query(
         TopKind::Albums => ("raw_artist AS a, raw_album AS b, '' AS c", "a, b"),
         TopKind::Tracks => ("raw_artist AS a, '' AS b, raw_track AS c", "a, c"),
     };
-    let mut qb = QueryBuilder::new(format!(
+    // Numbered placeholders: `QueryBuilder::push_bind` emits `?` through
+    // the `Any` driver, which Postgres rejects (see `Placeholders`).
+    let mut sql = format!(
         "SELECT {select}, COUNT(*) AS plays FROM listens l JOIN users u ON u.id = l.user_id WHERE 1=1"
-    ));
+    );
+    let mut ph = Placeholders::default();
     if kind == TopKind::Albums {
-        qb.push(" AND raw_album IS NOT NULL");
+        sql.push_str(" AND raw_album IS NOT NULL");
     }
-    if let Some(user_id) = user_filter {
-        qb.push(" AND l.user_id = ");
-        qb.push_bind(user_id);
+    if user_filter.is_some() {
+        sql.push_str(" AND l.user_id = ");
+        ph.push_sql(&mut sql);
         if !include_private {
-            qb.push(" AND l.visibility < 3");
+            sql.push_str(" AND l.visibility < 3");
         }
     } else {
-        qb.push(" AND l.visibility < 3 AND u.privacy_history = 0");
+        sql.push_str(" AND l.visibility < 3 AND u.privacy_history = 0");
+    }
+    if country.is_some() {
+        sql.push_str(" AND u.country = ");
+        ph.push_sql(&mut sql);
+    }
+    if since.is_some() {
+        sql.push_str(" AND l.listened_at >= ");
+        ph.push_sql(&mut sql);
+    }
+    if to.is_some() {
+        sql.push_str(" AND l.listened_at <= ");
+        ph.push_sql(&mut sql);
+    }
+    sql.push_str(&format!(" GROUP BY {group} ORDER BY plays DESC LIMIT "));
+    ph.push_sql(&mut sql);
+    let mut query = sqlx::query_as::<_, (String, String, String, i64)>(sqlx::AssertSqlSafe(sql));
+    if let Some(user_id) = user_filter {
+        query = query.bind(user_id);
     }
     if let Some(country) = country {
-        qb.push(" AND u.country = ");
-        qb.push_bind(country);
+        query = query.bind(country);
     }
     if let Some(since) = since {
-        qb.push(" AND l.listened_at >= ");
-        qb.push_bind(since);
+        query = query.bind(since);
     }
     if let Some(to) = to {
-        qb.push(" AND l.listened_at <= ");
-        qb.push_bind(to);
+        query = query.bind(to);
     }
-    qb.push(format!(" GROUP BY {group} ORDER BY plays DESC LIMIT "));
-    qb.push_bind(limit);
-    qb.build_query_as::<(String, String, String, i64)>()
+    query = query.bind(limit);
+    query
         .fetch_all(db.pool())
         .await
         .map_err(|_| ApiError::Internal)

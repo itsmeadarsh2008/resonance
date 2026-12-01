@@ -102,32 +102,34 @@ pub struct TrackUpsert<'a> {
 /// Multi-row catalog upsert (chunked so both backends stay under their bind
 /// limits). Best-effort callers may ignore errors.
 pub async fn upsert_tracks_batch(db: &Db, items: &[TrackUpsert<'_>]) -> Result<(), DbError> {
-    use sqlx::QueryBuilder;
+    use crate::db::Placeholders;
     for chunk in items.chunks(100) {
         if chunk.is_empty() {
             continue;
         }
         let now = now();
-        let mut qb = QueryBuilder::new(
+        // Numbered placeholders: `QueryBuilder::push_bind` emits `?`
+        // through the `Any` driver, which Postgres rejects (see `Placeholders`).
+        let mut sql = String::from(
             "INSERT INTO recommendation_tracks
             (track_key, artist, title, album, genres_json, tags_json, release_year,
-             duration_ms, first_seen_at, metadata_source) ",
+             duration_ms, first_seen_at, metadata_source) VALUES ",
         );
-        qb.push_values(chunk, |mut b, item| {
-            let genres = serde_json::to_string(item.genres).unwrap_or_else(|_| "[]".to_string());
-            let tags = serde_json::to_string(item.tags).unwrap_or_else(|_| "[]".to_string());
-            b.push_bind(track_key(item.artist, item.title))
-                .push_bind(item.artist)
-                .push_bind(item.title)
-                .push_bind(item.album)
-                .push_bind(genres)
-                .push_bind(tags)
-                .push_bind(item.release_year)
-                .push_bind(item.duration_ms)
-                .push_bind(now)
-                .push_bind(item.metadata_source);
-        });
-        qb.push(
+        let mut ph = Placeholders::default();
+        for (i, _) in chunk.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            sql.push('(');
+            for j in 0..10 {
+                if j > 0 {
+                    sql.push_str(", ");
+                }
+                ph.push_sql(&mut sql);
+            }
+            sql.push(')');
+        }
+        sql.push_str(
             " ON CONFLICT(track_key) DO UPDATE SET
              album = COALESCE(recommendation_tracks.album, excluded.album),
              duration_ms = COALESCE(recommendation_tracks.duration_ms, excluded.duration_ms),
@@ -138,7 +140,24 @@ pub async fn upsert_tracks_batch(db: &Db, items: &[TrackUpsert<'_>]) -> Result<(
              release_year = COALESCE(recommendation_tracks.release_year, excluded.release_year),
              metadata_source = COALESCE(recommendation_tracks.metadata_source, excluded.metadata_source)",
         );
-        qb.build().execute(db.pool()).await.map_err(DbError::Sqlx)?;
+        // Bind every row's values in placeholder order.
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for item in chunk {
+            let genres = serde_json::to_string(item.genres).unwrap_or_else(|_| "[]".to_string());
+            let tags = serde_json::to_string(item.tags).unwrap_or_else(|_| "[]".to_string());
+            query = query
+                .bind(track_key(item.artist, item.title))
+                .bind(item.artist)
+                .bind(item.title)
+                .bind(item.album)
+                .bind(genres)
+                .bind(tags)
+                .bind(item.release_year)
+                .bind(item.duration_ms)
+                .bind(now)
+                .bind(item.metadata_source);
+        }
+        query.execute(db.pool()).await.map_err(DbError::Sqlx)?;
     }
     Ok(())
 }
@@ -150,23 +169,32 @@ pub async fn get_tracks_batch(
     keys: &[String],
     model: &str,
 ) -> Result<std::collections::HashMap<String, Track>, DbError> {
-    use sqlx::QueryBuilder;
+    use crate::db::Placeholders;
     use std::collections::HashMap;
     let mut out = HashMap::new();
     for chunk in keys.chunks(200) {
         if chunk.is_empty() {
             continue;
         }
-        let mut qb = QueryBuilder::new(
+        // Numbered placeholders (see `Placeholders`): `push_bind` emits
+        // `?`, which Postgres rejects.
+        let mut sql = String::from(
             "SELECT t.track_key, t.artist, t.title, t.album, t.genres_json, t.tags_json,
                     t.release_year, t.duration_ms, t.first_seen_at
              FROM recommendation_tracks t WHERE t.track_key IN (",
         );
-        let mut separated = qb.separated(", ");
-        for key in chunk {
-            separated.push_bind(key);
+        let mut ph = Placeholders::default();
+        for (i, _) in chunk.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            ph.push_sql(&mut sql);
         }
-        separated.push_unseparated(")");
+        sql.push(')');
+        let mut query = sqlx::query_as::<_, TrackRow>(sqlx::AssertSqlSafe(sql));
+        for key in chunk {
+            query = query.bind(key);
+        }
         type TrackRow = (
             String,
             String,
@@ -178,24 +206,27 @@ pub async fn get_tracks_batch(
             Option<i64>,
             i64,
         );
-        let rows: Vec<TrackRow> = qb
-            .build_query_as()
-            .fetch_all(db.pool())
-            .await
-            .map_err(DbError::Sqlx)?;
-        let mut emb = QueryBuilder::new(
+        let rows: Vec<TrackRow> = query.fetch_all(db.pool()).await.map_err(DbError::Sqlx)?;
+        let mut emb_sql = String::from(
             "SELECT track_key, vector_json FROM recommendation_embeddings
              WHERE model = ",
         );
-        emb.push_bind(model);
-        emb.push(" AND track_key IN (");
-        let mut separated = emb.separated(", ");
-        for key in chunk {
-            separated.push_bind(key);
+        let mut emb_ph = Placeholders::default();
+        emb_ph.push_sql(&mut emb_sql);
+        emb_sql.push_str(" AND track_key IN (");
+        for (i, _) in chunk.iter().enumerate() {
+            if i > 0 {
+                emb_sql.push_str(", ");
+            }
+            emb_ph.push_sql(&mut emb_sql);
         }
-        separated.push_unseparated(")");
-        let vectors: Vec<(String, String)> = emb
-            .build_query_as()
+        emb_sql.push(')');
+        let mut emb_query =
+            sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(emb_sql)).bind(model);
+        for key in chunk {
+            emb_query = emb_query.bind(key);
+        }
+        let vectors: Vec<(String, String)> = emb_query
             .fetch_all(db.pool())
             .await
             .map_err(DbError::Sqlx)?;

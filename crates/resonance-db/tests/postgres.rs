@@ -85,6 +85,50 @@ async fn postgres_backend_runs_the_shared_query_set() {
         .await
         .expect_err("self-follow is refused");
 
+    // Batch catalog paths: multi-row INSERT and IN-list SELECT. These are
+    // built dynamically at runtime, so they pin the portable `$N`
+    // placeholder contract on Postgres (the `?` form fails here).
+    let genres = vec!["rock".to_string()];
+    let tags: Vec<String> = vec![];
+    let batch = vec![
+        resonance_db::recommendations::TrackUpsert {
+            artist: "Slowdive",
+            title: "Alison",
+            album: Some("Souvlaki"),
+            duration_ms: Some(200_000),
+            genres: &genres,
+            tags: &tags,
+            release_year: Some(1993),
+            metadata_source: Some("test"),
+        },
+        resonance_db::recommendations::TrackUpsert {
+            artist: "My Bloody Valentine",
+            title: "Only Shallow",
+            album: Some("Loveless"),
+            duration_ms: None,
+            genres: &genres,
+            tags: &tags,
+            release_year: None,
+            metadata_source: None,
+        },
+    ];
+    resonance_db::recommendations::upsert_tracks_batch(&db, &batch)
+        .await
+        .unwrap();
+    let tracks = resonance_db::recommendations::get_tracks_batch(
+        &db,
+        &[
+            "slowdive\x1falison".to_string(),
+            "my bloody valentine\x1fonly shallow".to_string(),
+            "nobody\x1fnothing".to_string(),
+        ],
+        "none",
+    )
+    .await
+    .unwrap();
+    assert_eq!(tracks.len(), 2);
+    assert_eq!(tracks["slowdive\x1falison"].release_year, Some(1993));
+
     // Cleanup so reruns stay hermetic.
     sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(&user.id)

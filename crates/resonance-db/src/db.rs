@@ -22,6 +22,27 @@ pub struct Db {
     dialect: Dialect,
 }
 
+/// Numbered `$N` placeholders for statements assembled at runtime.
+///
+/// sqlx 0.9's `QueryBuilder::push_bind` emits `?` through the `Any` driver
+/// without translating to `$N`, which Postgres rejects — so any dynamic
+/// statement must number its own placeholders and `.bind()` values in the
+/// same order. `$N` is valid on both backends (SQLite accepts the `$NNN`
+/// form; the Phase-0 gate below pins it), keeping one portable query set.
+#[derive(Debug, Default)]
+pub struct Placeholders {
+    next: usize,
+}
+
+impl Placeholders {
+    /// Append the next `$N` placeholder to `sql`.
+    pub fn push_sql(&mut self, sql: &mut String) {
+        self.next += 1;
+        use std::fmt::Write;
+        write!(sql, "${}", self.next).expect("writing to a String cannot fail");
+    }
+}
+
 /// Versioned DDL for the Community/Public (PostgreSQL) profile.
 static POSTGRES_MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/postgres");
 
