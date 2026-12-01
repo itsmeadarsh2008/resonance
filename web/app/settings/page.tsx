@@ -766,6 +766,10 @@ export default function SettingsPage() {
               </Field>
             ))}
           </div>
+          <p className="text-xs text-muted-foreground">
+            Public profiles and listening history are visible to anyone with the link —
+            including chat embeds — without signing in. Anything else needs an account.
+          </p>
           <div className="flex flex-wrap items-center gap-3">
             <Button
               onClick={saveProfile}

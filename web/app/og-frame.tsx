@@ -16,22 +16,31 @@ const INK = "#fafafa";
 const QUIET = "#d4d4d8";
 const GROUND = "#131315";
 
-/** Resonance mark: concentric arcs + wedge, stroked, no mask. */
+/**
+ * Resonance mark, faithful to `public/resonance-logo.svg`: identical
+ * paths (wedge offset included), monochrome strokes, hub hole punched.
+ * White instead of the file's near-black so it reads on the dark card;
+ * the hole is punched with the ground color as the file's mask does.
+ */
+const MARK = "#fafafa";
+
 export function LogoMark({ size }: { size: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 200 200">
       <path
         d="M100 100 L88.9 179.2 A80 80 0 0 1 88.9 20.8 Z"
-        fill={RED}
-        stroke={RED}
+        fill={MARK}
+        stroke={MARK}
         strokeWidth="6"
         strokeLinejoin="round"
+        transform="translate(-4 0)"
       />
-      <g fill="none" stroke={RED} strokeLinecap="round">
+      <g fill="none" stroke={MARK} strokeLinecap="round">
         <path strokeWidth="12" d="M115.4 27.6 A74 74 0 0 1 115.4 172.4" />
         <path strokeWidth="10" d="M110.4 51.1 A50 50 0 0 1 110.4 148.9" />
         <path strokeWidth="8" d="M105.8 72.6 A28 28 0 0 1 105.8 127.4" />
       </g>
+      <circle cx="100" cy="100" r="13" fill={GROUND} />
     </svg>
   );
 }
@@ -59,6 +68,7 @@ export function OgFrame({
   subtitle,
   footer,
   initial,
+  avatarUrl,
 }: {
   title: string;
   subtitle: string;
@@ -66,6 +76,8 @@ export function OgFrame({
   /** Capital shown in the avatar disc; omit for the brand card, which
       shows the logo mark instead. */
   initial?: string;
+  /** Profile picture (data URL); wins over the initial when present. */
+  avatarUrl?: string | null;
 }) {
   return (
     <div
@@ -85,7 +97,16 @@ export function OgFrame({
     >
       <Rings />
       <div style={{ display: "flex", alignItems: "center", gap: 32 }}>
-        {initial ? (
+        {avatarUrl ? (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img
+            src={avatarUrl}
+            alt=""
+            width={112}
+            height={112}
+            style={{ borderRadius: "50%", objectFit: "cover" }}
+          />
+        ) : initial ? (
           <div
             style={{
               display: "flex",

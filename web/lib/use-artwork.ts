@@ -50,7 +50,7 @@ function cached(key: string): ArtworkEntry | undefined {
 
 function fetchEntry(
   key: string,
-  token: string,
+  token: string | null,
   item: ArtworkKey,
 ): Promise<ArtworkEntry> {
   const hit = cached(key);
@@ -79,14 +79,22 @@ function fetchEntry(
   return p;
 }
 
-/** Batch-fetch artwork for a set of entities (cached client- and server-side). */
-export function useArtworks(items: ArtworkKey[]) {
+/**
+ * Batch-fetch artwork for a set of entities (cached client- and
+ * server-side). Pass an explicit token for anonymous browsing (null sends
+ * no credential); omit it to keep the legacy session requirement, which
+ * existing call sites rely on.
+ */
+export function useArtworks(items: ArtworkKey[], token?: string | null) {
   const { session } = useAuth();
+  const effective = token !== undefined ? token : (session?.token ?? null);
+  const requireSession = token === undefined;
   const [art, setArt] = useState<Record<string, ArtworkEntry>>({});
   const signature = items.map(keyOf).join("\n");
 
   useEffect(() => {
-    if (!session || items.length === 0) return;
+    if (items.length === 0) return;
+    if (requireSession && !session) return;
     let live = true;
     // Serve what the session already knows immediately; fetch the rest once.
     const base: Record<string, ArtworkEntry> = {};
@@ -101,7 +109,7 @@ export function useArtworks(items: ArtworkKey[]) {
     if (missing.length === 0) return;
     const load = async ({ key, item }: { key: string; item: ArtworkKey }) => {
       try {
-        const entry = await fetchEntry(key, session.token, item);
+        const entry = await fetchEntry(key, effective, item);
         if (live) {
           setArt((current) => ({ ...current, [key]: entry }));
         }
@@ -133,7 +141,7 @@ export function useArtworks(items: ArtworkKey[]) {
       live = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session, signature]);
+  }, [effective, session, signature]);
 
   return art;
 }
