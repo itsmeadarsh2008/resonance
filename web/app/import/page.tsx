@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 
 import { api, API_BASE } from "@/lib/api";
 import { formatNumber } from "@/lib/format";
+import { parseHistoryFile, rowsToCsv } from "@/lib/import-file";
 import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/use-api";
 import { ServiceLogo, serviceLabel } from "@/components/service-logo";
@@ -59,6 +60,8 @@ export default function ImportPage() {
   const [importError, setImportError] = useState<string | null>(null);
   const [startingImport, setStartingImport] = useState(false);
   const [activeImportId, setActiveImportId] = useState<string | null>(null);
+  const [fileNote, setFileNote] = useState<string | null>(null);
+  const [readingFile, setReadingFile] = useState(false);
 
   useEffect(() => {
     if (session === null) router.replace("/login");
@@ -95,6 +98,37 @@ export default function ImportPage() {
 
   if (!session) return null;
   const base = `/api/v1/users/${session.username}`;
+
+  async function loadHistoryFile(file: File | undefined) {
+    if (!file || readingFile) return;
+    setReadingFile(true);
+    setFileNote(null);
+    setImportError(null);
+    try {
+      const text = await file.text();
+      const parsed = parseHistoryFile(file.name, text);
+      if (parsed.rows.length === 0) {
+        setImportError(
+          parsed.warnings[0] ??
+            "No scrobbles found in that file — need a Last.fm CSV or JSON export.",
+        );
+        return;
+      }
+      setData(rowsToCsv(parsed.rows));
+      setSource("csv");
+      setReport(null);
+      const bits = [`${formatNumber(parsed.rows.length)} scrobbles loaded from ${file.name}`];
+      if (parsed.skipped > 0) bits.push(`${formatNumber(parsed.skipped)} rows skipped (no artist/track)`);
+      if (parsed.missingTimestamp > 0) {
+        bits.push(`${formatNumber(parsed.missingTimestamp)} without timestamps`);
+      }
+      setFileNote(`${bits.join(" · ")}. Review below, then dry-run or import.`);
+    } catch {
+      setImportError("Could not read that file.");
+    } finally {
+      setReadingFile(false);
+    }
+  }
 
   async function runImport(dryRun: boolean) {
     setImportError(null);
@@ -263,6 +297,32 @@ export default function ImportPage() {
           ) : (
             <Field>
               <FieldLabel htmlFor="import-data">Export data</FieldLabel>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={readingFile}
+                  onClick={() => document.getElementById("history-file")?.click()}
+                >
+                  {readingFile ? "Reading…" : "Choose export file"}
+                </Button>
+                <input
+                  id="history-file"
+                  type="file"
+                  accept=".csv,.json,application/json,text/csv"
+                  className="sr-only"
+                  disabled={readingFile}
+                  onChange={(e) => {
+                    void loadHistoryFile(e.target.files?.[0]);
+                    e.target.value = "";
+                  }}
+                />
+                <span className="text-xs text-muted-foreground">
+                  Last.fm CSV or JSON export — parsed in your browser, nothing leaves until
+                  you import.
+                </span>
+              </div>
+              {fileNote && <p className="text-xs text-muted-foreground">{fileNote}</p>}
               <textarea
                 id="import-data"
                 className="min-h-32 rounded-md border bg-background p-2 font-mono text-xs"

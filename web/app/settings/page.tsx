@@ -417,15 +417,20 @@ export default function SettingsPage() {
       isVideo ? "Storing video…" : "Resizing photo to fit browser storage…",
     );
     try {
-      const err = await appearance.setBackgroundFile(file);
-      if (err) {
-        setBgNote(err);
+      const { dataUrl, error } = await appearance.setBackgroundFile(file);
+      if (error) {
+        setBgNote(error);
         return;
       }
       if (isVideo) {
         // Video uploads live in this browser's IndexedDB and are never
         // sent to the database.
         setBgNote("Video backdrop updated — kept in this browser only.");
+      } else if (dataUrl) {
+        // Uploaded photos sync to the account like URL backdrops; only
+        // videos stay local.
+        await persistAppearance({ background_url: dataUrl, background_kind: "image" });
+        setBgNote("Backdrop updated and saved to your account.");
       } else {
         setBgNote("Backdrop updated.");
       }

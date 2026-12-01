@@ -172,8 +172,12 @@ interface AppearanceCtx {
   clearBackground: () => void;
   setBackgroundDim: (dim: number) => void;
   setCardTransparency: (transparency: number) => void;
-  /** Store a photo (downscaled to fit) or a video (IndexedDB) upload. */
-  setBackgroundFile: (file: File) => Promise<string | null>;
+  /**
+   * Store a photo (downscaled to fit, returned as a data URL so the caller
+   * can persist it) or a video (IndexedDB, browser-local only).
+   * Resolves an error message on failure, null error on success.
+   */
+  setBackgroundFile: (file: File) => Promise<{ dataUrl: string | null; error: string | null }>;
 }
 
 const Ctx = createContext<AppearanceCtx | null>(null);
@@ -410,12 +414,15 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
   const setBackgroundFile = useCallback(async (file: File) => {
     if (file.type.startsWith("video/")) {
       if (file.size > MAX_VIDEO_BYTES) {
-        return `Video is too large (max ${MAX_VIDEO_BYTES / 1024 / 1024} MB).`;
+        return {
+          dataUrl: null,
+          error: `Video is too large (max ${MAX_VIDEO_BYTES / 1024 / 1024} MB).`,
+        };
       }
       try {
         await putBackdropVideo(file);
       } catch {
-        return "Could not store that video in this browser.";
+        return { dataUrl: null, error: "Could not store that video in this browser." };
       }
       setSettings((s) => ({
         ...s,
@@ -423,19 +430,22 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
         backgroundKind: "video",
         backgroundVideoId: VIDEO_IDB_ID,
       }));
-      return null;
+      return { dataUrl: null, error: null };
     }
     if (!file.type.startsWith("image/")) {
-      return "That file is not an image or video.";
+      return { dataUrl: null, error: "That file is not an image or video." };
     }
     if (file.size > MAX_IMAGE_INPUT_BYTES) {
-      return `Image is too large (max ${MAX_IMAGE_INPUT_BYTES / 1024 / 1024} MB).`;
+      return {
+        dataUrl: null,
+        error: `Image is too large (max ${MAX_IMAGE_INPUT_BYTES / 1024 / 1024} MB).`,
+      };
     }
     let dataUrl: string;
     try {
       dataUrl = await fileToBackdropDataUrl(file);
     } catch {
-      return "Could not read that image.";
+      return { dataUrl: null, error: "Could not read that image." };
     }
     void clearBackdropVideo();
     setSettings((s) => ({
@@ -444,7 +454,7 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
       backgroundKind: "image",
       backgroundVideoId: null,
     }));
-    return null;
+    return { dataUrl, error: null };
   }, []);
 
   const setBackgroundDim = useCallback((dim: number) => {

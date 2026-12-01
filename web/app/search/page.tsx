@@ -1,13 +1,15 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { IconSearch } from "@tabler/icons-react";
+import { IconSearch, IconShieldCheck } from "@tabler/icons-react";
 
 import { api } from "@/lib/api";
 import { formatNumber } from "@/lib/format";
 import { useAuth } from "@/lib/auth";
 import { ArtworkImage } from "@/components/artwork-image";
+import { UserAvatar } from "@/components/user-avatar";
 import { TrackText } from "@/components/track-text";
 import { useArtworks } from "@/lib/use-artwork";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -51,7 +53,15 @@ interface MetaResult {
   candidates: Candidate[];
 }
 
-type Source = "library" | "metadata";
+type Source = "library" | "metadata" | "people";
+
+interface PersonHit {
+  username: string;
+  display_name: string;
+  avatar: string | null;
+  is_admin: boolean;
+  following: boolean;
+}
 
 export default function SearchPage() {
   const { session } = useAuth();
@@ -60,6 +70,8 @@ export default function SearchPage() {
   const [source, setSource] = useState<Source>("library");
   const [results, setResults] = useState<LibraryHit[] | null>(null);
   const [meta, setMeta] = useState<MetaResult | null>(null);
+  const [people, setPeople] = useState<PersonHit[] | null>(null);
+  const [followBusy, setFollowBusy] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [searchedSource, setSearchedSource] = useState<Source | null>(null);
@@ -94,6 +106,15 @@ export default function SearchPage() {
         );
         setResults(data.items);
         setMeta(null);
+        setPeople(null);
+      } else if (nextSource === "people") {
+        const data = await api<{ items: PersonHit[] }>(
+          `/api/v1/users/search?q=${encodeURIComponent(term)}`,
+          session.token,
+        );
+        setPeople(data.items);
+        setResults(null);
+        setMeta(null);
       } else {
         const [artist, ...rest] = term.split(" - ");
         const params = new URLSearchParams({
@@ -106,11 +127,36 @@ export default function SearchPage() {
         );
         setMeta(data);
         setResults(null);
+        setPeople(null);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "search failed");
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function toggleFollow(person: PersonHit) {
+    if (!session || followBusy) return;
+    setFollowBusy(person.username);
+    try {
+      await api(
+        person.following ? "/api/v1/unfollow" : "/api/v1/follow",
+        session.token,
+        {
+          method: "POST",
+          body: JSON.stringify({ username: person.username }),
+        },
+      );
+      setPeople((current) =>
+        current?.map((p) =>
+          p.username === person.username ? { ...p, following: !p.following } : p,
+        ) ?? null,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "follow failed");
+    } finally {
+      setFollowBusy(null);
     }
   }
 
@@ -132,10 +178,11 @@ export default function SearchPage() {
           <IconSearch className="size-5" aria-hidden="true" />
         </span>
         <div className="min-w-0">
-          <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">Music search</p>
-          <h1 className="font-heading text-2xl font-bold sm:text-3xl">Find My Music</h1>
+          <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground">Search</p>
+          <h1 className="font-heading text-2xl font-bold sm:text-3xl">Find music & people</h1>
           <p className="mt-1 max-w-xl text-sm text-muted-foreground">
-            Search your listening history or look up a track across music catalogs.
+            Search your listening history, look up a track across music catalogs, or find
+            people to follow.
           </p>
         </div>
       </header>
@@ -147,23 +194,32 @@ export default function SearchPage() {
       >
         <Card className="overflow-visible">
           <CardContent className="flex flex-col gap-4 p-4 sm:p-5">
-            <TabsList className="grid w-full grid-cols-2">
+            <TabsList className="grid w-full grid-cols-3">
               <TabsTrigger value="library" className="h-10">
                 My library
               </TabsTrigger>
               <TabsTrigger value="metadata" className="h-10">
                 Music catalogs
               </TabsTrigger>
+              <TabsTrigger value="people" className="h-10">
+                People
+              </TabsTrigger>
             </TabsList>
 
             <div className="min-w-0">
               <p className="text-sm font-medium">
-                {source === "library" ? "Search your scrobbles" : "Look up track details"}
+                {source === "library"
+                  ? "Search your scrobbles"
+                  : source === "people"
+                    ? "Find people to follow"
+                    : "Look up track details"}
               </p>
               <p className="mt-1 text-xs text-muted-foreground">
                 {source === "library"
                   ? "Find artists, tracks, or albums in your listening history."
-                  : "Enter an artist and track, separated by a dash."}
+                  : source === "people"
+                    ? "Usernames and display names, two or more characters. Only profiles visible to you appear."
+                    : "Enter an artist and track, separated by a dash."}
               </p>
             </div>
 
@@ -179,7 +235,9 @@ export default function SearchPage() {
                 placeholder={
                   source === "library"
                     ? "Artist, track, or album"
-                    : "Artist — Track"
+                    : source === "people"
+                      ? "Username or display name"
+                      : "Artist — Track"
                 }
                 value={q}
                 onChange={(e) => setQ(e.target.value)}
@@ -265,6 +323,85 @@ export default function SearchPage() {
                     >
                       {new Date(r.last_played * 1000).toLocaleDateString()}
                     </time>
+                  </div>
+                ))}
+              </CardContent>
+            </Card>
+          )}
+        </TabsContent>
+        <TabsContent value="people" className="mt-0">
+          <div className="mb-3 flex items-baseline justify-between gap-3">
+            <h2 className="text-sm font-semibold">People</h2>
+            {people !== null && (
+              <span className="text-xs text-muted-foreground">
+                {formatNumber(people.length)} {people.length === 1 ? "match" : "matches"}
+              </span>
+            )}
+          </div>
+          {loading && source === "people" ? (
+            <div className="flex flex-col gap-2">
+              <Skeleton className="h-16 w-full" />
+              <Skeleton className="h-16 w-full" />
+              <Skeleton className="h-16 w-full" />
+            </div>
+          ) : people === null ? (
+            searchedSource !== "people" && (
+              <Empty className="min-h-52 rounded-xl border border-dashed">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <IconSearch aria-hidden="true" />
+                  </EmptyMedia>
+                  <EmptyTitle>Find people</EmptyTitle>
+                  <EmptyDescription>
+                    Only profiles you can view appear here — private accounts stay hidden.
+                  </EmptyDescription>
+                </EmptyHeader>
+              </Empty>
+            )
+          ) : people.length === 0 ? (
+            <Empty className="min-h-52 rounded-xl border border-dashed">
+              <EmptyHeader>
+                <EmptyTitle>No people found</EmptyTitle>
+                <EmptyDescription>No visible profile matches “{q}”. Try another search.</EmptyDescription>
+              </EmptyHeader>
+            </Empty>
+          ) : (
+            <Card>
+              <CardContent className="divide-y p-2 sm:p-3">
+                {people.map((p) => (
+                  <div key={p.username} className="flex min-w-0 items-center gap-3 px-2 py-3">
+                    <Link
+                      href={`/user/${encodeURIComponent(p.username)}`}
+                      className="flex min-w-0 flex-1 items-center gap-3"
+                    >
+                      <UserAvatar
+                        name={p.display_name || p.username}
+                        avatar={p.avatar}
+                        className="size-11 shrink-0 rounded-full"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 truncate text-sm font-medium">
+                          <span className="truncate">{p.display_name || p.username}</span>
+                          {p.is_admin && (
+                            <IconShieldCheck className="size-4 shrink-0 text-primary" aria-label="Instance admin" />
+                          )}
+                        </div>
+                        <div className="truncate text-xs text-muted-foreground">@{p.username}</div>
+                      </div>
+                    </Link>
+                    <Button
+                      size="sm"
+                      variant={p.following ? "outline" : "default"}
+                      disabled={followBusy === p.username}
+                      onClick={() => void toggleFollow(p)}
+                      className="shrink-0"
+                    >
+                      {followBusy === p.username
+                        ? "Saving…"
+                        : p.following
+                          ? "Following"
+                          : "Follow"}
+                    </Button>
                   </div>
                 ))}
               </CardContent>
