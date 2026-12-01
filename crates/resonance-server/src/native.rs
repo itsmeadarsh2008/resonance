@@ -837,8 +837,8 @@ pub async fn now_playing_native(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read").await {
-        Ok(u) => u,
+    let caller = match optional_auth(&state, &headers, "read").await {
+        Ok(caller) => caller,
         Err(e) => return e,
     };
     let db = &state.db;
@@ -846,10 +846,21 @@ pub async fn now_playing_native(
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    if let Err(error) =
-        require_visibility(db, &caller, &user.id, users::PrivacyDomain::NowPlaying).await
+    // Anonymous readers only see fully public now-playing state.
+    if let Some(uid) = caller.as_deref() {
+        if let Err(error) =
+            require_visibility(db, uid, &user.id, users::PrivacyDomain::NowPlaying).await
+        {
+            return error;
+        }
+    } else if let Ok(public) =
+        users::can_view_publicly(db, &user.id, users::PrivacyDomain::NowPlaying).await
     {
-        return error;
+        if !public {
+            return ApiError::NotFound.into_problem_response();
+        }
+    } else {
+        return ApiError::Internal.into_problem_response();
     }
     let np = listens::get_nowplaying(db, &user.id).await.unwrap_or(None);
     let started_at = listens::nowplaying_started_at(db, &user.id)
@@ -4294,6 +4305,27 @@ mod tests {
         assert_eq!(fetched.status(), axum::http::StatusCode::OK);
         let body = body_json(fetched).await;
         assert_eq!(body["background_url"], "data:image/png;base64,iVBORw0KGgo=");
+    }
+
+    #[tokio::test]
+    async fn nowplaying_serves_anonymous_only_when_public() {
+        let db = test_db().await;
+        let state = AppState::new(db.clone(), Default::default());
+        let id = test_user(&db, "psnpuser").await;
+        // Default now-playing visibility (followers) hides it anonymously.
+        let response = now_playing_native(
+            State(state.clone()),
+            anon_headers(),
+            Path("psnpuser".to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+        users::update_profile(&db, &id, None, None, None, None, None, Some(0))
+            .await
+            .unwrap();
+        let response =
+            now_playing_native(State(state), anon_headers(), Path("psnpuser".to_string())).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
     }
 
     fn authed_headers(token: &str) -> HeaderMap {
