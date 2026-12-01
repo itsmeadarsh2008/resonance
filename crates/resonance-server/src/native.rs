@@ -1020,6 +1020,73 @@ pub async fn search_native(
     Json(serde_json::json!({ "items": out })).into_response()
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct UserSearchQuery {
+    /// Name fragment, 2+ characters.
+    pub q: Option<String>,
+    /// Max results, 1–20 (default 10).
+    pub limit: Option<i64>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/users/search",
+    tag = "users",
+    security(("bearerAuth" = []), ("apiKeyAuth" = [])),
+    params(UserSearchQuery),
+    responses(
+        (status = 200, description = "Viewable users matching the fragment", body = serde_json::Value),
+        (status = 400, description = "Missing or too-short q", body = ProblemDetails),
+        (status = 401, description = "Missing or invalid credential", body = ProblemDetails)
+    )
+)]
+pub async fn search_users(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<UserSearchQuery>,
+) -> Response {
+    let caller = match native_auth(&state, &headers, "read").await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let term = q.q.clone().unwrap_or_default();
+    if term.trim().chars().count() < 2 {
+        return ApiError::BadRequest("q needs at least 2 characters".into())
+            .into_problem_response();
+    }
+    let db = &state.db;
+    let limit = q.limit.unwrap_or(10).clamp(1, 20);
+    let rows = match users::search_users(db, &term, limit).await {
+        Ok(rows) => rows,
+        Err(error) => return ApiError::from(error).into_problem_response(),
+    };
+    let following: std::collections::HashSet<String> = social::following(db, &caller)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    for row in rows {
+        if row.id == caller {
+            continue;
+        }
+        // Private, blocked, and suspended users stay invisible here.
+        match users::can_view_user(db, &caller, &row.id, users::PrivacyDomain::Profile).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => return ApiError::from(error).into_problem_response(),
+        }
+        out.push(serde_json::json!({
+            "username": row.username,
+            "display_name": row.display_name,
+            "avatar": row.avatar,
+            "is_admin": row.role == "admin",
+            "following": following.contains(&row.id),
+        }));
+    }
+    Json(serde_json::json!({ "items": out })).into_response()
+}
+
 #[utoipa::path(
     get,
     path = "/api/v1/users/{name}/stats/{kind}",
@@ -2234,20 +2301,40 @@ fn sanitize_appearance_font(name: &str) -> Option<String> {
     Some(t)
 }
 
+/// Photo data URLs may reach ~1.4 MB: files up to 1 MiB are kept as-is
+/// (base64 inflates them by 4/3) while larger photos are downscaled first.
+const MAX_BACKGROUND_DATA_URL_BYTES: usize = 1_500_000;
+
 fn sanitize_appearance_url(raw: &str) -> Option<String> {
     let t = raw.trim();
-    if t.is_empty() || t.len() > 4096 {
+    if t.is_empty() || t.len() > MAX_BACKGROUND_DATA_URL_BYTES {
         return None;
     }
-    // Only plain https/http URLs are persisted. Video uploads live in the
-    // browser's IndexedDB and data-URLs stay local, so they never reach the DB.
+    // Plain https/http URLs, plus uploaded photos as data URLs so they
+    // sync to the account like URL backdrops. Video uploads stay local in
+    // the browser's IndexedDB and are never sent here.
     if t.starts_with("https://") || t.starts_with("http://") {
         if t.contains([' ', '"', '<', '>']) {
             return None;
         }
         return Some(t.to_string());
     }
-    None
+    let (mime, payload) = t
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(";base64,"))?;
+    if !matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp"
+    ) {
+        return None;
+    }
+    if payload
+        .bytes()
+        .any(|b| !(b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'='))
+    {
+        return None;
+    }
+    Some(t.to_string())
 }
 
 fn appearance_json(a: &users::AppearanceRow) -> serde_json::Value {
@@ -2370,21 +2457,21 @@ pub async fn update_appearance(
         None => None,
     };
     // `background_url`: absent keeps, empty string clears, otherwise must be
-    // an http(s) URL. Uploads (IndexedDB video / data-URL images) stay local
-    // and must never be sent here.
-    let background_url: Option<Option<String>> = match body.background_url.as_deref() {
-        None => None,
-        Some(raw) if raw.trim().is_empty() => Some(None),
-        Some(raw) => match sanitize_appearance_url(raw) {
-            Some(clean) => Some(Some(clean)),
-            None => {
-                return ApiError::BadRequest(
-                    "background_url must be an https:// image or video URL".into(),
+    // an http(s) URL or an uploaded photo as a data URL. Video uploads stay
+    // local in the browser and must never be sent here.
+    let background_url: Option<Option<String>> =
+        match body.background_url.as_deref() {
+            None => None,
+            Some(raw) if raw.trim().is_empty() => Some(None),
+            Some(raw) => match sanitize_appearance_url(raw) {
+                Some(clean) => Some(Some(clean)),
+                None => return ApiError::BadRequest(
+                    "background_url must be an https:// image or video URL, or an uploaded photo"
+                        .into(),
                 )
-                .into_problem_response()
-            }
-        },
-    };
+                .into_problem_response(),
+            },
+        };
     let background_kind = match body.background_kind.as_deref() {
         Some(raw) => {
             let t = raw.trim();
@@ -4131,6 +4218,190 @@ mod tests {
             State(state),
             bad_headers(),
             Path("pg-anon-downgrade".to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn sanitize_appearance_url_accepts_photos_rejects_video_and_junk() {
+        assert!(sanitize_appearance_url("https://example.com/bg.jpg").is_some());
+        assert!(sanitize_appearance_url("http://example.com/bg.mp4").is_some());
+        assert!(sanitize_appearance_url("https://example.com/bg w.jpg").is_none());
+        assert!(sanitize_appearance_url("data:image/png;base64,iVBORw0KGgo=").is_some());
+        assert!(sanitize_appearance_url("data:image/jpeg;base64,/9j/4AA=").is_some());
+        // Videos stay local in IndexedDB and are never persisted.
+        assert!(sanitize_appearance_url("data:video/mp4;base64,AAAA").is_none());
+        assert!(sanitize_appearance_url("data:text/html;base64,PGI+").is_none());
+        assert!(sanitize_appearance_url("javascript:alert(1)").is_none());
+        assert!(sanitize_appearance_url("").is_none());
+        assert!(sanitize_appearance_url(&"x".repeat(2_000_000)).is_none());
+    }
+
+    async fn patch_appearance(
+        state: &AppState,
+        headers: HeaderMap,
+        name: &str,
+        background_url: Option<String>,
+    ) -> Response {
+        update_appearance(
+            State(state.clone()),
+            headers,
+            Path(name.to_string()),
+            Json(UpdateAppearanceBody {
+                font: None,
+                font_provider: None,
+                background_url,
+                background_kind: Some("image".to_string()),
+                background_dim: None,
+                card_transparency: None,
+                align: None,
+            }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn appearance_persists_uploaded_photo_rejects_video() {
+        let db = test_db().await;
+        let state = AppState::new(db.clone(), Default::default());
+        let id = test_user(&db, "psbguser").await;
+        let token = users::login_session(&db, &id, "test-key").await.unwrap();
+        let headers = || authed_headers(&token);
+
+        // Uploaded photo persists and reads back.
+        let response = patch_appearance(
+            &state,
+            headers(),
+            "psbguser",
+            Some("data:image/png;base64,iVBORw0KGgo=".to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["background_url"], "data:image/png;base64,iVBORw0KGgo=");
+
+        // A video data URL is refused, leaving the photo intact.
+        let response = patch_appearance(
+            &state,
+            headers(),
+            "psbguser",
+            Some("data:video/mp4;base64,AAAA".to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        let fetched = get_appearance(State(state), headers(), Path("psbguser".to_string())).await;
+        assert_eq!(fetched.status(), axum::http::StatusCode::OK);
+        let body = body_json(fetched).await;
+        assert_eq!(body["background_url"], "data:image/png;base64,iVBORw0KGgo=");
+    }
+
+    fn authed_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        headers
+    }
+
+    async fn search_as(state: &AppState, headers: HeaderMap, q: &str) -> Vec<serde_json::Value> {
+        let response = search_users(
+            State(state.clone()),
+            headers,
+            Query(UserSearchQuery {
+                q: Some(q.to_string()),
+                limit: None,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = body_json(response).await;
+        body["items"].as_array().cloned().unwrap_or_default()
+    }
+
+    fn usernames(items: &[serde_json::Value]) -> Vec<&str> {
+        items
+            .iter()
+            .filter_map(|item| item["username"].as_str())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn people_search_finds_public_hides_private_self_and_blocked() {
+        let db = test_db().await;
+        let state = AppState::new(db.clone(), Default::default());
+        let searcher = test_user(&db, "pssearcher").await;
+        test_user(&db, "psalice").await;
+        let alicia = test_user(&db, "psalicia").await;
+        let bob = test_user(&db, "psbob").await;
+        // Display-name match counts too.
+        users::update_profile(
+            &db,
+            &alicia,
+            None,
+            Some("Alice Cooper"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let token = users::login_session(&db, &searcher, "test-key")
+            .await
+            .unwrap();
+        let headers = || authed_headers(&token);
+
+        let items = search_as(&state, headers(), "psal").await;
+        assert_eq!(usernames(&items), vec!["psalice", "psalicia"]);
+
+        // Private profiles disappear (the viewer is not a follower).
+        users::update_profile(&db, &alicia, None, None, None, Some(3), None, None)
+            .await
+            .unwrap();
+        let items = search_as(&state, headers(), "psal").await;
+        assert_eq!(usernames(&items), vec!["psalice"]);
+
+        // Blocked users disappear both ways.
+        social::block(&db, &searcher, &bob).await.unwrap();
+        let items = search_as(&state, headers(), "psb").await;
+        assert!(items.is_empty());
+
+        // Following state rides along.
+        let alice = users::find_user_by_name(&db, "psalice").await.unwrap();
+        social::follow(&db, &searcher, &alice.id).await.unwrap();
+        let items = search_as(&state, headers(), "psalice").await;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["following"], true);
+    }
+
+    #[tokio::test]
+    async fn people_search_validates_query_and_auth() {
+        let db = test_db().await;
+        let state = AppState::new(db.clone(), Default::default());
+        let searcher = test_user(&db, "psguard").await;
+        let token = users::login_session(&db, &searcher, "test-key")
+            .await
+            .unwrap();
+
+        // Too short.
+        let response = search_users(
+            State(state.clone()),
+            authed_headers(&token),
+            Query(UserSearchQuery {
+                q: Some("x".to_string()),
+                limit: None,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+
+        // Anonymous.
+        let response = search_users(
+            State(state),
+            anon_headers(),
+            Query(UserSearchQuery {
+                q: Some("psg".to_string()),
+                limit: None,
+            }),
         )
         .await;
         assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);

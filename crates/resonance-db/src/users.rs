@@ -294,6 +294,49 @@ pub async fn find_user_by_id(db: &Db, id: &str) -> Result<UserRow, DbError> {
     row.map(row_user).transpose()?.ok_or(DbError::NotFound)
 }
 
+/// Username/display-name substring search for people discovery. Only
+/// active (approved, unsuspended) accounts match; per-viewer privacy is
+/// enforced by the caller via `can_view_user`.
+pub struct UserSearchRow {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub avatar: Option<String>,
+    pub role: String,
+}
+
+pub async fn search_users(db: &Db, query: &str, limit: i64) -> Result<Vec<UserSearchRow>, DbError> {
+    // Escape LIKE metacharacters so a literal % or _ can't widen the
+    // match. Lowered both sides: Postgres LIKE is case-sensitive.
+    let esc = query
+        .trim()
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let like = format!("%{esc}%");
+    let rows: Vec<(String, String, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT id, username, display_name, avatar, role FROM users
+         WHERE approved_at IS NOT NULL AND suspended_at IS NULL
+           AND (lower(username) LIKE lower($1) ESCAPE '\\'
+                OR lower(display_name) LIKE lower($1) ESCAPE '\\')
+         ORDER BY username LIMIT $2",
+    )
+    .bind(&like)
+    .bind(limit)
+    .fetch_all(db.pool())
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, username, display_name, avatar, role)| UserSearchRow {
+            id,
+            username,
+            display_name,
+            avatar,
+            role,
+        })
+        .collect())
+}
+
 pub async fn find_user_by_name(db: &Db, username: &str) -> Result<UserRow, DbError> {
     let row: Option<sqlx::any::AnyRow> = sqlx::query(
         "SELECT id, username, display_name, avatar, password_hash, role, scrobble_count,

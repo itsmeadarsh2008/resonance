@@ -109,6 +109,7 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/users/{name}/tokens/{id}",
             delete(native::revoke_token),
         )
+        .route("/api/v1/users/search", get(native::search_users))
         .route("/api/v1/users/{name}/sessions", get(native::list_sessions))
         .route(
             "/api/v1/users/{name}/sessions/{id}",
