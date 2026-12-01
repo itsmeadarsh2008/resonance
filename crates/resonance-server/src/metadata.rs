@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
-use crate::{errors::ApiError, native::native_auth, state::AppState};
+use crate::{errors::ApiError, native::native_auth, native::optional_auth, state::AppState};
 
 async fn is_admin(state: &AppState, user_id: &str) -> bool {
     resonance_db::users::find_user_by_id(&state.db, user_id)
@@ -802,10 +802,12 @@ pub async fn metadata_artwork(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let _ = match native_auth(&state, &headers, "read").await {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
+    // No user data passes through here (provider pixels only), so
+    // anonymous readers are welcome; present-but-invalid credentials
+    // still fail rather than silently downgrading.
+    if let Err(e) = optional_auth(&state, &headers, "read").await {
+        return e;
+    }
     let Some(artist) = q.get("artist").cloned().filter(|a| !a.is_empty()) else {
         return ApiError::BadRequest("artist is required".into()).into_problem_response();
     };

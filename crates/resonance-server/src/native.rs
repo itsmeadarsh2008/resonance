@@ -82,6 +82,24 @@ fn self_only(caller: &str, target: &str) -> Result<(), Response> {
     }
 }
 
+/// Caller identity when credentials are supplied; `None` for anonymous
+/// readers. Present-but-invalid credentials still fail — there is no
+/// silent downgrade to anonymous.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn optional_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+    need: &str,
+) -> Result<Option<String>, Response> {
+    let supplied = bearer(headers)
+        .or_else(|| api_key_header(headers))
+        .is_some();
+    if !supplied {
+        return Ok(None);
+    }
+    native_auth(state, headers, need).await.map(Some)
+}
+
 #[allow(clippy::result_large_err)]
 async fn require_visibility(
     db: &resonance_db::db::Db,
@@ -495,8 +513,8 @@ pub async fn list_listens(
     Path(name): Path<String>,
     Query(page): Query<PageQuery>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read").await {
-        Ok(u) => u,
+    let caller = match optional_auth(&state, &headers, "read").await {
+        Ok(caller) => caller,
         Err(e) => return e,
     };
     let db = &state.db;
@@ -504,10 +522,21 @@ pub async fn list_listens(
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    if let Err(error) =
-        require_visibility(db, &caller, &user.id, users::PrivacyDomain::History).await
+    // Anonymous readers only see fully public histories.
+    if let Some(uid) = caller.as_deref() {
+        if let Err(error) =
+            require_visibility(db, uid, &user.id, users::PrivacyDomain::History).await
+        {
+            return error;
+        }
+    } else if let Ok(public) =
+        users::can_view_publicly(db, &user.id, users::PrivacyDomain::History).await
     {
-        return error;
+        if !public {
+            return ApiError::NotFound.into_problem_response();
+        }
+    } else {
+        return ApiError::Internal.into_problem_response();
     }
     let limit = page.limit.unwrap_or(50).clamp(1, 200);
     let before = page.cursor.and_then(|c| c.parse::<i64>().ok());
@@ -516,7 +545,7 @@ pub async fn list_listens(
         &user.id,
         limit + 1,
         before,
-        caller == user.id,
+        caller.as_deref() == Some(user.id.as_str()),
     )
     .await
     {
@@ -1817,8 +1846,8 @@ pub async fn wrapped(
     Path(name): Path<String>,
     Query(q): Query<WrappedQuery>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read").await {
-        Ok(u) => u,
+    let caller = match optional_auth(&state, &headers, "read").await {
+        Ok(caller) => caller,
         Err(e) => return e,
     };
     let db = &state.db;
@@ -1826,10 +1855,21 @@ pub async fn wrapped(
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    if let Err(error) =
-        require_visibility(db, &caller, &user.id, users::PrivacyDomain::History).await
+    // Anonymous readers only see fully public histories.
+    if let Some(uid) = caller.as_deref() {
+        if let Err(error) =
+            require_visibility(db, uid, &user.id, users::PrivacyDomain::History).await
+        {
+            return error;
+        }
+    } else if let Ok(public) =
+        users::can_view_publicly(db, &user.id, users::PrivacyDomain::History).await
     {
-        return error;
+        if !public {
+            return ApiError::NotFound.into_problem_response();
+        }
+    } else {
+        return ApiError::Internal.into_problem_response();
     }
     let period = q.period.as_deref().unwrap_or("month");
     let (days, all_time): (i64, bool) = match period {
@@ -1847,7 +1887,10 @@ pub async fn wrapped(
         .unwrap_or_default();
     let in_period: Vec<_> = rows
         .into_iter()
-        .filter(|r| r.listened_at >= since && (caller == user.id || r.visibility < 3))
+        .filter(|r| {
+            r.listened_at >= since
+                && (caller.as_deref() == Some(user.id.as_str()) || r.visibility < 3)
+        })
         .collect();
     let total_plays = in_period.len() as i64;
     let minutes = (total_plays as f64 * ESTIMATED_MINUTES_PER_SCROBBLE).round() as i64;
@@ -1989,8 +2032,8 @@ pub async fn user_profile(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let caller = match native_auth(&state, &headers, "read").await {
-        Ok(u) => u,
+    let caller = match optional_auth(&state, &headers, "read").await {
+        Ok(caller) => caller,
         Err(e) => return e,
     };
     let db = &state.db;
@@ -1998,21 +2041,40 @@ pub async fn user_profile(
         Ok(u) => u,
         Err(_) => return ApiError::NotFound.into_problem_response(),
     };
-    if let Err(error) =
-        require_visibility(db, &caller, &user.id, users::PrivacyDomain::Profile).await
+    // Anonymous readers only see fully public profiles, with a
+    // public-safe field set (suspended users stay invisible).
+    let is_self = caller.as_deref() == Some(user.id.as_str());
+    if let Some(uid) = caller.as_deref() {
+        if let Err(error) =
+            require_visibility(db, uid, &user.id, users::PrivacyDomain::Profile).await
+        {
+            return error;
+        }
+    } else if let Ok(public) =
+        users::can_view_publicly(db, &user.id, users::PrivacyDomain::Profile).await
     {
-        return error;
+        if !public {
+            return ApiError::NotFound.into_problem_response();
+        }
+    } else {
+        return ApiError::Internal.into_problem_response();
     }
     let created_at: i64 = sqlx::query_scalar("SELECT created_at FROM users WHERE id = $1")
         .bind(&user.id)
         .fetch_one(db.pool())
         .await
         .unwrap_or(0);
-    let can_view_history =
-        match users::can_view_user(db, &caller, &user.id, users::PrivacyDomain::History).await {
-            Ok(can_view) => can_view,
-            Err(error) => return ApiError::from(error).into_problem_response(),
-        };
+    let can_view_history = match &caller {
+        Some(uid) => {
+            match users::can_view_user(db, uid, &user.id, users::PrivacyDomain::History).await {
+                Ok(can_view) => can_view,
+                Err(error) => return ApiError::from(error).into_problem_response(),
+            }
+        }
+        None => users::can_view_publicly(db, &user.id, users::PrivacyDomain::History)
+            .await
+            .unwrap_or(false),
+    };
     let mut profile = serde_json::json!({
         "username": user.username, "display_name": user.display_name,
         "avatar": user.avatar,
@@ -2022,7 +2084,7 @@ pub async fn user_profile(
     if can_view_history {
         profile["scrobble_count"] = serde_json::json!(user.scrobble_count);
     }
-    if caller == user.id {
+    if is_self {
         profile["privacy_profile"] = serde_json::json!(visibility_name(user.privacy_profile));
         profile["privacy_history"] = serde_json::json!(visibility_name(user.privacy_history));
         profile["privacy_nowplaying"] = serde_json::json!(visibility_name(user.privacy_nowplaying));
@@ -3918,4 +3980,159 @@ pub async fn sse_stream(
         })
         .filter_map(|item| item);
     axum::response::Sse::new(stream).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use resonance_db::{db::Db, schema};
+
+    async fn test_db() -> Db {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        schema::setup_sqlite(&db).await.unwrap();
+        db
+    }
+
+    async fn test_user(db: &Db, username: &str) -> String {
+        users::create_user(db, username, username, "password1", "user")
+            .await
+            .unwrap()
+            .id
+    }
+
+    async fn add_listen(db: &Db, user_id: &str, artist: &str, title: &str) {
+        listens::insert_listen(
+            db,
+            &listens::ListenInsert {
+                user_id: user_id.to_string(),
+                listened_at: chrono::Utc::now().timestamp(),
+                raw_artist: artist.to_string(),
+                raw_track: title.to_string(),
+                raw_album: None,
+                raw_album_artist: None,
+                duration_ms: None,
+                source: "test".into(),
+                client: None,
+                additional: "{}".into(),
+                visibility: 0,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    fn anon_headers() -> HeaderMap {
+        HeaderMap::new()
+    }
+
+    fn bad_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer nope-invalid".parse().unwrap());
+        headers
+    }
+
+    async fn body_json(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn public_profile_serves_anonymous_without_private_fields() {
+        let db = test_db().await;
+        let state = AppState::new(db.clone(), Default::default());
+        let id = test_user(&db, "pg-anon-profile").await;
+
+        let response = user_profile(
+            State(state.clone()),
+            anon_headers(),
+            Path("pg-anon-profile".to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["username"], "pg-anon-profile");
+        assert!(body.get("privacy_profile").is_none());
+        assert!(body.get("privacy_history").is_none());
+
+        // Private profiles (and their existence) stay hidden.
+        users::update_profile(&db, &id, None, None, None, Some(3), None, None)
+            .await
+            .unwrap();
+        let response = user_profile(
+            State(state),
+            anon_headers(),
+            Path("pg-anon-profile".to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn public_history_serves_anonymous_wrapped_and_listens() {
+        let db = test_db().await;
+        let state = AppState::new(db.clone(), Default::default());
+        let id = test_user(&db, "pg-anon-history").await;
+        add_listen(&db, &id, "Slowdive", "Alison").await;
+
+        let response = wrapped(
+            State(state.clone()),
+            anon_headers(),
+            Path("pg-anon-history".to_string()),
+            Query(WrappedQuery { period: None }),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let response = list_listens(
+            State(state.clone()),
+            anon_headers(),
+            Path("pg-anon-history".to_string()),
+            Query(PageQuery {
+                cursor: None,
+                limit: Some(10),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["items"].as_array().unwrap().len(), 1);
+
+        users::update_profile(&db, &id, None, None, None, None, Some(3), None)
+            .await
+            .unwrap();
+        let response = wrapped(
+            State(state.clone()),
+            anon_headers(),
+            Path("pg-anon-history".to_string()),
+            Query(WrappedQuery { period: None }),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+        let response = list_listens(
+            State(state),
+            anon_headers(),
+            Path("pg-anon-history".to_string()),
+            Query(PageQuery {
+                cursor: None,
+                limit: Some(10),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn invalid_token_is_rejected_not_downgraded() {
+        let db = test_db().await;
+        let state = AppState::new(db.clone(), Default::default());
+        test_user(&db, "pg-anon-downgrade").await;
+        let response = user_profile(
+            State(state),
+            bad_headers(),
+            Path("pg-anon-downgrade".to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+    }
 }
