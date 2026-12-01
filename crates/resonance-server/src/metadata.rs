@@ -650,33 +650,114 @@ pub async fn metadata_search(
         let Some(provider) = providers.first() else {
             return Json(serde_json::json!({ "merged": null, "candidates": [] })).into_response();
         };
-        let query = resonance_plugin::SearchQuery {
-            artist: artist.clone(),
-            track: track.clone(),
-            album: album.clone(),
-            limit: 5,
-        };
-        match provider.search(&query).await {
-            Ok(hits) => {
-                let mut scored: Vec<resonance_plugin::Candidate> = hits
-                    .into_iter()
-                    .filter_map(|mut c| {
-                        c.confidence =
-                            resolver::confidence(&artist, &track, album.as_deref(), None, &c);
-                        (c.confidence >= resolver::RESOLVE_THRESHOLD).then_some(c)
-                    })
-                    .collect();
-                scored.sort_by(|a, b| {
-                    b.confidence
-                        .partial_cmp(&a.confidence)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                scored.dedup_by(|a, b| {
-                    a.provider == b.provider && a.title == b.title && a.artist == b.artist
-                });
-                scored
+        // An explicitly pinned provider is an authoritative-source lookup:
+        // match the work, not the tag copy. Scrobbled "title - romaji"
+        // packaging ("ひとひら - Hitohira") halves title similarity
+        // against the catalog form ("ひとひら"), so search and score the
+        // shortest form.
+        let track_query = resonance_plugin::short_title(&track);
+        // The " - ..." tail is not only packaging: catalogs also spell
+        // titles in romaji ("Hitohira"), so search and score both the
+        // stripped work title and the tail spelling.
+        let mut title_variants = vec![track_query.clone()];
+        if let Some(tail) = track
+            .split_once(" - ")
+            .map(|(_, tail)| tail.trim().to_string())
+            .filter(|tail| !tail.is_empty() && *tail != track_query)
+        {
+            title_variants.push(tail);
+        }
+        // Cross-script identity: catalogs credit Japanese domestic artists
+        // in kanji ("秦 基博") while scrobbles use romaji ("Motohiro
+        // Hata"). The alias set (Wikidata labels, cached a day) feeds both
+        // a native-script formulation and alias-aware scoring — without it
+        // neither the search nor the 0.5 gate can bridge scripts. Bounded
+        // so a slow alias service never stalls the panel.
+        let names = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            resolver::artist_names(&artist),
+        )
+        .await
+        .unwrap_or_default();
+        let aliases = &names.all;
+        // Extra formulations from the entity's own labels (both
+        // directions): the Japanese label finds kanji-credited catalog
+        // entries for romaji scrobbles, the English label the reverse.
+        // Labels only — never free-form aliases like concert names.
+        let mut formulations = vec![(artist.clone(), title_variants[0].clone())];
+        for alt in names.ja_label.iter().chain(names.en_label.iter()) {
+            let same = alt.trim().to_lowercase() == artist.trim().to_lowercase()
+                || resolver::cjk_artist_match(alt, &artist);
+            if same || formulations.iter().any(|(a, _)| a == alt) {
+                continue;
             }
-            Err(err) => {
+            // The kanji label pairs with every known title spelling; the
+            // romaji artist already went out with the stripped title, and
+            // suffix-aware scoring below covers a fully-romaji entry
+            // surfacing under it.
+            formulations.push((alt.clone(), title_variants[0].clone()));
+            if resolver::has_cjk(alt) {
+                for title in title_variants.iter().skip(1) {
+                    formulations.push((alt.clone(), title.clone()));
+                }
+            }
+        }
+        let mut scored: Vec<resonance_plugin::Candidate> = Vec::new();
+        let mut last_error = None;
+        // Search in two phases: artist-qualified formulations first, then
+        // title-only as a last resort. Full-text recall on CJK terms is
+        // brittle across scripts — romaji artist terms never match
+        // kanji-indexed credits and vice versa — while the bare title
+        // still ranks the work. Scoring stays strict in both phases:
+        // the artist must match the credit or a known alias.
+        let mut phases: Vec<Vec<(String, String)>> = vec![formulations];
+        phases.push(
+            title_variants
+                .iter()
+                .map(|title| (String::new(), title.clone()))
+                .collect(),
+        );
+        for (phase, formulations) in phases.into_iter().enumerate() {
+            for (who, what) in formulations {
+                let query = resonance_plugin::SearchQuery {
+                    artist: who,
+                    track: what,
+                    album: album.clone(),
+                    limit: 5,
+                };
+                match provider.search(&query).await {
+                    Ok(hits) => {
+                        scored.extend(hits.into_iter().filter_map(|mut c| {
+                            // Score every known title spelling; the
+                            // catalog may carry the romaji tail as the
+                            // work title.
+                            c.confidence = title_variants
+                                .iter()
+                                .map(|title| {
+                                    resolver::confidence_with_aliases(
+                                        &artist,
+                                        aliases,
+                                        title,
+                                        album.as_deref(),
+                                        None,
+                                        &c,
+                                    )
+                                })
+                                .fold(0.0f64, f64::max);
+                            (c.confidence >= resolver::RESOLVE_THRESHOLD).then_some(c)
+                        }));
+                    }
+                    Err(err) => last_error = Some(err),
+                }
+            }
+            // A confident hit ends the hunt; the title-only fallback only
+            // fires when qualified search found nothing passable.
+            if !scored.is_empty() || phase > 0 {
+                break;
+            }
+        }
+        if scored.is_empty() {
+            if let Some(err) = last_error {
                 return (
                     axum::http::StatusCode::BAD_GATEWAY,
                     Json(serde_json::json!({
@@ -688,7 +769,17 @@ pub async fn metadata_search(
                 )
                     .into_response();
             }
+            return Json(serde_json::json!({ "merged": null, "candidates": [] })).into_response();
         }
+        scored.sort_by(|a, b| {
+            b.confidence
+                .partial_cmp(&a.confidence)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        scored.dedup_by(|a, b| {
+            a.provider == b.provider && a.title == b.title && a.artist == b.artist
+        });
+        scored
     } else {
         resolver::resolve(&providers, &artist, &track, album.as_deref(), None, None).await
     };

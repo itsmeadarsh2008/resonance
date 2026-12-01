@@ -460,7 +460,10 @@ fn strip_hyphen_suffix(track: &str) -> Option<String> {
 }
 
 /// Shortest query-safe form: paren/bracket suffix off, then " - ..." tag.
-fn short_title(track: &str) -> String {
+/// Also used by the explicit-provider metadata path: a scrobbled
+/// "title - romaji" tag is packaging, not the work, and it halves title
+/// similarity against the catalog form.
+pub fn short_title(track: &str) -> String {
     let t = strip_trailing_suffix(track).unwrap_or_else(|| track.to_string());
     strip_hyphen_suffix(&t).unwrap_or(t)
 }
@@ -984,6 +987,33 @@ fn title_matches(query_title: &str, video_title: &str) -> bool {
     hits * 2 >= need.len()
 }
 
+/// Uploader-credit identity for video thumbnails: the channel credit is a
+/// bag of words ("HATA MOTOHIRO and UNIVERSAL MUSIC JAPAN"), so every
+/// significant headliner word must appear, in any order. `same_artist`
+/// stays the first check at the call site (exact behavior preserved); this
+/// only rescues word-reordered official/label channels the substring check
+/// rejects. The video-title guard remains the precision backstop, so a
+/// same-title upload from another artist still fails. Pure so tests can pin
+/// the rule.
+fn channel_words_match(headliner: &str, channel: &str) -> bool {
+    let lowered = channel.to_lowercase();
+    let channel_words: std::collections::HashSet<&str> = lowered
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() > 2)
+        .collect();
+    let normalized = norm(headliner);
+    let headliner_words: Vec<&str> = normalized
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() > 2)
+        .collect();
+    // No significant words (e.g. a two-letter stage name): refuse rather
+    // than match everything vacuously. `same_artist` still covers those.
+    if headliner_words.is_empty() {
+        return false;
+    }
+    headliner_words.iter().all(|w| channel_words.contains(w))
+}
+
 /// YouTube thumbnail for one entity: first search hit whose channel matches
 /// the headliner and whose title matches the queried title.
 async fn innertube_cover(artist: &str, title: &str) -> Option<Artwork> {
@@ -1018,7 +1048,8 @@ async fn innertube_cover(artist: &str, title: &str) -> Option<Artwork> {
     let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let headliner = primary_artist(artist);
     tube_hits(&json).into_iter().find_map(|hit| {
-        if !same_artist(&headliner, &hit.channel) {
+        if !same_artist(&headliner, &hit.channel) && !channel_words_match(&headliner, &hit.channel)
+        {
             return None;
         }
         if !title_matches(title, &hit.title) {
@@ -1218,6 +1249,28 @@ mod artwork_tests {
     }
 
     #[test]
+    fn channel_guard_accepts_reordered_label_channels() {
+        use super::channel_words_match;
+        // Official MV: the label credit reorders and pads the artist name.
+        assert!(channel_words_match(
+            "Motohiro Hata",
+            "HATA MOTOHIRO and UNIVERSAL MUSIC JAPAN"
+        ));
+        // Same-title uploads from other artists still fail.
+        assert!(!channel_words_match("Motohiro Hata", "Crunchyroll"));
+        assert!(!channel_words_match(
+            "Motohiro Hata",
+            "Moeki Harada - Topic"
+        ));
+        // Existing substring behavior is preserved through this helper.
+        assert!(channel_words_match("milet", "milet - Topic"));
+        // Short names can't go vacuous: "Ai" must not match everything
+        // (`same_artist` still covers the genuine "Ai - Topic" channel).
+        assert!(!channel_words_match("Ai", "Crunchyroll"));
+        assert!(!channel_words_match("Ai", "Air"));
+    }
+
+    #[test]
     fn short_title_strips_tags() {
         use super::short_title;
         assert_eq!(
@@ -1226,6 +1279,7 @@ mod artwork_tests {
         );
         assert_eq!(short_title("REACH OUT (From \"eFootball\")"), "REACH OUT");
         assert_eq!(short_title("コイコガレ【初回限定盤】"), "コイコガレ");
+        assert_eq!(short_title("ひとひら - Hitohira"), "ひとひら");
         assert_eq!(short_title("Alison"), "Alison");
     }
 

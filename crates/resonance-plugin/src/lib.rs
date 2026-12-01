@@ -12,7 +12,7 @@ pub mod providers_musicbrainz;
 pub mod providers_public;
 pub mod resolver;
 
-pub use artwork::{artwork_for, Artwork, ArtworkResult};
+pub use artwork::{artwork_for, short_title, Artwork, ArtworkResult};
 pub use host::{Circuit, Registry};
 pub use provider::{Candidate, MetadataProvider, ProviderError, SearchQuery};
 pub use resolver::{confidence, merge, resolve, ResolvedEntity, RESOLVE_THRESHOLD};

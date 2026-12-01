@@ -522,9 +522,27 @@ impl MetadataProvider for Tidal {
         };
 
         if refresh_token.is_some() {
-            match run_v1().await {
-                Ok(hits) => Ok(hits),
-                Err(_) => run_v2().await,
+            // v1 and v2 rank differently per script: v1 is strict and can
+            // return an irrelevant-but-nonempty page that would block the
+            // v2 fallback, so both engines run and their hits union
+            // (deduplicated by TIDAL id). Scoring downstream still guards
+            // precision.
+            let (v1, v2) = tokio::join!(run_v1(), run_v2());
+            match (v1, v2) {
+                (Ok(mut a), Ok(b)) => {
+                    a.extend(b);
+                    let mut seen = std::collections::HashSet::new();
+                    a.retain(|c| {
+                        c.ids
+                            .get("tidal")
+                            .map(|id| seen.insert(id.clone()))
+                            .unwrap_or(true)
+                    });
+                    Ok(a)
+                }
+                (Ok(a), Err(_)) => Ok(a),
+                (Err(_), Ok(b)) => Ok(b),
+                (Err(e), Err(_)) => Err(e),
             }
         } else {
             run_v2().await
