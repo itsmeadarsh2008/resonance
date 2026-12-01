@@ -173,19 +173,50 @@ export async function GET(
   } catch {
     cover = null;
   }
+  // Inline the pixels as a data URL: remote <image> references do not
+  // survive GitHub's camo proxy, so hotlinked art renders as an empty
+  // box in READMEs. Falls back to the initial disc on any failure.
+  let coverImg: string | null = null;
+  if (cover?.startsWith("https://")) {
+    try {
+      const res = await fetch(cover, {
+        headers: { accept: "image/*" },
+        signal: AbortSignal.timeout(8000),
+      });
+      const contentType = res.headers.get("content-type") ?? "";
+      if (res.ok && contentType.startsWith("image/")) {
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length > 0 && buf.length < 1_000_000) {
+          coverImg = `data:${contentType.split(";")[0]};base64,${buf.toString("base64")}`;
+        }
+      }
+    } catch {
+      coverImg = null;
+    }
+  }
 
   const [line1, line2] = wrap(track, 22);
   const sub = wrap(album ? `${artist} · ${album}` : artist, 32);
-  const subtitle = sub[1] ? `${sub[0].slice(0, 31)}…` : sub[0];
+  // Ellipsize on a word boundary too — never strand "Grand Theft Aut".
+  const subtitle = sub[1]
+    ? (() => {
+        const cut = sub[0].slice(0, 31);
+        const atSpace = cut.lastIndexOf(" ");
+        return `${atSpace > 16 ? cut.slice(0, atSpace) : cut}…`;
+      })()
+    : sub[0];
   // Single-line titles sit on the old baseline; two-liners stack above it.
   const titleLines = line2 ? [line1, line2] : [line1];
   const firstBaseline = line2 ? 62 : 74;
-  const art =
-    cover && (cover.startsWith("https://") || cover.startsWith("http://"))
-      ? `<clipPath id="cov"><rect x="16" y="16" width="98" height="98" rx="6"/></clipPath>` +
-        `<image href="${esc(cover)}" x="16" y="16" width="98" height="98" clip-path="url(#cov)" preserveAspectRatio="xMidYMid slice"/>`
-      : `<circle cx="65" cy="65" r="49" fill="#e5484d"/>` +
-        `<text x="65" y="82" text-anchor="middle" font-family="system-ui, sans-serif" font-size="44" font-weight="800" fill="#fafafa">${esc((artist || "?").slice(0, 1).toUpperCase())}</text>`;
+  // Inlined pixels first (survives camo); the hotlinked URL still works
+  // in plain browsers when inlining fails.
+  const imgSrc =
+    coverImg ?? (cover?.startsWith("https://") ? cover : null);
+  const art = imgSrc
+    ? `<clipPath id="cov"><rect x="16" y="16" width="98" height="98" rx="6"/></clipPath>` +
+      `<image href="${esc(imgSrc)}" x="16" y="16" width="98" height="98" clip-path="url(#cov)" preserveAspectRatio="xMidYMid slice"/>`
+    : `<circle cx="65" cy="65" r="49" fill="#e5484d"/>` +
+      `<text x="65" y="82" text-anchor="middle" font-family="system-ui, sans-serif" font-size="44" font-weight="800" fill="#fafafa">${esc((artist || "?").slice(0, 1).toUpperCase())}</text>`;
 
   const svg = frame(
     art +
