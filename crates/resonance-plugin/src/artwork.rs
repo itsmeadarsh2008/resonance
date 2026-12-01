@@ -173,6 +173,10 @@ async fn track_cover(artist: &str, track: &str, album: Option<&str>) -> (Option<
     if has_halfwidth_variant {
         queries.push((hw_artist.clone(), hw_track.clone()));
     }
+    // Title-only last resort: provider fields are ANDed, so an unfamiliar
+    // credit ("The Independeners, ...") can zero out an otherwise exact
+    // title match. The artist guard still applies to whatever comes back.
+    queries.push((String::new(), short.clone()));
     queries.dedup();
     // Variants fan out concurrently; priority order is restored afterwards
     // so the first-listed formulation still wins.
@@ -231,6 +235,7 @@ async fn track_cover(artist: &str, track: &str, album: Option<&str>) -> (Option<
     if has_halfwidth_variant {
         attempts.push((hw_artist, hw_track));
     }
+    attempts.push((String::new(), short.clone()));
     attempts.dedup();
     let mut it_set = tokio::task::JoinSet::new();
     for (i, (who, attempt)) in attempts.into_iter().enumerate() {
@@ -341,10 +346,14 @@ fn credit_key(credit: &str) -> String {
 /// Same-artist check with normalization: a cover from the wrong artist is
 /// worse than no cover, but "Elley Duhé" and "elley duhe" are the same —
 /// and so are "milet×MAN WITH A MISSION" and "milet & MAN WITH A MISSION".
+/// Multi-artist credits also match when they share at least one member:
+/// scrobbles and catalogs routinely list different collaborator subsets
+/// ("The Independeners, S. Janaki, ..." vs iTunes' "S. Janaki,
+/// Ilaiyaraaja & Poovachal Khader").
 fn same_artist(credit: &str, candidate: &str) -> bool {
     let a = credit_key(credit);
     let b = credit_key(candidate);
-    b.contains(&*a) || a.contains(&*b)
+    b.contains(&*a) || a.contains(&*b) || shares_member(credit, candidate)
 }
 
 /// First/primary artist of a multi-artist credit ("A, B & C" -> "A").
@@ -1190,6 +1199,20 @@ mod artwork_tests {
             "MAN WITH A MISSION & Someone Else"
         ));
         assert!(same_artist("A、B", "A & B"));
+    }
+
+    #[test]
+    fn artist_match_accepts_shared_collaborators() {
+        use super::same_artist;
+        // Scrobbled and catalog credits list different collaborator subsets.
+        assert!(same_artist(
+            "The Independeners, S. Janaki, Ilaiyaraaja",
+            "S. Janaki, Ilaiyaraaja & Poovachal Khader"
+        ));
+        assert!(!same_artist(
+            "The Independeners, S. Janaki",
+            "Jassie Gift & Na. Muthukumar"
+        ));
     }
 
     #[test]
