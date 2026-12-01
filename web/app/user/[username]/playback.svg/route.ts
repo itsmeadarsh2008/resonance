@@ -23,6 +23,33 @@ function fit(s: string, max: number): string {
   return t.length <= max ? t : `${t.slice(0, Math.max(0, max - 1))}…`;
 }
 
+/**
+ * Word-aware wrap for the card: fills line 1 up to maxChars on a word
+ * boundary, spills the rest onto line 2 (hard-cut with … only when a
+ * single word overflows). Never strands a dangling fragment like
+ * "Mangal Rang (From '".
+ */
+function wrap(s: string, maxChars: number): [string, string] {
+  const words = s.replace(/\s+/g, " ").trim().split(" ").filter(Boolean);
+  let first = "";
+  let i = 0;
+  for (; i < words.length; i++) {
+    const next = first ? `${first} ${words[i]}` : words[i];
+    if (next.length > maxChars) break;
+    first = next;
+  }
+  if (!first && words.length > 0) {
+    // One word longer than the line: hard-cut it.
+    return [`${words[0].slice(0, Math.max(0, maxChars - 1))}…`, ""];
+  }
+  const rest = words.slice(i).join(" ");
+  if (!rest) return [first, ""];
+  if (rest.length <= maxChars) return [first, rest];
+  const cut = rest.slice(0, maxChars - 1);
+  const atSpace = cut.lastIndexOf(" ");
+  return [first, `${atSpace > maxChars / 2 ? cut.slice(0, atSpace) : cut}…`];
+}
+
 function ago(iso: string | null): string {
   if (!iso) return "";
   const secs = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
@@ -147,8 +174,12 @@ export async function GET(
     cover = null;
   }
 
-  const title = fit(track, 30);
-  const subtitle = fit(album ? `${artist} · ${album}` : artist, 42);
+  const [line1, line2] = wrap(track, 22);
+  const sub = wrap(album ? `${artist} · ${album}` : artist, 32);
+  const subtitle = sub[1] ? `${sub[0].slice(0, 31)}…` : sub[0];
+  // Single-line titles sit on the old baseline; two-liners stack above it.
+  const titleLines = line2 ? [line1, line2] : [line1];
+  const firstBaseline = line2 ? 62 : 74;
   const art =
     cover && (cover.startsWith("https://") || cover.startsWith("http://"))
       ? `<clipPath id="cov"><rect x="16" y="16" width="98" height="98" rx="6"/></clipPath>` +
@@ -160,9 +191,14 @@ export async function GET(
     art +
       `<clipPath id="txt"><rect x="128" y="20" width="232" height="90"/></clipPath>` +
       `<g clip-path="url(#txt)">` +
-      `<text x="130" y="46" font-family="system-ui, sans-serif" font-size="12" font-weight="700" letter-spacing="2" fill="${playing ? "#e5484d" : "#a1a1aa"}">${playing ? "NOW PLAYING" : esc(status.toUpperCase())}</text>` +
-      `<text x="128" y="74" font-family="system-ui, sans-serif" font-size="21" font-weight="700" fill="#fafafa">${esc(title)}</text>` +
-      `<text x="128" y="98" font-family="system-ui, sans-serif" font-size="14" fill="#a1a1aa">${esc(subtitle)}</text>` +
+      `<text x="130" y="40" font-family="system-ui, sans-serif" font-size="12" font-weight="700" letter-spacing="1.5" fill="${playing ? "#e5484d" : "#a1a1aa"}">${playing ? "NOW PLAYING" : esc(status.toUpperCase())}</text>` +
+      titleLines
+        .map(
+          (line, i) =>
+            `<text x="128" y="${firstBaseline + i * 24}" font-family="system-ui, sans-serif" font-size="20" font-weight="700" fill="#fafafa">${esc(line)}</text>`,
+        )
+        .join("") +
+      `<text x="128" y="110" font-family="system-ui, sans-serif" font-size="13" fill="#a1a1aa">${esc(subtitle)}</text>` +
       `</g>` +
       eqBars(playing),
   );
