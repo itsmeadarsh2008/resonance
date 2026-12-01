@@ -364,9 +364,7 @@ fn same_artist(credit: &str, candidate: &str) -> bool {
 fn primary_artist(artist: &str) -> String {
     let lower = artist.to_lowercase();
     let mut cut = artist.len();
-    for sep in [
-        ",", "&", "/", ";", "×", "✕", "✖", "、", "＆",
-    ] {
+    for sep in [",", "&", "/", ";", "×", "✕", "✖", "、", "＆"] {
         if let Some(i) = artist.find(sep) {
             cut = cut.min(i);
         }

@@ -82,6 +82,7 @@ fn self_only(caller: &str, target: &str) -> Result<(), Response> {
     }
 }
 
+#[allow(clippy::result_large_err)]
 async fn require_visibility(
     db: &resonance_db::db::Db,
     viewer: &str,
@@ -2560,6 +2561,7 @@ pub async fn change_password(
     }
 }
 
+#[allow(clippy::result_large_err)]
 async fn require_admin(db: &resonance_db::db::Db, user_id: &str) -> Result<(), Response> {
     match users::find_user_by_id(db, user_id).await {
         Ok(user) if user.role == "admin" => Ok(()),
@@ -2570,6 +2572,7 @@ async fn require_admin(db: &resonance_db::db::Db, user_id: &str) -> Result<(), R
 
 /// Only the main admin (earliest-created admin account) may manage admins:
 /// promoting, demoting, or deleting other admin accounts.
+#[allow(clippy::result_large_err)]
 async fn require_main_admin(db: &resonance_db::db::Db, user_id: &str) -> Result<(), Response> {
     require_admin(db, user_id).await?;
     match users::main_admin_id(db).await {

@@ -159,7 +159,7 @@ pub async fn recent_listens_with_visibility(
     let rows: Vec<sqlx::any::AnyRow> = sqlx::query(
         "SELECT id, user_id, listened_at, recording_id, raw_artist, raw_track, raw_album, visibility
          FROM listens WHERE user_id = $1 AND ($2 IS NULL OR listened_at < $2)
-           AND ($3 OR visibility < 3)
+           AND ($3 = 1 OR visibility < 3)
          ORDER BY listened_at DESC, id DESC LIMIT $4",
     )
     .bind(user_id)
@@ -186,7 +186,7 @@ pub async fn listen_count_with_visibility(
 ) -> Result<i64, DbError> {
     sqlx::query_scalar(
         "SELECT COUNT(*) FROM listens
-         WHERE user_id = $1 AND ($2 OR visibility < 3)",
+         WHERE user_id = $1 AND ($2 = 1 OR visibility < 3)",
     )
     .bind(user_id)
     .bind(i64::from(include_private))

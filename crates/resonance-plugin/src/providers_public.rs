@@ -444,7 +444,10 @@ mod tests {
         assert_eq!(items[0].artist, "The Weeknd");
         assert_eq!(items[0].album, None);
         assert_eq!(items[0].duration_ms, Some(200_040));
-        assert_eq!(items[0].ids["reccobeats"], "25c8ca63-5895-4572-84eb-a7040bc08c4d");
+        assert_eq!(
+            items[0].ids["reccobeats"],
+            "25c8ca63-5895-4572-84eb-a7040bc08c4d"
+        );
         assert_eq!(items[0].ids["isrc"], "USUG11904206");
         assert_eq!(items[0].ids["spotify"], "0VjIjW4GlUZAMYd2vXMi3b");
         assert_eq!(items[0].cover_url, None);

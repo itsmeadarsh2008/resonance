@@ -611,7 +611,7 @@ async fn weekly_list(
     let user = target_user(db, caller, merged).await?;
     require_user_visibility(db, caller, &user.id, users::PrivacyDomain::History).await?;
     let stamps: Vec<i64> =
-        sqlx::query_scalar("SELECT listened_at FROM listens WHERE user_id = $1 AND ($2 OR visibility < 3) ORDER BY listened_at")
+        sqlx::query_scalar("SELECT listened_at FROM listens WHERE user_id = $1 AND ($2 = 1 OR visibility < 3) ORDER BY listened_at")
             .bind(&user.id)
             .bind(i64::from(caller.user_id == user.id))
             .fetch_all(db.pool())

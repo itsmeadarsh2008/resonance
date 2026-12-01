@@ -28,7 +28,7 @@ pub async fn record_play(
     sqlx::query(
         "INSERT INTO aggregate_daily (user_id, day, artist, track, plays)
          VALUES ($1, $2, $3, $4, 1)
-         ON CONFLICT(user_id, day, artist, track) DO UPDATE SET plays = plays + 1",
+         ON CONFLICT(user_id, day, artist, track) DO UPDATE SET plays = aggregate_daily.plays + 1",
     )
     .bind(user_id)
     .bind(day_of(listened_at))
@@ -49,7 +49,7 @@ pub async fn record_play_tx(
     sqlx::query(
         "INSERT INTO aggregate_daily (user_id, day, artist, track, plays)
          VALUES ($1, $2, $3, $4, 1)
-         ON CONFLICT(user_id, day, artist, track) DO UPDATE SET plays = plays + 1",
+         ON CONFLICT(user_id, day, artist, track) DO UPDATE SET plays = aggregate_daily.plays + 1",
     )
     .bind(user_id)
     .bind(day_of(listened_at))
